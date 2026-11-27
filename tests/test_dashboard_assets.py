@@ -240,6 +240,220 @@ def test_dashboard_js_both_api_paths_use_fatal_rejection_helper():
     assert js.count("response.status === 409") == 0
 
 
+def test_dashboard_js_traffic_chart_shows_scale_totals_and_legend():
+    js = _js()
+    # Legend labels with visible mark shapes.
+    assert "connections per 10 s" in js
+    assert "request errors" in js
+    assert '"lg-mark lg-x", "×"' in js
+    # Visible totals, readable without pointer movement.
+    assert " connections · " in js
+    assert " errors in 10 min" in js
+    # Automatic vertical scale: zero bottom, minimum maximum of 1.
+    assert "maxConn === null || maxConn < 1" in js
+    # Time labels under the plot.
+    assert '"10 min ago"' in js
+    assert '"now"' in js
+
+
+@needs_node
+def test_traffic_empty_and_single_bucket_draw_valid_coordinates():
+    out = _run_history_test(
+        HISTORY_PROLOGUE
+        + """
+// No buckets: the bounds stay finite and chartX stays inside the plot.
+const bounds = H.chartTimeBounds([]);
+assert.equal(Number.isFinite(bounds.start), true);
+assert.equal(Number.isFinite(bounds.end), true);
+assert.ok(H.chartX(bounds.start, bounds, 240) >= 0);
+assert.ok(H.chartX(bounds.end, bounds, 240) <= 240);
+// One bucket sits at the right edge of the ten-minute window.
+const one = [{ t: 500, connections: 3, errors: 0, bytes: 0 }];
+const b1 = H.chartTimeBounds(one);
+assert.equal(H.chartX(500, b1, 240), 240);
+// Sixty zero buckets: scale fallback keeps the division safe.
+const zeros = Array.from({ length: 60 }, (_, i) => ({ t: i * 10, connections: 0 }));
+assert.equal(H.seriesPeak(zeros, "connections"), 0);
+// Error buckets carry a finite timestamp for the × marks.
+const errs = [
+  { t: 0, connections: 1, errors: 2, bytes: 10 },
+  { t: 10, connections: 0, errors: 0, bytes: 0 },
+  { t: 20, connections: 4, errors: 1, bytes: 40 },
+];
+assert.equal(H.seriesPeak(errs, "connections"), 4);
+errs.forEach(function (b) {
+  assert.equal(Number.isFinite(H.chartX(b.t, H.chartTimeBounds(errs), 240)), true);
+});
+console.log("ok");
+"""
+    )
+    assert "ok" in out
+
+
+def _css() -> str:
+    return (DASHBOARD_DIR / "dashboard.css").read_text()
+
+
+def _css_rule(selector_needle: str) -> str:
+    """Concatenated bodies of all rules whose selector contains the needle."""
+    bodies = []
+    for match in re.finditer(r"([^{}]+)\{([^{}]*)\}", _css()):
+        if selector_needle in match.group(1):
+            bodies.append(match.group(2))
+    return "\n".join(bodies)
+
+
+def _css_media_block(query: str) -> str:
+    """Body of the first @media rule matching *query*, braces included."""
+    css = _css()
+    start = css.find("@media " + query)
+    assert start >= 0, f"missing @media {query}"
+    depth = 0
+    body_start = None
+    for i in range(start, len(css)):
+        if css[i] == "{":
+            depth += 1
+            if depth == 1:
+                body_start = i + 1
+        elif css[i] == "}":
+            depth -= 1
+            if depth == 0:
+                return css[body_start:i]
+    raise AssertionError("unbalanced braces in dashboard.css")
+
+
+def test_render_sandbox_list_uses_sandbox_classes_and_labels():
+    js = _js()
+    # Sandbox-specific wrapper class next to the shared table-wrap.
+    assert '"table-wrap sandbox-table-wrap"' in js
+    # Every data cell carries the visible header text as data-label.
+    assert js.count('setAttribute("data-label"') == 1  # single cell factory
+    assert js.count("listCell(COLS[") == 12  # one factory call per column
+    cols = [
+        "col-status",
+        "col-name",
+        "col-workspace",
+        "col-daemons",
+        "col-problems",
+        "col-cpu",
+        "col-memory",
+        "col-storage",
+        "col-active",
+        "col-traffic",
+        "col-age",
+        "col-actions",
+    ]
+    for col in cols:
+        assert col in js, f"sandbox table lacks column class {col}"
+
+
+def test_sandbox_table_uses_fixed_layout_without_scrollbar():
+    assert "table-layout: fixed" in _css_rule(".sandbox-list")
+    wrap = _css_rule(".sandbox-table-wrap")
+    assert "overflow-x: hidden" in wrap
+    assert "overflow-x: clip" in wrap
+    # No minimum table width: the columns must fit the viewport.
+    assert "min-width" not in wrap
+    assert "min-width" not in _css_rule(".sandbox-list")
+
+
+def test_sandbox_table_hides_secondary_columns_at_medium_width():
+    medium = _css_media_block("(max-width: 1050px)")
+    for col in ("col-workspace", "col-problems", "col-age"):
+        assert col in medium, f"medium breakpoint keeps {col} visible"
+    assert "display: none" in medium
+
+
+def test_sandbox_table_stacks_rows_at_narrow_width():
+    narrow = _css_media_block("(max-width: 720px)")
+    # The header is hidden and cells are labelled by their data-label.
+    assert ".sandbox-list thead" in narrow
+    assert "attr(data-label)" in narrow
+    assert "display: none" in narrow
+
+
+def test_sandbox_cells_wrap_instead_of_widening_the_page():
+    assert "overflow-wrap: anywhere" in _css_rule(".col-name")
+    workspace = _css_rule(".col-workspace")
+    assert "text-overflow: ellipsis" in workspace
+    # The nowrap override keeps unbounded text inside its column.
+    assert "white-space: normal" in _css_rule(".sandbox-list th")
+
+
+def test_dashboard_js_hover_uses_single_overlay_and_timestamps():
+    js = _js()
+    # Exactly one overlay factory: one transparent hit region per chart.
+    assert js.count('"chart-overlay"') == 1
+    assert js.count('setAttribute("fill", "transparent")') == 1
+    for needle in ("pointermove", "pointerleave", "nearestPointIndex", "chartX("):
+        assert needle in js, f"dashboard.js lacks {needle}"
+    # The per-point hover rectangles are gone.
+    assert "mouseenter" not in js
+
+
+def test_dashboard_js_detailed_charts_support_keyboard():
+    js = _js()
+    for key in ('"ArrowLeft"', '"ArrowRight"', '"Escape"'):
+        assert key in js, f"dashboard.js does not handle {key}"
+    # Charts are focusable for the keyboard selection.
+    assert 'setAttribute("tabindex", "0")' in js
+    # Focus selects the newest valid point through the same update path.
+    assert "select(valid[valid.length - 1])" in js
+
+
+def _css() -> str:
+    return (DASHBOARD_DIR / "dashboard.css").read_text()
+
+
+def test_dashboard_js_resource_charts_show_guides_and_labels():
+    js = _js()
+    # Visible time range under each detailed chart.
+    assert '"10 min ago"' in js
+    assert '"now"' in js
+    # Shared legend of the resource section.
+    for label in ("Line: used capacity", "Guides: 0%, 50%, 100%", "Break: no sample"):
+        assert label in js, f"dashboard.js lacks legend label {label}"
+    # Fixed guide values of the detailed resource charts.
+    assert "GUIDE_LINES = [0, 50, 100]" in js
+    # HTML guide labels instead of stretched svg text.
+    assert "res-guide-labels" in js
+    # The plot grew from 64 to about 104 px.
+    assert "height: 104px" in _css()
+
+
+def test_dashboard_js_resource_summary_uses_helpers():
+    js = _js()
+    assert "seriesSummary(" in js
+    assert "seriesPeak(" in js
+    assert "hasSeriesGap(" in js
+    # The gap note is part of the summary line; it lives in
+    # dashboard-metrics.js, not in dashboard.js.
+    assert '"gaps in data"' not in js
+
+
+@needs_node
+def test_resource_summary_variants_render_expected_strings():
+    out = _run_history_test(
+        HISTORY_PROLOGUE
+        + """
+// A summary with a peak.
+assert.equal(
+  H.seriesSummary(123, "72%", false),
+  "123 samples in 10 minutes · peak 72%"
+);
+// A summary with a gap.
+assert.equal(
+  H.seriesSummary(123, "72%", true),
+  "123 samples in 10 minutes · peak 72% · gaps in data"
+);
+// A summary without a valid peak omits the peak part.
+assert.equal(H.seriesSummary(5, null, false), "5 samples in 10 minutes");
+console.log("ok");
+"""
+    )
+    assert "ok" in out
+
+
 @needs_node
 def test_dashboard_js_parses():
     result = subprocess.run(
@@ -350,6 +564,143 @@ function x(t) { return ((t - bounds.start) / (bounds.end - bounds.start)) * W; }
 // The newest point is at the right edge; the older one is close by.
 assert.equal(x(103), W);
 assert.ok(x(100) > W * 0.99, "older point must stay near the right edge");
+console.log("ok");
+"""
+    )
+    assert "ok" in out
+
+
+@needs_node
+def test_chart_x_maps_timestamps_and_clamps_out_of_range():
+    out = _run_history_test(
+        HISTORY_PROLOGUE
+        + """
+const bounds = { start: 0, end: 600 };
+assert.equal(H.chartX(0, bounds, 100), 0);          // start timestamp
+assert.equal(H.chartX(600, bounds, 100), 100);      // end timestamp
+assert.equal(H.chartX(300, bounds, 100), 50);       // middle
+assert.equal(H.chartX(-10, bounds, 100), 0);        // before the start clamps
+assert.equal(H.chartX(601, bounds, 100), 100);      // after the end clamps
+// A range that does not start at zero.
+assert.equal(H.chartX(1050, { start: 1000, end: 1100 }, 200), 100);
+// Invalid ranges return a finite value inside 0..width.
+assert.equal(H.chartX(50, { start: 600, end: 0 }, 100), 0);
+assert.equal(H.chartX(50, { start: 5, end: 5 }, 100), 0);
+assert.equal(H.chartX(50, null, 100), 0);
+assert.equal(H.chartX(NaN, bounds, 100), 0);
+assert.equal(Number.isFinite(H.chartX(50, { start: NaN, end: 10 }, 100)), true);
+console.log("ok");
+"""
+    )
+    assert "ok" in out
+
+
+@needs_node
+def test_nearest_point_index_finds_closest_valid_point():
+    out = _run_history_test(
+        HISTORY_PROLOGUE
+        + """
+assert.equal(H.nearestPointIndex([], 5, "percent"), -1);  // empty array
+assert.equal(H.nearestPointIndex([{ t: 7, percent: 1 }], 5, "percent"), 0);
+const even = [
+  { t: 0, percent: 10 },
+  { t: 10, percent: 20 },
+  { t: 20, percent: 30 },
+];
+assert.equal(H.nearestPointIndex(even, 4, "percent"), 0);
+assert.equal(H.nearestPointIndex(even, 6, "percent"), 1);
+// Irregular timestamps still select by time, not by array position.
+const irregular = [
+  { t: 0, percent: 1 },
+  { t: 3, percent: 2 },
+  { t: 40, percent: 3 },
+];
+assert.equal(H.nearestPointIndex(irregular, 4, "percent"), 1);
+assert.equal(H.nearestPointIndex(irregular, 39, "percent"), 2);
+// A tie between two equally close points selects the newer one.
+const tie = [{ t: 0, percent: 1 }, { t: 10, percent: 2 }];
+assert.equal(H.nearestPointIndex(tie, 5, "percent"), 1);
+// Invalid timestamps and null values are skipped.
+const mixed = [
+  { t: NaN, percent: 9 },
+  { t: 10, percent: null },
+  { t: 20, percent: 5 },
+];
+assert.equal(H.nearestPointIndex(mixed, 0, "percent"), 2);
+assert.equal(H.nearestPointIndex([{ t: 1, percent: null }], 1, "percent"), -1);
+// The first and last chart positions select the edge points.
+const bounds = { start: 0, end: 20 };
+assert.equal(H.nearestPointIndex(even, bounds.start, "percent"), 0);
+assert.equal(H.nearestPointIndex(even, bounds.end, "percent"), 2);
+console.log("ok");
+"""
+    )
+    assert "ok" in out
+
+
+@needs_node
+def test_series_peak_and_gap_helpers():
+    out = _run_history_test(
+        HISTORY_PROLOGUE
+        + """
+const pts = [
+  { t: 0, percent: 10 },
+  { t: 5, percent: 42.5 },
+  { t: 9, percent: 30 },
+];
+assert.equal(H.seriesPeak(pts, "percent"), 42.5);
+assert.equal(H.seriesPeak([], "percent"), null);
+assert.equal(H.seriesPeak(null, "percent"), null);
+assert.equal(H.seriesPeak([{ t: 0, percent: null }], "percent"), null);
+assert.equal(H.seriesPeak([{ t: 0, percent: 0 }], "percent"), 0);
+assert.equal(
+  H.hasSeriesGap([{ t: 0, gap_before: false }, { t: 60, gap_before: true }]),
+  true
+);
+assert.equal(H.hasSeriesGap([{ t: 0, gap_before: false }]), false);
+assert.equal(H.hasSeriesGap([]), false);
+assert.equal(H.hasSeriesGap([{ t: 0 }]), false);
+assert.equal(H.hasSeriesGap(null), false);
+console.log("ok");
+"""
+    )
+    assert "ok" in out
+
+
+@needs_node
+def test_series_peak_traffic_extremes():
+    out = _run_history_test(
+        HISTORY_PROLOGUE
+        + """
+// Sixty zero buckets: the peak is 0, so a chart scale must fall back to 1.
+const zeros = Array.from({ length: 60 }, (_, i) => ({ t: i * 10, connections: 0 }));
+assert.equal(H.seriesPeak(zeros, "connections"), 0);
+// One large spike dominates the scale.
+const spike = zeros.slice();
+spike[30] = { t: 300, connections: 80 };
+assert.equal(H.seriesPeak(spike, "connections"), 80);
+console.log("ok");
+"""
+    )
+    assert "ok" in out
+
+
+@needs_node
+def test_series_summary_text_variants():
+    out = _run_history_test(
+        HISTORY_PROLOGUE
+        + """
+assert.equal(
+  H.seriesSummary(123, "72%", false),
+  "123 samples in 10 minutes · peak 72%"
+);
+assert.equal(
+  H.seriesSummary(123, "72%", true),
+  "123 samples in 10 minutes · peak 72% · gaps in data"
+);
+// Without a valid peak the part is omitted.
+assert.equal(H.seriesSummary(5, null, false), "5 samples in 10 minutes");
+assert.equal(H.seriesSummary(5, null, true), "5 samples in 10 minutes · gaps in data");
 console.log("ok");
 """
     )

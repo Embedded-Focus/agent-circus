@@ -212,6 +212,11 @@ button {
   position: relative;
 }
 
+/* The chart's single hover hit region; selection happens by timestamp. */
+.chart-overlay {
+  cursor: crosshair;
+}
+
 .spark-tooltip {
   position: absolute;
   background: var(--surface-1);
@@ -255,20 +260,60 @@ button {
   color: var(--text-primary);
 }
 
-/* Sandbox list */
+/* Sandbox list: fixed layout with no horizontal scrollbar. Name and
+   workspace share the remaining space; long text wraps or truncates
+   inside its column instead of widening the page. */
+
+.sandbox-table-wrap {
+  overflow-x: hidden;
+  overflow-x: clip;
+}
+
+.sandbox-list {
+  table-layout: fixed;
+}
 
 .sandbox-list td {
   vertical-align: middle;
 }
 
-.sandbox-list .col-wide {
-  max-width: 28ch;
+.sandbox-list th,
+.sandbox-list td {
+  white-space: normal;
+}
+
+/* Metric values stay on one line inside their assigned cells. */
+.sandbox-list .col-status,
+.sandbox-list .col-daemons,
+.sandbox-list .col-cpu,
+.sandbox-list .col-memory,
+.sandbox-list .col-storage,
+.sandbox-list .col-active {
+  white-space: nowrap;
+}
+
+.sandbox-list th.col-status { width: 88px; }
+.sandbox-list th.col-daemons { width: 72px; }
+.sandbox-list th.col-problems { width: 64px; }
+.sandbox-list th.col-cpu { width: 56px; }
+.sandbox-list th.col-memory { width: 100px; }
+.sandbox-list th.col-storage { width: 140px; }
+.sandbox-list th.col-active { width: 54px; }
+.sandbox-list th.col-traffic { width: 100px; }
+.sandbox-list th.col-age { width: 52px; }
+.sandbox-list th.col-actions { width: 120px; }
+
+.sandbox-list .col-name {
+  overflow-wrap: anywhere;
+}
+
+.sandbox-list .col-workspace {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 
-.sandbox-list td.col-wide svg {
+.sandbox-list .col-traffic svg {
   display: block;
 }
 
@@ -285,9 +330,57 @@ button {
   margin-left: 6px;
 }
 
-@media (max-width: 720px) {
-  .col-wide {
+/* Medium: secondary columns hide; the detail view keeps their data. */
+@media (max-width: 1050px) {
+  .sandbox-list .col-workspace,
+  .sandbox-list .col-problems,
+  .sandbox-list .col-age {
     display: none;
+  }
+}
+
+/* Narrow: no table header; each row becomes a stacked summary labelled
+   by the cell's data-label. */
+@media (max-width: 720px) {
+  .sandbox-list,
+  .sandbox-list tbody {
+    display: block;
+  }
+
+  .sandbox-list thead {
+    display: none;
+  }
+
+  .sandbox-list tbody tr {
+    display: flex;
+    flex-direction: column;
+  }
+
+  .sandbox-list td {
+    display: block;
+    width: auto;
+  }
+
+  .sandbox-list td::before {
+    content: attr(data-label);
+    display: block;
+    color: var(--text-secondary);
+    font-size: 11px;
+  }
+
+  /* Stacked order: identity, resources, traffic, action, then the rest. */
+  .sandbox-list .col-status { order: 1; }
+  .sandbox-list .col-name { order: 2; }
+  .sandbox-list .col-cpu { order: 3; }
+  .sandbox-list .col-memory { order: 4; }
+  .sandbox-list .col-storage { order: 5; }
+  .sandbox-list .col-active { order: 6; }
+  .sandbox-list .col-traffic { order: 7; }
+  .sandbox-list .col-actions { order: 8; }
+  .sandbox-list .col-daemons { order: 9; }
+
+  .sandbox-list td.col-actions {
+    padding-bottom: 10px;
   }
 }
 
@@ -503,7 +596,96 @@ button {
 .res-chart .spark-holder svg {
   display: block;
   width: 100%;
-  height: 64px;
+  height: 104px;
+}
+
+/* Detailed chart frame: HTML guide labels beside the stretched svg,
+   time range below the plot. */
+.res-plot {
+  display: flex;
+  align-items: stretch;
+  gap: 6px;
+}
+
+.res-guide-labels {
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  text-align: right;
+  font-size: 11px;
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.res-chart .spark-holder {
+  flex: 1;
+  min-width: 0;
+}
+
+.spark-time-labels {
+  display: flex;
+  justify-content: space-between;
+  gap: 12px;
+  margin-top: 2px;
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+/* Shared chart legends: one mark shape per meaning. */
+.chart-legend {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 2px 14px;
+  font-size: 11px;
+  color: var(--text-muted);
+  margin-top: 3px;
+}
+
+#detail-resources .chart-legend {
+  margin-top: 0;
+  margin-bottom: 10px;
+}
+
+.lg-mark {
+  display: inline-block;
+  width: 16px;
+  margin-right: 5px;
+  vertical-align: middle;
+}
+
+.lg-line {
+  height: 3px;
+  background: var(--accent);
+  border-radius: 1px;
+}
+
+.lg-guides {
+  height: 0;
+  border-top: 2px dashed var(--text-muted);
+}
+
+.lg-break {
+  height: 3px;
+  background: linear-gradient(
+    90deg,
+    var(--accent) 0 6px,
+    transparent 6px 10px,
+    var(--accent) 10px 16px
+  );
+}
+
+.lg-line-area {
+  height: 9px;
+  border-top: 2px solid var(--accent);
+  background: linear-gradient(to bottom, var(--accent), transparent);
+  opacity: 0.5;
+}
+
+.lg-x {
+  width: auto;
+  color: var(--critical);
+  font-weight: 700;
 }
 
 .res-summary {

@@ -124,6 +124,103 @@
     return null;
   }
 
+  // ---- chart geometry helpers -----------------------------------------------
+
+  /** True for a finite number (no Booleans), usable as a metric value. */
+  function isValidNumber(value) {
+    return typeof value === "number" && isFinite(value);
+  }
+
+  /**
+   * Horizontal position of a timestamp on a chart of the given width.
+   * bounds is a chartTimeBounds result. Timestamps outside the visible
+   * range clamp to the chart edges; an unusable timestamp, range or
+   * width returns 0, so drawing and pointer selection never produce
+   * NaN coordinates.
+   */
+  function chartX(timestamp, bounds, width) {
+    if (
+      !isValidNumber(timestamp) ||
+      !bounds ||
+      !isValidNumber(bounds.start) ||
+      !isValidNumber(bounds.end) ||
+      !isValidNumber(width) ||
+      width <= 0 ||
+      bounds.end <= bounds.start
+    ) {
+      return 0;
+    }
+    var share = (timestamp - bounds.start) / (bounds.end - bounds.start);
+    if (share < 0) return 0;
+    if (share > 1) return width;
+    return share * width;
+  }
+
+  /**
+   * Index of the valid point closest in time to targetTimestamp.
+   * A point is valid when it has a finite timestamp and a finite value
+   * in valueKey. A tie between two equally close points selects the
+   * newer one. Returns -1 when no point is valid.
+   */
+  function nearestPointIndex(points, targetTimestamp, valueKey) {
+    if (!Array.isArray(points) || !isValidNumber(targetTimestamp)) return -1;
+    var best = -1;
+    var bestDist = 0;
+    for (var i = 0; i < points.length; i++) {
+      var point = points[i];
+      if (!point || !isValidNumber(point.t) || !isValidNumber(point[valueKey])) {
+        continue;
+      }
+      var dist = Math.abs(point.t - targetTimestamp);
+      if (
+        best === -1 ||
+        dist < bestDist ||
+        (dist === bestDist && point.t > points[best].t)
+      ) {
+        best = i;
+        bestDist = dist;
+      }
+    }
+    return best;
+  }
+
+  /**
+   * Largest finite value of valueKey across the series, or null when
+   * no point has one. Used for automatic vertical chart scales.
+   */
+  function seriesPeak(points, valueKey) {
+    if (!Array.isArray(points)) return null;
+    var peak = null;
+    for (var i = 0; i < points.length; i++) {
+      var value = points[i] ? points[i][valueKey] : null;
+      if (isValidNumber(value) && (peak === null || value > peak)) {
+        peak = value;
+      }
+    }
+    return peak;
+  }
+
+  /** True when any point is separated from its predecessor by a gap. */
+  function hasSeriesGap(points) {
+    if (!Array.isArray(points)) return false;
+    return points.some(function (point) {
+      return !!point && point.gap_before === true;
+    });
+  }
+
+  /**
+   * One-line summary under a chart: sample count, optional peak (peakText
+   * is already formatted, or null when unknown) and an optional gap note.
+   */
+  function seriesSummary(sampleCount, peakText, hasGap) {
+    var parts = [sampleCount + " samples in 10 minutes"];
+    if (typeof peakText === "string" && peakText !== "") {
+      parts.push("peak " + peakText);
+    }
+    if (hasGap) parts.push("gaps in data");
+    return parts.join(" · ");
+  }
+
   // ---- store ----------------------------------------------------------------
 
   /**
@@ -241,6 +338,11 @@
     createHistory: createHistory,
     cpuUsage: cpuUsage,
     chartTimeBounds: chartTimeBounds,
+    chartX: chartX,
+    nearestPointIndex: nearestPointIndex,
+    seriesPeak: seriesPeak,
+    hasSeriesGap: hasSeriesGap,
+    seriesSummary: seriesSummary,
     RETENTION_S: RETENTION_S,
     MAX_POINTS: MAX_POINTS,
     GAP_S: GAP_S,
