@@ -499,7 +499,7 @@
       });
       line.setAttribute("points", pts.trim());
       line.setAttribute("fill", "none");
-      line.setAttribute("stroke", "var(--accent)");
+      line.setAttribute("stroke", opts.color || "var(--accent)");
       line.setAttribute("stroke-width", String(opts.strokeWidth || 2));
       line.setAttribute("stroke-linejoin", "round");
       line.setAttribute("vector-effect", "non-scaling-stroke");
@@ -530,6 +530,11 @@
     "disk:docker": "Docker disk",
   };
 
+  /** CSS variable holding this metric's line color (see dashboard.css). */
+  function metricColorVar(id) {
+    return "--metric-" + id.replace(/[^a-z0-9]+/gi, "-");
+  }
+
   /**
    * One compact resource row: label, current text, sparkline.
    * Returns null when the metric has neither a current value nor history.
@@ -549,6 +554,7 @@
           strokeWidth: 1.5,
           fixedSize: true,
           guides: "mid",
+          color: "var(" + metricColorVar(id) + ")",
           ariaLabel:
             (METRIC_LABELS[id] || id) + " over the last 10 minutes, currently " +
             fmtPercent(points[points.length - 1].percent),
@@ -1504,6 +1510,7 @@
       if (charts) {
         charts.createResourceChart(host, points, {
           label: "used capacity",
+          colorVar: metricColorVar(id),
           ariaLabel:
             label + " over the last 10 minutes, currently " +
             fmtPercent(last.percent),

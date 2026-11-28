@@ -10,6 +10,10 @@
   --text-secondary: #52514e;
   --text-muted: #7a7975;
   --accent: #2a78d6;
+  --metric-cpu: #2a78d6;        /* detail chart and sparkline lines */
+  --metric-memory: #7a52c7;
+  --metric-disk-root: #0e8a8a;
+  --metric-disk-docker: #b8488f;
   --good: #0ca30c;
   --warning: #fab219;
   --serious: #ec835a;
@@ -29,6 +33,10 @@
     --text-secondary: #c3c2b7;
     --text-muted: #8f8e86;
     --accent: #3987e5;
+    --metric-cpu: #3987e5;
+    --metric-memory: #9d82e0;
+    --metric-disk-root: #35b5b5;
+    --metric-disk-docker: #d873ae;
     --neutral: #6f6e68;
   }
 }
@@ -42,6 +50,10 @@
   --text-secondary: #c3c2b7;
   --text-muted: #8f8e86;
   --accent: #3987e5;
+  --metric-cpu: #3987e5;
+  --metric-memory: #9d82e0;
+  --metric-disk-root: #35b5b5;
+  --metric-disk-docker: #d873ae;
   --neutral: #6f6e68;
 }
 
@@ -669,8 +681,15 @@ button {
 
 .lg-line {
   height: 3px;
-  background: var(--accent);
   border-radius: 1px;
+  /* One line colour per metric; the mark shows all four. */
+  background: linear-gradient(
+    90deg,
+    var(--metric-cpu) 0 25%,
+    var(--metric-memory) 25% 50%,
+    var(--metric-disk-root) 50% 75%,
+    var(--metric-disk-docker) 75% 100%
+  );
 }
 
 .lg-guides {

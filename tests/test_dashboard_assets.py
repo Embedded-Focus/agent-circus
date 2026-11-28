@@ -674,6 +674,34 @@ def test_dashboard_js_records_history_before_rendering():
     assert "AgentCircusMetricHistory" in js
 
 
+def test_resource_lines_have_one_color_per_metric():
+    js = _js()
+    charts = _charts_js()
+    css = _css()
+    # Each metric maps to its own CSS variable, derived from the id.
+    assert "function metricColorVar(id)" in js
+    assert '"--metric-" + id.replace' in js
+    # Detail charts resolve the variable on the canvas side.
+    assert "colorVar: metricColorVar(id)" in js
+    assert "options.colorVar" in charts
+    assert "function resolveColorVar(name, fallback)" in charts
+    # Card sparklines take the color as an option; accent stays the
+    # fallback for callers without one.
+    assert 'opts.color || "var(--accent)"' in js
+    assert 'color: "var(" + metricColorVar(id) + ")"' in js
+    # Every theme block (light, dark via media query, dark explicit)
+    # defines all four metric colors.
+    for name in (
+        "--metric-cpu",
+        "--metric-memory",
+        "--metric-disk-root",
+        "--metric-disk-docker",
+    ):
+        assert css.count(name + ":") == 3, f"{name} not in all theme blocks"
+    # The shared legend mark shows all four metric colors.
+    assert "var(--metric-cpu) 0 25%" in css
+
+
 def test_dashboard_js_renders_resource_charts():
     js = _js()
     for needle in (
