@@ -270,12 +270,13 @@ def test_full_traffic_chart_uses_uplot_with_totals_and_range():
     assert "u.data[0].length <= 1" in charts
 
 
-def test_traffic_panel_uses_full_row_and_single_line_legend():
+def test_traffic_panel_is_wide_with_single_line_legend():
     js = _js()
     css = _css()
     assert '"kpi-traffic"' in js
-    assert ".kpi-traffic" in css
-    assert "grid-column: 1 / -1" in css
+    assert "#view-overview > .kpis" in css
+    assert "minmax(400px, 2fr)" in css
+    assert "#view-overview > .kpis .kpi-traffic" in css
     assert ".chart-traffic .u-legend tbody" in css
     assert "flex-wrap: nowrap" in css
     assert "white-space: nowrap" in css
@@ -547,9 +548,10 @@ def test_uplot_adapter_reads_theme_colors_and_disables_zoom():
 
 def test_uplot_adapter_keeps_fixed_window_and_accessible_hosts():
     charts = _charts_js()
-    # The x window is the fixed ten-minute range, in epoch ms.
+    # uPlot time scales consume Unix seconds, as does metric history.
     assert "chartTimeBounds" in charts
-    assert "* 1000" in charts
+    assert "xRangeSeconds" in charts
+    assert "* 1000" not in charts
     # Hosts are named images for assistive technology.
     assert 'host.setAttribute("role", "img")' in charts
     assert 'host.setAttribute("aria-label"' in charts

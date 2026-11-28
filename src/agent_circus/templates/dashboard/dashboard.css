@@ -169,6 +169,14 @@ button {
   margin-bottom: 18px;
 }
 
+/* Keep the four overview panels in one row on wide screens. Traffic
+   receives twice the flexible width so its chart legend stays readable. */
+#view-overview > .kpis {
+  grid-template-columns:
+    repeat(3, minmax(160px, 1fr))
+    minmax(400px, 2fr);
+}
+
 .kpi {
   background: var(--surface-1);
   border: 1px solid var(--border);
@@ -176,10 +184,20 @@ button {
   padding: 12px 16px;
 }
 
-/* Traffic needs enough horizontal room for its chart and live legend.
-   A dedicated row also keeps the overview and detail layouts consistent. */
-.kpi-traffic {
+/* The detail view has less horizontal context around its KPI group, so
+   its traffic chart keeps a dedicated row. */
+#detail-kpis .kpi-traffic {
   grid-column: 1 / -1;
+}
+
+@media (max-width: 1000px) {
+  #view-overview > .kpis {
+    grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  }
+
+  #view-overview > .kpis .kpi-traffic {
+    grid-column: 1 / -1;
+  }
 }
 
 .kpi-label {

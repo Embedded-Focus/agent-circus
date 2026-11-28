@@ -70,16 +70,16 @@
   }
 
   /**
-   * Fixed ten-minute x window in epoch milliseconds, ending at the
-   * newest point (see chartTimeBounds in dashboard-metrics.js).
-   * uPlot's time scale expects milliseconds; the history keeps seconds.
+   * Fixed ten-minute x window in Unix seconds, ending at the newest
+   * point (see chartTimeBounds in dashboard-metrics.js). uPlot's time
+   * scale and the metric history both use seconds.
    */
-  function xRangeMs(points) {
+  function xRangeSeconds(points) {
     var helpers = globalThis.AgentCircusMetricHistory;
     var bounds = helpers
       ? helpers.chartTimeBounds(points)
       : { start: 0, end: 600 };
-    return [bounds.start * 1000, bounds.end * 1000];
+    return [bounds.start, bounds.end];
   }
 
   /**
@@ -173,12 +173,12 @@
         !point.gap_before
           ? point.percent
           : null;
-      xs.push(point ? point.t * 1000 : null);
+      xs.push(point ? point.t : null);
       ys.push(value);
     });
     if (xs.length === 0) return null;
 
-    var opts = baseOpts(theme, xRangeMs(points || []), RESOURCE_HEIGHT,
+    var opts = baseOpts(theme, xRangeSeconds(points || []), RESOURCE_HEIGHT,
       Math.floor(host.clientWidth) || 320);
     opts.series = [
       {},
@@ -236,7 +236,7 @@
     var conns = [];
     var errors = [];
     buckets.forEach(function (bucket) {
-      var t = bucket && typeof bucket.t === "number" ? bucket.t * 1000 : null;
+      var t = bucket && typeof bucket.t === "number" ? bucket.t : null;
       var count =
         bucket && typeof bucket.connections === "number" && isFinite(bucket.connections)
           ? bucket.connections
@@ -248,7 +248,7 @@
       errors.push(bucket && bucket.errors > 0 ? count : null);
     });
 
-    var opts = baseOpts(theme, xRangeMs(buckets), TRAFFIC_HEIGHT,
+    var opts = baseOpts(theme, xRangeSeconds(buckets), TRAFFIC_HEIGHT,
       Math.floor(host.clientWidth) || 320);
     opts.series = [
       {},
