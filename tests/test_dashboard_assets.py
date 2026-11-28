@@ -630,6 +630,19 @@ def test_dashboard_metrics_js_parses():
     assert result.returncode == 0, result.stderr
 
 
+def test_every_index_script_and_style_is_a_served_static_file():
+    """Every script and stylesheet the index references must be
+    registered in STATIC_FILES; otherwise the request falls through to
+    the text/plain 404 and nosniff blocks the resource."""
+    from agent_circus.dashboard_http import STATIC_FILES
+
+    index = _index()
+    for match in re.finditer(r'(?:src|href)="([^"]+\.js|[^"]+\.css)"', index):
+        path = "/" + match.group(1)
+        assert path in STATIC_FILES, f"{path} is referenced but not served"
+        assert STATIC_FILES[path][1].startswith(("text/javascript", "text/css")), path
+
+
 def test_index_loads_metrics_module_before_dashboard_js():
     index = _index()
     metrics_at = index.index('src="dashboard-metrics.js"')

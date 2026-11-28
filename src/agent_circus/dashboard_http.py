@@ -54,6 +54,10 @@ STATIC_FILES: dict[str, tuple[str, str]] = {
         "dashboard-metrics.js",
         "text/javascript; charset=utf-8",
     ),
+    "/dashboard-charts.js": (
+        "dashboard-charts.js",
+        "text/javascript; charset=utf-8",
+    ),
     "/shell": ("shell.html", "text/html; charset=utf-8"),
     "/shell.css": ("shell.css", "text/css; charset=utf-8"),
     "/shell.js": ("shell.js", "text/javascript; charset=utf-8"),
