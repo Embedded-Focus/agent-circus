@@ -1,8 +1,11 @@
-/* agent-circus metric history: in-memory time series per sandbox.
+/* agent-circus metric history: chart projection of proxy-owned samples.
    Plain ES2020, no framework, no DOM access (see the interface comment
-   on the factory below). The browser page builds history from the
-   normal polling responses; nothing is stored beyond the page
-   lifetime. */
+   on the factory below). The running proxy collects and retains ten
+   minutes of resource samples; this module only projects the returned
+   server samples into chart points and keeps them for the page
+   lifetime. Without a resource_history field (older responses,
+   fixtures) it falls back to building history from the polled state
+   answers itself. */
 /* global globalThis */
 
 "use strict";
@@ -223,16 +226,22 @@
 
   // ---- store ----------------------------------------------------------------
 
+  /** Series identifiers the store projects for every sandbox. */
+  var SERIES_IDS = ["cpu", "memory", "disk:root", "disk:docker"];
+
   /**
    * Create an independent history store.
    *
-   * The store keeps at most MAX_POINTS per sandbox and series, drops
-   * points older than RETENTION_S, and forgets everything when the
-   * proxy restarts (proxy.started_at changes) or a sandbox disappears
-   * from the state. Each series is appended only when the sample's
-   * sampled_at differs from the stored one, so cached or repeated
-   * responses never create duplicate points. Stalled samples are never
-   * appended: the series keeps a gap until a running sample returns.
+   * The proxy owns collection and retention; the store is a projection
+   * cache of the samples the state API returns. record(data) has two
+   * paths. When data.resource_history.samples is present, the store
+   * replaces its projection for every sandbox named there from the
+   * server samples (the server snapshot already includes the current
+   * sample, so the views are not ingested again) and keeps entries for
+   * sandboxes the scoped response did not cover. Without the optional
+   * field the store keeps the compatibility behavior and builds
+   * history from data.sandboxes[].resources itself. Entries for
+   * sandboxes missing from data.sandboxes are dropped on both paths.
    *
    * Series identifiers: "cpu", "memory", "disk:root", "disk:docker".
    *
@@ -271,19 +280,51 @@
         sandboxes.set(view.name, store);
       }
       if (store.lastSampledAt === sampledAt) return; // cached duplicate
-      var ids = ["cpu", "memory", "disk:root", "disk:docker"];
-      for (var i = 0; i < ids.length; i++) {
-        var point = pointFor(ids[i], resources);
+      for (var i = 0; i < SERIES_IDS.length; i++) {
+        var point = pointFor(SERIES_IDS[i], resources);
         if (point === null) continue;
-        var points = store.series.get(ids[i]);
+        var points = store.series.get(SERIES_IDS[i]);
         if (points === undefined) {
           points = [];
-          store.series.set(ids[i], points);
+          store.series.set(SERIES_IDS[i], points);
         }
         points.push(point);
         trim(points);
       }
       store.lastSampledAt = sampledAt;
+    }
+
+    /** Rebuild one sandbox projection from server samples. */
+    function rebuildFromSamples(name, rawSamples) {
+      var store = { lastSampledAt: null, series: new Map() };
+      var samples = Array.isArray(rawSamples) ? rawSamples.slice() : [];
+      // The server returns oldest-first; a sort keeps that guarantee
+      // even when a future producer changes the order.
+      samples.sort(function (a, b) {
+        return (isCount(a && a.sampled_at) ? a.sampled_at : 0) -
+          (isCount(b && b.sampled_at) ? b.sampled_at : 0);
+      });
+      samples.forEach(function (resources) {
+        if (!resources || typeof resources !== "object") return;
+        var t = resources.sampled_at;
+        if (!isCount(t)) return;
+        if (store.lastSampledAt !== null && t <= store.lastSampledAt) return;
+        SERIES_IDS.forEach(function (id) {
+          var point = pointFor(id, resources);
+          if (point === null) return;
+          var points = store.series.get(id);
+          if (points === undefined) {
+            points = [];
+            store.series.set(id, points);
+          }
+          var prior = points.length > 0 ? points[points.length - 1] : null;
+          point.gap_before = prior !== null && point.t - prior.t > GAP_S;
+          points.push(point);
+          trim(points);
+        });
+        store.lastSampledAt = t;
+      });
+      sandboxes.set(name, store);
     }
 
     return {
@@ -310,6 +351,24 @@
         Array.from(sandboxes.keys()).forEach(function (name) {
           if (!seen.has(name)) drop(name);
         });
+        var serverHistory =
+          data.resource_history &&
+          data.resource_history.samples &&
+          typeof data.resource_history.samples === "object"
+            ? data.resource_history.samples
+            : null;
+        if (serverHistory) {
+          // The proxy owns retention: replace the projections it sent
+          // and skip browser ingestion (its samples already contain
+          // the current one). A scoped response covers one name, so
+          // the other known entries stay untouched.
+          Object.keys(serverHistory).forEach(function (name) {
+            if (seen.has(name)) rebuildFromSamples(name, serverHistory[name]);
+          });
+          return;
+        }
+        // Compatibility path for responses without resource_history
+        // (older proxies, fixtures): build history in the browser.
         views.forEach(recordSandbox);
       },
       series: function (name, id, limit) {

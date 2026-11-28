@@ -1093,6 +1093,243 @@ console.log("ok");
     assert "ok" in out
 
 
+# ---- server history hydration (executed in Node.js) --------------------------
+
+
+def _server_state_prologue() -> str:
+    """Extra builders for /api/state payloads with resource_history."""
+    return (
+        HISTORY_PROLOGUE
+        + """
+function sample(t, overrides) {
+  const resources = Object.assign(
+    {
+      sample_state: "running",
+      sampled_at: t,
+      cpu_percent: 80,
+      cpu_count: 2,
+      memory_used_bytes: 512,
+      memory_available_bytes: 512,
+      memory_limit_bytes: 1024,
+      disks: [
+        { id: "root", used_bytes: 100, available_bytes: 300, total_bytes: 400 },
+      ],
+    },
+    overrides || {}
+  );
+  return resources;
+}
+
+function serverState(samples, names, startedAt) {
+  // names: sandbox names present in data.sandboxes (the state array
+  // always contains every sandbox, even in a scoped response).
+  const sandboxes = names.map((n) => view(n, samples[n] ? samples[n][samples[n].length - 1].sampled_at : undefined));
+  return {
+    proxy: { started_at: startedAt === undefined ? 1000 : startedAt },
+    sandboxes,
+    resource_history: { retention_s: 600, samples },
+  };
+}
+"""
+    )
+
+
+@needs_node
+def test_browser_history_hydrates_server_samples_immediately():
+    out = _run_history_test(
+        _server_state_prologue()
+        + """
+const h = H.createHistory();
+h.record(serverState(
+  { "agents-a": [sample(100), sample(103), sample(106)] },
+  ["agents-a"]
+));
+const cpu = h.series("agents-a", "cpu");
+assert.equal(cpu.length, 3);
+assert.deepEqual(cpu.map((p) => p.t), [100, 103, 106]);
+// Percentages come from the shared projection, not duplicated formulas.
+assert.equal(cpu[0].percent, 40);
+assert.equal(h.series("agents-a", "memory")[0].percent, 50);
+assert.equal(h.series("agents-a", "disk:root")[0].percent, 25);
+// No gap within the regular cadence.
+assert.equal(cpu[2].gap_before, false);
+console.log("ok");
+"""
+    )
+    assert "ok" in out
+
+
+@needs_node
+def test_browser_history_loads_all_returned_sandbox_names():
+    out = _run_history_test(
+        _server_state_prologue()
+        + """
+const h = H.createHistory();
+h.record(serverState(
+  {
+    "agents-a": [sample(100)],
+    "agents-b": [sample(100), sample(103)],
+    "agents-c": [sample(100)],
+  },
+  ["agents-a", "agents-b", "agents-c"]
+));
+const snap = { a: h.series("agents-a", "cpu").length, b: h.series("agents-b", "cpu").length, c: h.series("agents-c", "cpu").length };
+assert.deepEqual(snap, { a: 1, b: 2, c: 1 });
+console.log("ok");
+"""
+    )
+    assert "ok" in out
+
+
+@needs_node
+def test_browser_history_scoped_update_keeps_other_sandboxes():
+    out = _run_history_test(
+        _server_state_prologue()
+        + """
+const h = H.createHistory();
+// Overview response: both sandboxes have history.
+h.record(serverState(
+  { "agents-a": [sample(100), sample(103)], "agents-b": [sample(100)] },
+  ["agents-a", "agents-b"]
+));
+// Scoped detail response for b: a's projection must survive.
+h.record(serverState(
+  { "agents-b": [sample(100), sample(103), sample(106), sample(109)] },
+  ["agents-a", "agents-b"]
+));
+assert.equal(h.series("agents-a", "cpu").length, 2);  // kept
+assert.equal(h.series("agents-b", "cpu").length, 4);  // replaced
+console.log("ok");
+"""
+    )
+    assert "ok" in out
+
+
+@needs_node
+def test_browser_history_detail_switch_shows_full_history_for_target():
+    out = _run_history_test(
+        _server_state_prologue()
+        + """
+const h = H.createHistory();
+const manyA = [];
+for (let t = 100; t < 220; t += 3) manyA.push(sample(t));
+h.record(serverState({ "agents-a": manyA, "agents-b": [sample(100)] }, ["agents-a", "agents-b"]));
+assert.equal(h.series("agents-a", "cpu").length, 40);
+// Switch to sandbox B: the full returned history for B appears.
+h.record(serverState(
+  { "agents-b": [sample(200), sample(203), sample(206)] },
+  ["agents-a", "agents-b"]
+));
+assert.equal(h.series("agents-b", "cpu").length, 3);
+assert.equal(h.series("agents-a", "cpu").length, 40);  // untouched
+console.log("ok");
+"""
+    )
+    assert "ok" in out
+
+
+@needs_node
+def test_browser_history_reload_restores_server_samples():
+    out = _run_history_test(
+        _server_state_prologue()
+        + """
+// Reload simulation: a fresh store (the old one died with the page).
+const h = H.createHistory();
+h.record(serverState({ "agents-a": [sample(100), sample(103), sample(106)] }, ["agents-a"]));
+assert.equal(h.series("agents-a", "cpu").length, 3);
+console.log("ok");
+"""
+    )
+    assert "ok" in out
+
+
+@needs_node
+def test_browser_history_malformed_samples_do_not_break_valid_ones():
+    out = _run_history_test(
+        _server_state_prologue()
+        + """
+const h = H.createHistory();
+h.record(serverState(
+  {
+    "agents-a": [
+      null,
+      "not-an-object",
+      sample(NaN),
+      { sample_state: "running", sampled_at: "bad" },
+      sample(100),
+      sample(103),
+    ],
+  },
+  ["agents-a"]
+));
+const cpu = h.series("agents-a", "cpu");
+assert.deepEqual(cpu.map((p) => p.t), [100, 103]);
+console.log("ok");
+"""
+    )
+    assert "ok" in out
+
+
+@needs_node
+def test_browser_history_gap_marks_real_collection_failures():
+    out = _run_history_test(
+        _server_state_prologue()
+        + """
+const h = H.createHistory();
+// 60 s between samples: the proxy collected nothing in between.
+h.record(serverState({ "agents-a": [sample(100), sample(160), sample(163)] }, ["agents-a"]));
+const cpu = h.series("agents-a", "cpu");
+assert.equal(cpu[1].gap_before, true);
+assert.equal(cpu[2].gap_before, false);
+console.log("ok");
+"""
+    )
+    assert "ok" in out
+
+
+@needs_node
+def test_browser_history_without_field_uses_browser_ingestion():
+    out = _run_history_test(
+        HISTORY_PROLOGUE
+        + """
+const h = H.createHistory();
+// A payload without resource_history keeps the compatibility path.
+h.record(state([view("a", 100)]));
+h.record(state([view("a", 103)]));
+assert.equal(h.series("a", "cpu").length, 2);
+console.log("ok");
+"""
+    )
+    assert "ok" in out
+
+
+@needs_node
+def test_browser_history_drops_removed_sandboxes_on_server_path():
+    out = _run_history_test(
+        _server_state_prologue()
+        + """
+const h = H.createHistory();
+h.record(serverState(
+  { "agents-a": [sample(100)], "agents-b": [sample(100)] },
+  ["agents-a", "agents-b"]
+));
+assert.equal(h.series("agents-b", "cpu").length, 1);
+// b disappeared from the complete sandboxes list: its cache entry goes.
+h.record(serverState({ "agents-a": [sample(103)] }, ["agents-a"]));
+assert.deepEqual(h.series("agents-b", "cpu"), []);
+assert.equal(h.series("agents-a", "cpu").length, 1);
+console.log("ok");
+"""
+    )
+    assert "ok" in out
+
+
+def test_browser_history_header_states_proxy_ownership():
+    js = (DASHBOARD_DIR / "dashboard-metrics.js").read_text()
+    assert "proxy-owned" in js or "The running proxy collects" in js
+    assert "projection" in js
+
+
 @needs_node
 def test_history_stores_are_independent():
     out = _run_history_test(
