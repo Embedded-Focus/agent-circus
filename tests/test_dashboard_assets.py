@@ -67,14 +67,15 @@ needs_node = pytest.mark.skipif(
 )
 
 
-def _run_charts_test(script: str) -> str:
-    """Run a Node script against the real chart adapter modules.
+def _run_node_test(script: str, *module_paths: Path) -> str:
+    """Run a Node test script with paths to shipped modules.
 
-    The script receives the dashboard-metrics.js path as argv[2] and
-    the dashboard-charts.js path as argv[3] and must require both
-    itself, so the tests always execute the shipped implementation.
+    Node receives each module path in *module_paths* as consecutive
+    arguments starting at ``process.argv[2]``. The script must require
+    the modules it needs.
 
     :param script: JavaScript source of the test.
+    :param module_paths: Module paths passed to the Node script.
     :returns: The stdout of the script.
     :raises AssertionError: If Node exits non-zero.
     """
@@ -83,7 +84,7 @@ def _run_charts_test(script: str) -> str:
         path = fh.name
     try:
         result = subprocess.run(
-            ["node", path, str(METRICS_JS), str(CHARTS_JS)],
+            ["node", path, *(str(module_path) for module_path in module_paths)],
             capture_output=True,
             text=True,
             check=False,
@@ -97,27 +98,11 @@ def _run_charts_test(script: str) -> str:
 def _run_history_test(script: str) -> str:
     """Run a Node script against the real dashboard-metrics.js module.
 
-    The script receives the module path as argv[2] and must require it
-    itself, so the tests always execute the shipped implementation.
-
     :param script: JavaScript source of the test.
     :returns: The stdout of the script.
     :raises AssertionError: If Node exits non-zero.
     """
-    with tempfile.NamedTemporaryFile("w", suffix=".js", delete=False) as fh:
-        fh.write(script)
-        path = fh.name
-    try:
-        result = subprocess.run(
-            ["node", path, str(METRICS_JS)],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-    finally:
-        Path(path).unlink(missing_ok=True)
-    assert result.returncode == 0, result.stderr
-    return result.stdout
+    return _run_node_test(script, METRICS_JS)
 
 
 #: Common prologue of a history test: require the module and provide
@@ -740,7 +725,7 @@ def test_resource_chart_line_uses_resolved_metric_color():
     alone cannot catch a resolveColorVar that always returns the
     fallback.
     """
-    out = _run_charts_test(
+    out = _run_node_test(
         """
 const assert = require("assert");
 const path = require("path");
@@ -801,7 +786,9 @@ created.length = 0;
 C.createResourceChart(host, points, {});
 assert.equal(created[0].series[1].stroke, "#2a78d6");
 console.log("ok");
-"""
+""",
+        METRICS_JS,
+        CHARTS_JS,
     )
     assert "ok" in out
 
