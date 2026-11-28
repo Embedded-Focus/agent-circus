@@ -23,6 +23,7 @@ DASHBOARD_DIR = (
 )
 
 METRICS_JS = DASHBOARD_DIR / "dashboard-metrics.js"
+CHARTS_JS = DASHBOARD_DIR / "dashboard-charts.js"
 
 REQUIRED_IDS = [
     "live-status",
@@ -64,6 +65,33 @@ REQUIRED_IDS = [
 needs_node = pytest.mark.skipif(
     shutil.which("node") is None, reason="node is not installed"
 )
+
+
+def _run_charts_test(script: str) -> str:
+    """Run a Node script against the real chart adapter modules.
+
+    The script receives the dashboard-metrics.js path as argv[2] and
+    the dashboard-charts.js path as argv[3] and must require both
+    itself, so the tests always execute the shipped implementation.
+
+    :param script: JavaScript source of the test.
+    :returns: The stdout of the script.
+    :raises AssertionError: If Node exits non-zero.
+    """
+    with tempfile.NamedTemporaryFile("w", suffix=".js", delete=False) as fh:
+        fh.write(script)
+        path = fh.name
+    try:
+        result = subprocess.run(
+            ["node", path, str(METRICS_JS), str(CHARTS_JS)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+    finally:
+        Path(path).unlink(missing_ok=True)
+    assert result.returncode == 0, result.stderr
+    return result.stdout
 
 
 def _run_history_test(script: str) -> str:
@@ -700,6 +728,82 @@ def test_resource_lines_have_one_color_per_metric():
         assert css.count(name + ":") == 3, f"{name} not in all theme blocks"
     # The shared legend mark shows all four metric colors.
     assert "var(--metric-cpu) 0 25%" in css
+
+
+@needs_node
+def test_resource_chart_line_uses_resolved_metric_color():
+    """Behavior check: uPlot receives the resolved CSS variable color.
+
+    A stubbed getComputedStyle and uPlot prove that resolveColorVar
+    really reads the metric variable (trimmed) and that a missing or
+    empty variable falls back to the accent color. Source-string tests
+    alone cannot catch a resolveColorVar that always returns the
+    fallback.
+    """
+    out = _run_charts_test(
+        """
+const assert = require("assert");
+const path = require("path");
+require(path.resolve(process.argv[2]));  // dashboard-metrics.js
+require(path.resolve(process.argv[3]));  // dashboard-charts.js
+const C = globalThis.AgentCircusCharts;
+assert(C && typeof C.createResourceChart === "function");
+
+// Theme values the adapter resolves at chart creation.
+let vars = { "--accent": "#2a78d6", "--metric-memory": "  #7a52c7  " };
+const asked = [];
+globalThis.document = { documentElement: {} };
+globalThis.getComputedStyle = () => ({
+  getPropertyValue(name) {
+    asked.push(name);
+    return vars[name] === undefined ? "" : vars[name];
+  },
+});
+globalThis.ResizeObserver = class {
+  observe() {}
+  disconnect() {}
+};
+
+const created = [];
+globalThis.uPlot = function (opts) {
+  created.push(opts);
+  this.destroy = () => {};
+};
+
+const points = [
+  { t: 100, percent: 40, used_bytes: null, available_bytes: null, total_bytes: null },
+  { t: 103, percent: 50, used_bytes: null, available_bytes: null, total_bytes: null },
+];
+const host = { clientWidth: 320, setAttribute() {} };
+
+C.createResourceChart(host, points, { colorVar: "--metric-memory" });
+assert.equal(created.length, 1);
+// The requested variable is the one read, and its trimmed value
+// becomes the uPlot line color.
+assert.ok(asked.includes("--metric-memory"), "metric variable not read");
+assert.equal(created[0].series[1].stroke, "#7a52c7");
+
+// A missing variable falls back to the accent color.
+vars = { "--accent": "#2a78d6" };
+created.length = 0;
+C.createResourceChart(host, points, { colorVar: "--metric-missing" });
+assert.equal(created[0].series[1].stroke, "#2a78d6");
+
+// An empty (whitespace-only) variable also falls back.
+vars = { "--accent": "#2a78d6", "--metric-memory": "   " };
+created.length = 0;
+C.createResourceChart(host, points, { colorVar: "--metric-memory" });
+assert.equal(created[0].series[1].stroke, "#2a78d6");
+
+// Without a colorVar option the accent color is used directly.
+vars = { "--accent": "#2a78d6", "--metric-memory": "#7a52c7" };
+created.length = 0;
+C.createResourceChart(host, points, {});
+assert.equal(created[0].series[1].stroke, "#2a78d6");
+console.log("ok");
+"""
+    )
+    assert "ok" in out
 
 
 def test_dashboard_js_renders_resource_charts():
