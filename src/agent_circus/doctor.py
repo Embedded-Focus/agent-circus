@@ -17,7 +17,7 @@ module keeps three layers apart:
 Redaction contract: results carry names, paths, ports, and versions,
 but never environment variable values, key material, tokens, or file
 contents. Subprocess output is reduced to short fixed summaries at the
-probe boundary; :func:`sanitize_error` is the single place where an
+probe boundary; :func:`safe_error_detail` is the single place where an
 exception becomes report text.
 """
 
@@ -52,7 +52,7 @@ from .config import (
     sandbox_name_for_workspace,
 )
 from .daemons import build_status_script, parse_status_output
-from .exceptions import AgentCircusError, ConfigurationError
+from .exceptions import AgentCircusError, ConfigurationError, MsbNotFoundError
 from .exec_ import (
     S6_PID1_COMM,
     build_exec_args,
@@ -71,6 +71,7 @@ from .msb import (
     expected_msb_version,
     is_bundled_msb,
     probe_version,
+    remediation_hint,
     resolve_msb_binary,
 )
 from .sandbox import (
@@ -230,22 +231,56 @@ def _summary_segments(summary: dict[str, int]) -> list[str]:
     return segments
 
 
-def sanitize_error(error: BaseException, limit: int = _MAX_DETAIL_CHARS) -> str:
-    """Reduce an exception to a redacted one-line report string.
+def safe_error_detail(error: BaseException, limit: int = _MAX_DETAIL_CHARS) -> str:
+    """Return allowlisted diagnostic detail without command output.
 
     This is the single boundary where an exception becomes report text.
-    It keeps only the message (which for agent-circus errors is built
-    from known fields, never from raw environment data) and truncates
-    it. Never use ``repr()`` of configuration or environment objects.
+    Raw stderr, stdout, and unknown exception messages are untrusted:
+    they can carry tokens, key material, or file contents, so they never
+    enter a report. Each known exception type contributes only
+    repository-owned facts:
+
+    - ``MsbCommandError``: the return code, plus a static remediation
+      hint when the (untrusted) stderr matches a known failure. The hint
+      text itself is repository-owned, never echoed stderr.
+    - ``MsbNotFoundError``: the repository's installation guidance.
+    - ``ConfigurationError``: a fixed pointer to the configuration
+      files; the type does not distinguish structural text from a raw
+      configuration value.
+    - ``OSError`` and unknown types: the exception class name and a
+      fixed description.
+
+    The length limit is defense in depth only; it is not the redaction
+    mechanism.
 
     :param error: The caught exception.
     :param limit: Maximum character count.
-    :returns: A single-line, truncated message.
+    :returns: A single-line, safe detail string.
     """
-    text = " ".join(str(error).split())
-    if len(text) > limit:
-        text = text[: limit - 1] + "…"
-    return text
+    if isinstance(error, MsbCommandError):
+        parts = [f"msb command failed (exit code {error.returncode})"]
+        hint = remediation_hint(error.stderr or "")
+        if hint:
+            parts.append(hint.removeprefix(" Hint:").strip())
+        text = ". ".join(parts) + "."
+    elif isinstance(error, MsbNotFoundError):
+        text = (
+            "No msb binary was found. Install the 'microsandbox' Python "
+            "package (it bundles msb), put msb on PATH, or set [msb] "
+            "binary in the config file."
+        )
+    elif isinstance(error, ConfigurationError):
+        text = (
+            "The configuration could not be read or parsed. The command "
+            "output names the exact error; fix the project config "
+            ".agent-circus/config.toml or the user config "
+            "~/.config/agent-circus/config.toml."
+        )
+    elif isinstance(error, OSError):
+        text = f"{type(error).__name__}: a host system error occurred."
+    else:
+        text = f"{type(error).__name__}: an unexpected error occurred."
+    return text[:limit]
 
 
 def skip_result(check_id: str, reason: str) -> DoctorResult:
@@ -508,20 +543,20 @@ def build_context(workspace: Path, *, verbose: bool = False) -> DoctorContext:
     try:
         context.config = load_config(context.workspace)
     except AgentCircusError as e:
-        context.config_error = sanitize_error(e)
+        context.config_error = safe_error_detail(e)
     try:
         context.binary = resolve_msb_binary(
             context.config.binary if context.config else None
         )
     except AgentCircusError as e:
-        context.binary_error = sanitize_error(e)
+        context.binary_error = safe_error_detail(e)
     if context.binary is not None:
         context.invoker = MsbInvoker(context.binary)
         try:
             result = context.invoker.run(build_list_args(running_only=False))
             context.sandboxes = parse_sandbox_list_output(result.stdout)
         except AgentCircusError as e:
-            context.list_error = sanitize_error(e)
+            context.list_error = safe_error_detail(e)
     if context.config is not None and context.sandboxes is not None:
         try:
             name = sandbox_name_for_workspace(context.workspace)
@@ -539,7 +574,7 @@ def build_context(workspace: Path, *, verbose: bool = False) -> DoctorContext:
                 parse_inspect_ports_ordered(context.inspect_output)
             )
         except AgentCircusError as e:
-            context.inspect_error = sanitize_error(e)
+            context.inspect_error = safe_error_detail(e)
     return context
 
 
@@ -653,7 +688,7 @@ def collect_results(context: DoctorContext) -> tuple[DoctorResult, ...]:
                     "ports.proxy",
                     DoctorStatus.SKIP,
                     "Skipped: the proxy port is not configured correctly.",
-                    detail=sanitize_error(e),
+                    detail=safe_error_detail(e),
                 )
             )
         else:
@@ -777,7 +812,7 @@ def check_config_paths(config: AgentCircusConfig, workspace: Path) -> DoctorResu
             "config.paths",
             DoctorStatus.FAIL,
             "The mount configuration is invalid.",
-            detail=sanitize_error(e),
+            detail=safe_error_detail(e),
             remedy="Fix the mount conflict in .agent-circus/config.toml.",
         )
     failures: list[str] = []
@@ -845,7 +880,7 @@ def check_workspace_worktree(workspace: Path) -> DoctorResult:
             "workspace.worktree",
             DoctorStatus.FAIL,
             "The workspace is a linked Git worktree.",
-            detail=sanitize_error(e),
+            detail=safe_error_detail(e),
             remedy="Run agent-circus from the main checkout.",
         )
     return DoctorResult(
@@ -931,7 +966,7 @@ def check_workspace_skill_links(
             "workspace.skill_links",
             DoctorStatus.SKIP,
             "Skipped: the configured mounts are invalid.",
-            detail=sanitize_error(e),
+            detail=safe_error_detail(e),
         )
     broken = find_broken_skill_links(skill_dirs, mounts)
     if not broken:
@@ -1423,7 +1458,7 @@ def check_sandbox_disks(
             "sandbox.disks",
             DoctorStatus.SKIP,
             "Skipped: the sandbox disk configuration is unreadable.",
-            detail=sanitize_error(e),
+            detail=safe_error_detail(e),
         )
     problems = disk_drift_problems(config, name, guest)
     if not problems:
@@ -1470,7 +1505,7 @@ def check_sandbox_mounts(
             "sandbox.mounts",
             DoctorStatus.SKIP,
             "Skipped: the sandbox mounts are unreadable.",
-            detail=sanitize_error(e),
+            detail=safe_error_detail(e),
         )
     missing: list[str] = []
     if worktree_mirror_mount_missing(config, workspace, binds):
@@ -1518,7 +1553,7 @@ def check_sandbox_host_cas(
             "sandbox.host_cas",
             DoctorStatus.SKIP,
             "Skipped: the host CA probe failed.",
-            detail=sanitize_error(e),
+            detail=safe_error_detail(e),
         )
     answer = (result.stdout or "").strip()
     if answer not in ("present", "absent"):
@@ -1570,7 +1605,7 @@ def check_sandbox_exec(
             "sandbox.exec",
             DoctorStatus.FAIL,
             "Could not run a command in the sandbox.",
-            detail=sanitize_error(e),
+            detail=safe_error_detail(e),
             remedy="Check 'agent-circus ps', or re-create the sandbox: "
             "agent-circus rm -f && agent-circus up",
         )
@@ -1619,7 +1654,7 @@ def check_sandbox_init(
             "sandbox.init",
             DoctorStatus.FAIL,
             "Could not read PID 1 in the sandbox.",
-            detail=sanitize_error(e),
+            detail=safe_error_detail(e),
             remedy="Re-create the sandbox: agent-circus rm -f && agent-circus up",
         )
     if (result.stdout or "").strip() == S6_PID1_COMM:
@@ -1669,7 +1704,7 @@ def check_sandbox_docker(
             "sandbox.docker",
             DoctorStatus.FAIL,
             "dockerd did not answer 'docker info' in the sandbox.",
-            detail=sanitize_error(e),
+            detail=safe_error_detail(e),
             remedy=f"Check the dockerd log in the guest: msb exec {name} -- "
             "cat /tmp/dockerd.log",
         )
@@ -1716,7 +1751,7 @@ def check_sandbox_ssh_agent(
             "sandbox.ssh_agent",
             DoctorStatus.FAIL,
             "The SSH agent probe failed to run.",
-            detail=sanitize_error(e),
+            detail=safe_error_detail(e),
             remedy="Re-create the sandbox: agent-circus rm -f && agent-circus up",
         )
     if result.returncode == 0:
@@ -1800,7 +1835,7 @@ def check_sandbox_daemons(
             "sandbox.daemons",
             DoctorStatus.SKIP,
             "Skipped: the daemon status could not be read.",
-            detail=sanitize_error(e),
+            detail=safe_error_detail(e),
         )
     if result.returncode != 0:
         return DoctorResult(
@@ -1929,7 +1964,7 @@ def check_sandbox_router(
             "sandbox.router",
             DoctorStatus.FAIL,
             "The router status could not be read.",
-            detail=sanitize_error(e),
+            detail=safe_error_detail(e),
             remedy="Run: agent-circus up",
         )
     if (result.stdout or "").strip() == "up":

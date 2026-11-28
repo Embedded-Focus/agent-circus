@@ -2,7 +2,7 @@
 
 import json
 from pathlib import Path
-from typing import ClassVar
+from typing import Any, ClassVar, cast
 
 import pytest
 from typer.testing import CliRunner
@@ -11,6 +11,7 @@ import agent_circus.doctor as doctor_module
 from agent_circus.cli import app
 from agent_circus.exceptions import AgentCircusError
 from agent_circus.hostports import pick_free_port
+from agent_circus.msb import MsbCommandError
 
 runner = CliRunner()
 
@@ -283,3 +284,64 @@ def test_doctor_text_counts_sandbox_skips(doctor_env):
     assert result.exit_code == 0
     assert "skipped" in result.output.splitlines()[-1]
     assert "WARN" in result.output
+
+
+def test_doctor_json_verbose_never_leaks_command_error_secrets(doctor_env):
+    """Command error message and stderr must not reach the JSON report."""
+    secret_message = "msb list failed with exit code 1: token MSG-SECRET-1"
+    secret_stderr = "substitution trace STDERR-SECRET-2"
+
+    class CommandErrorInvoker(FakeInvoker):
+        def run(self, args, **kwargs):
+            self.behavior.setdefault("invocations", []).append(args)
+            if args[0] == "list":
+                raise MsbCommandError(
+                    secret_message, returncode=1, stderr=secret_stderr
+                )
+            return super().run(args, **kwargs)
+
+    doctor_module.MsbInvoker = cast("Any", CommandErrorInvoker)
+    result = runner.invoke(
+        app,
+        ["doctor", "--workspace", str(doctor_env), "--format", "json", "--verbose"],
+    )
+    assert result.exit_code == 1
+    for marker in (secret_message, secret_stderr):
+        assert marker not in result.output
+
+
+def test_doctor_json_never_leaks_configuration_secrets(doctor_env):
+    """A configuration value echoed in a parse error must not leak."""
+    secret = "CFG-STORE-SECRET"
+    user_config = doctor_env / "xdg-config" / "agent-circus"
+    user_config.mkdir(parents=True)
+    (user_config / "config.toml").write_text(f'[skills]\nstore = "{secret}"\n')
+    result = runner.invoke(
+        app,
+        ["doctor", "--workspace", str(doctor_env), "--format", "json", "--verbose"],
+    )
+    assert result.exit_code == 1
+    assert secret not in result.output
+    assert "config.parse" in result.output
+
+
+def test_doctor_text_keeps_safe_permission_remedy(doctor_env):
+    """A known storage permission failure keeps the static remedy text."""
+    import agent_circus.doctor as dm
+    from agent_circus.msb import MsbCommandError
+
+    class PermissionInvoker(FakeInvoker):
+        def run(self, args, **kwargs):
+            self.behavior.setdefault("invocations", []).append(args)
+            if args[0] == "list":
+                raise MsbCommandError(
+                    "msb list failed with exit code 1",
+                    returncode=1,
+                    stderr="'/msb' is not owned by this account",
+                )
+            return super().run(args, **kwargs)
+
+    dm.MsbInvoker = cast("Any", PermissionInvoker)
+    result = runner.invoke(app, ["doctor", "--workspace", str(doctor_env)])
+    assert result.exit_code == 1
+    assert "owned by another account" in result.output

@@ -27,12 +27,17 @@ from agent_circus.doctor import (
     check_workspace_worktrees,
     collect_results,
     probe_proxy_port,
-    sanitize_error,
+    safe_error_detail,
     skill_link_inputs,
     skip_result,
 )
-from agent_circus.exceptions import AgentCircusError, MsbNotFoundError
+from agent_circus.exceptions import (
+    AgentCircusError,
+    ConfigurationError,
+    MsbNotFoundError,
+)
 from agent_circus.hostports import pick_free_port
+from agent_circus.msb import MsbCommandError
 
 PASS = DoctorStatus.PASS
 WARN = DoctorStatus.WARN
@@ -183,19 +188,61 @@ def test_check_ids_are_stable_and_not_derived_from_display_text():
         assert " " not in check_id
 
 
-# --- Error sanitizing --------------------------------------------------------
+# --- Safe error boundary ------------------------------------------------------
 
 
-def test_sanitize_error_flattens_and_truncates():
-    error = AgentCircusError("line one\nline two\n" + "x" * 500)
-    text = sanitize_error(error, limit=50)
-    assert "\n" not in text
+def test_safe_error_detail_never_carries_the_message():
+    error = AgentCircusError("line one\nSECRET-TOKEN-1\n" + "x" * 500)
+    text = safe_error_detail(error, limit=50)
+    assert "SECRET-TOKEN-1" not in text
     assert len(text) <= 50
-    assert text.endswith("…")
 
 
-def test_sanitize_error_keeps_short_message():
-    assert sanitize_error(AgentCircusError("boom")) == "boom"
+def test_safe_error_detail_for_msb_command_error_is_typed():
+    error = MsbCommandError(
+        "msb list failed with exit code 1: token MSG-SECRET",
+        returncode=1,
+        stderr="path substitution STDERR-SECRET",
+    )
+    text = safe_error_detail(error)
+    assert "MSG-SECRET" not in text
+    assert "STDERR-SECRET" not in text
+    assert "exit code 1" in text
+
+
+def test_safe_error_detail_keeps_known_msb_remediation_hint():
+    error = MsbCommandError(
+        "msb list failed",
+        returncode=1,
+        stderr="'/msb' is not owned by this account",
+    )
+    text = safe_error_detail(error)
+    assert "owned by another account" in text
+    assert "'/msb'" not in text
+
+
+def test_safe_error_detail_for_msb_not_found_is_static():
+    text = safe_error_detail(MsbNotFoundError("weird MSG-SECRET text"))
+    assert "MSG-SECRET" not in text
+    assert "microsandbox" in text
+
+
+def test_safe_error_detail_for_configuration_error_is_generic():
+    text = safe_error_detail(ConfigurationError("store 'CFG-SECRET' is bad"))
+    assert "CFG-SECRET" not in text
+    assert "config.toml" in text
+
+
+def test_safe_error_detail_for_unknown_exception_names_the_class_only():
+    text = safe_error_detail(RuntimeError("boom UNK-SECRET"))
+    assert "UNK-SECRET" not in text
+    assert text.startswith("RuntimeError")
+
+
+def test_safe_error_detail_for_oserror_names_the_class_only():
+    text = safe_error_detail(OSError("disk full OS-SECRET"))
+    assert "OS-SECRET" not in text
+    assert text.startswith("OSError")
 
 
 # --- Individual checks -------------------------------------------------------
@@ -222,9 +269,9 @@ def test_check_host_git_warns_when_missing():
 
 def test_check_config_parse_passes_and_fails():
     assert check_config_parse(AgentCircusConfig(), None).status is PASS
-    failed = check_config_parse(None, "Invalid TOML in config.toml")
+    failed = check_config_parse(None, safe_error_detail(ConfigurationError("bad")))
     assert failed.status is FAIL
-    assert failed.detail == "Invalid TOML in config.toml"
+    assert failed.detail is not None
     assert failed.remedy is not None
     assert "config.toml" in failed.remedy
 
@@ -283,11 +330,17 @@ def test_check_msb_storage_passes_after_successful_list():
     assert result.status is PASS
 
 
-def test_check_msb_storage_fails_with_list_error():
-    result = check_msb_storage(None, "msb list failed: permission denied")
+def test_check_msb_storage_fails_with_safe_detail():
+    error = MsbCommandError(
+        "msb list failed with exit code 1",
+        returncode=1,
+        stderr="'/msb' is not owned by this account",
+    )
+    result = check_msb_storage(None, safe_error_detail(error))
     assert result.status is FAIL
     assert result.detail is not None
-    assert "permission denied" in result.detail
+    assert "owned by another account" in result.detail
+    assert "permission denied" not in result.detail
     assert result.remedy is not None
 
 
