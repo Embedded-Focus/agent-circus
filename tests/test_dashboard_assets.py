@@ -240,41 +240,57 @@ def test_dashboard_js_both_api_paths_use_fatal_rejection_helper():
     assert js.count("response.status === 409") == 0
 
 
-def test_dashboard_js_traffic_chart_shows_scale_totals_and_legend():
+def _charts_js() -> str:
+    return (DASHBOARD_DIR / "dashboard-charts.js").read_text()
+
+
+def test_full_traffic_chart_uses_uplot_with_totals_and_range():
     js = _js()
-    # Legend labels with visible mark shapes.
-    assert "connections per 10 s" in js
-    assert "request errors" in js
-    assert '"lg-mark lg-x", "×"' in js
+    charts = _charts_js()
+    # Both full traffic call sites use the adapter (the count includes
+    # the function definition); the table miniSparkline stays native SVG.
+    assert js.count("trafficChart(buckets)") == 3
+    assert "function miniSparkline(counts, label)" in js
+    assert "createElementNS" in js
     # Visible totals, readable without pointer movement.
     assert " connections · " in js
     assert " errors in 10 min" in js
-    # Automatic vertical scale: zero bottom, minimum maximum of 1.
-    assert "maxConn === null || maxConn < 1" in js
     # Time labels under the plot.
     assert '"10 min ago"' in js
     assert '"now"' in js
+    # uPlot series labels: the legend explains both series.
+    assert 'label: "Connections"' in charts
+    assert 'label: "Request error"' in charts
+    # Error series: connection value when the bucket has errors, else null.
+    assert "bucket.errors > 0 ? count : null" in charts
+    # Automatic vertical scale: zero bottom, minimum maximum of 1.
+    assert "Math.max(1, dataMax)" in charts
+    # Zero and one bucket never create invalid data.
+    assert "buckets.length === 0" in charts
+    assert "u.data[0].length <= 1" in charts
 
 
 @needs_node
-def test_traffic_empty_and_single_bucket_draw_valid_coordinates():
+def test_traffic_series_data_covers_bucket_edge_cases():
     out = _run_history_test(
         HISTORY_PROLOGUE
         + """
-// No buckets: the bounds stay finite and chartX stays inside the plot.
+// The fixed ten-minute window stays finite for empty and thin series.
 const bounds = H.chartTimeBounds([]);
 assert.equal(Number.isFinite(bounds.start), true);
 assert.equal(Number.isFinite(bounds.end), true);
-assert.ok(H.chartX(bounds.start, bounds, 240) >= 0);
-assert.ok(H.chartX(bounds.end, bounds, 240) <= 240);
 // One bucket sits at the right edge of the ten-minute window.
 const one = [{ t: 500, connections: 3, errors: 0, bytes: 0 }];
 const b1 = H.chartTimeBounds(one);
 assert.equal(H.chartX(500, b1, 240), 240);
-// Sixty zero buckets: scale fallback keeps the division safe.
+// Sixty zero buckets: the peak is 0, so the scale must fall back to 1.
 const zeros = Array.from({ length: 60 }, (_, i) => ({ t: i * 10, connections: 0 }));
 assert.equal(H.seriesPeak(zeros, "connections"), 0);
-// Error buckets carry a finite timestamp for the × marks.
+// One large spike dominates the scale.
+const spike = zeros.slice();
+spike[30] = { t: 300, connections: 80, errors: 0, bytes: 0 };
+assert.equal(H.seriesPeak(spike, "connections"), 80);
+// Error buckets carry finite timestamps for the marker positions.
 const errs = [
   { t: 0, connections: 1, errors: 2, bytes: 10 },
   { t: 10, connections: 0, errors: 0, bytes: 0 },
@@ -357,8 +373,22 @@ def test_sandbox_table_uses_fixed_layout_without_scrollbar():
     assert "min-width" not in _css_rule(".sandbox-list")
 
 
+def test_page_uses_wide_layout_with_centered_detail_view():
+    # The page is wider than the old 1180 px.
+    body = _css_rule("body")
+    assert "max-width: 1480px" in body
+    assert "1180px" not in body
+    # The detail view keeps the former width and is centered.
+    detail = _css_rule("#view-detail")
+    assert "max-width: 1180px" in detail
+    assert "margin: 0 auto" in detail
+    # The name column keeps a stable share of the table.
+    name_col = _css_rule("th.col-name")
+    assert "width: 22%" in name_col
+
+
 def test_sandbox_table_hides_secondary_columns_at_medium_width():
-    medium = _css_media_block("(max-width: 1050px)")
+    medium = _css_media_block("(max-width: 1360px)")
     for col in ("col-workspace", "col-problems", "col-age"):
         assert col in medium, f"medium breakpoint keeps {col} visible"
     assert "display: none" in medium
@@ -380,45 +410,169 @@ def test_sandbox_cells_wrap_instead_of_widening_the_page():
     assert "white-space: normal" in _css_rule(".sandbox-list th")
 
 
-def test_dashboard_js_hover_uses_single_overlay_and_timestamps():
+def test_detail_hints_panel_hides_when_sandbox_has_no_hints():
     js = _js()
-    # Exactly one overlay factory: one transparent hit region per chart.
-    assert js.count('"chart-overlay"') == 1
-    assert js.count('setAttribute("fill", "transparent")') == 1
-    for needle in ("pointermove", "pointerleave", "nearestPointIndex", "chartX("):
-        assert needle in js, f"dashboard.js lacks {needle}"
-    # The per-point hover rectangles are gone.
-    assert "mouseenter" not in js
+    # The panel is hidden for an empty hint list and shown otherwise;
+    # renderDetail sets both states, so navigation between sandboxes
+    # always lands in the correct one.
+    assert "hints.length === 0" in js
+    assert "hintsEl.hidden = true" in js
+    assert "hintsEl.hidden = false" in js
+    hidden_at = js.index("hintsEl.hidden = true")
+    shown_at = js.index("hintsEl.hidden = false")
+    guard_at = js.rindex("hints.length === 0", 0, hidden_at)
+    assert hidden_at > guard_at
+    assert shown_at > guard_at
+    # No placeholder text in the panel.
+    assert "No hints" not in js
+    assert "no problems" not in js
 
 
-def test_dashboard_js_detailed_charts_support_keyboard():
+def test_detail_hints_panel_hides_when_sandbox_has_no_hints_placeholder():
+    # The healthy detail body keeps the section markup; only the
+    # panel's hidden state changes between navigations.
+    index = _index()
+    assert 'id="detail-hints"' in index
+
+
+def test_ram_is_the_visible_memory_label():
     js = _js()
-    for key in ('"ArrowLeft"', '"ArrowRight"', '"Escape"'):
-        assert key in js, f"dashboard.js does not handle {key}"
-    # Charts are focusable for the keyboard selection.
-    assert 'setAttribute("tabindex", "0")' in js
-    # Focus selects the newest valid point through the same update path.
-    assert "select(valid[valid.length - 1])" in js
+    # Chart label and table column label both say RAM.
+    assert 'memory: "RAM"' in js
+    assert '{ cls: "col-memory", label: "RAM" }' in js
+    # Internal identifiers keep the memory names.
+    assert '"memory"' in js
+    assert "memory_used_bytes" in js
+    assert "memory_limit_bytes" in js
+    assert '"col-memory"' in js  # CSS class is unchanged
+
+
+def test_required_resources_show_unavailable_state():
+    js = _js()
+    # resourceChartBlock takes a required flag.
+    assert "function resourceChartBlock(sandboxName, id, res, required)" in js
+    # The explicit unavailable block.
+    assert '"Not available"' in js
+    assert '"No " + missingLabel + " samples are available."' in js
+    # CPU, RAM and root disk are required; Docker disk stays optional.
+    assert 'id !== "disk:docker"' in js
+    assert 'RESOURCE_SERIES_IDS = ["cpu", "memory", "disk:root", "disk:docker"]' in js
+    # A running sandbox with RAM data keeps used and available bytes.
+    assert 'used, " +' in js  # metricCurrentText memory branch
+    assert '" available"' in js
+
+
+def test_old_full_svg_chart_code_is_removed():
+    """Task 8 guard: the full SVG chart implementation must not return
+    behind dashboard.js; uPlot renders full charts only."""
+    js = _js()
+    for dead in (
+        "chart-overlay",
+        "addChartSelection",
+        "mouseenter",
+        "spark-tooltip",
+        "spark-holder",
+        "metricPointTip",
+        "framedChart",
+        "res-guide-labels",
+        "function sparkline(",
+    ):
+        assert dead not in js, f"dead full-chart code returned: {dead}"
+    # Full charts go through the adapter; compact percent rows stay SVG.
+    assert "createResourceChart(host, points" in js
+    assert "function percentChart(points, opts)" in js
+
+
+def test_uplot_adapter_provides_the_required_namespace():
+    charts = _charts_js()
+    assert "globalThis.AgentCircusCharts" in charts
+    for fn in (
+        "function createResourceChart(host, points, options)",
+        "function createTrafficChart(host, buckets, options)",
+        "function destroyAll()",
+    ):
+        assert fn in charts, f"adapter lacks {fn}"
+
+
+def test_uplot_adapter_lifecycle_destroys_instances_and_observers():
+    charts = _charts_js()
+    # Every chart registers its plot and its ResizeObserver...
+    assert "new ResizeObserver" in charts
+    assert "ro.observe(host)" in charts
+    # ...and destroyAll disconnects the observer and destroys the plot.
+    destroy_at = charts.index("function destroyAll()")
+    body = charts[
+        destroy_at : charts.index("}", charts.index("active = []", destroy_at))
+    ]
+    assert "ro.disconnect()" in body
+    assert "plot.destroy()" in body
+    assert "active = []" in body
+    # Rendering drops the charts before their hosts are replaced.
+    assert "charts.destroyAll()" in _js()
+    # Resize only on real width changes, not on every observer tick.
+    assert "width !== lastWidth" in charts
+    assert "plot.setSize(" in charts
+
+
+def test_uplot_adapter_reads_theme_colors_and_disables_zoom():
+    charts = _charts_js()
+    # Canvas needs concrete colors: they come from computed styles.
+    assert "getComputedStyle(document.documentElement)" in charts
+    for name in (
+        "--accent",
+        "--critical",
+        "--border",
+        "--text-primary",
+        "--text-muted",
+        "--surface-1",
+    ):
+        assert name in charts, f"adapter does not read {name}"
+    assert ".trim()" in charts
+    # Drag selection, zoom and pan are disabled.
+    assert "setScale: false" in charts
+    assert "x: false" in charts
+    assert "y: false" in charts
+
+
+def test_uplot_adapter_keeps_fixed_window_and_accessible_hosts():
+    charts = _charts_js()
+    # The x window is the fixed ten-minute range, in epoch ms.
+    assert "chartTimeBounds" in charts
+    assert "* 1000" in charts
+    # Hosts are named images for assistive technology.
+    assert 'host.setAttribute("role", "img")' in charts
+    assert 'host.setAttribute("aria-label"' in charts
+    # Fixed heights: resource detail 128 px, traffic KPI 80 px.
+    assert "RESOURCE_HEIGHT = 128" in charts
+    assert "TRAFFIC_HEIGHT = 80" in charts
 
 
 def _css() -> str:
     return (DASHBOARD_DIR / "dashboard.css").read_text()
 
 
-def test_dashboard_js_resource_charts_show_guides_and_labels():
+def test_full_resource_charts_use_uplot_guides_and_range():
     js = _js()
+    charts = _charts_js()
     # Visible time range under each detailed chart.
     assert '"10 min ago"' in js
     assert '"now"' in js
     # Shared legend of the resource section.
     for label in ("Line: used capacity", "Guides: 0%, 50%, 100%", "Break: no sample"):
         assert label in js, f"dashboard.js lacks legend label {label}"
-    # Fixed guide values of the detailed resource charts.
-    assert "GUIDE_LINES = [0, 50, 100]" in js
-    # HTML guide labels instead of stretched svg text.
-    assert "res-guide-labels" in js
-    # The plot grew from 64 to about 104 px.
-    assert "height: 104px" in _css()
+    # Guides at exactly 0 %, 50 % and 100 %, drawn by the y axis.
+    assert "splits = [0, 50, 100]" in charts
+    assert "return [0, 100]" in charts
+    # Gaps stay disconnected: null values and spanGaps false.
+    assert "spanGaps: false" in charts
+    assert "!point.gap_before" in charts
+    # The detail plot is 128 px tall (the adapter sizes the canvas; the
+    # host must not clip the legend, so it carries no fixed height).
+    assert "RESOURCE_HEIGHT = 128" in charts
+    assert "height: 128px" not in _css()
+    # Current value and summary stay as visible text outside the canvas.
+    assert "res-summary" in js
+    assert "seriesSummary(" in js
 
 
 def test_dashboard_js_resource_summary_uses_helpers():

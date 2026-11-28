@@ -67,6 +67,14 @@ STATIC_FILES: dict[str, tuple[str, str]] = {
         "vendor/xterm/addon-fit.js",
         "text/javascript; charset=utf-8",
     ),
+    "/vendor/uplot/uPlot.iife.min.js": (
+        "vendor/uplot/uPlot.iife.min.js",
+        "text/javascript; charset=utf-8",
+    ),
+    "/vendor/uplot/uPlot.min.css": (
+        "vendor/uplot/uPlot.min.css",
+        "text/css; charset=utf-8",
+    ),
 }
 
 #: Security headers on every dashboard response. The strict CSP allows
@@ -83,6 +91,17 @@ SECURITY_HEADERS: tuple[tuple[str, str], ...] = (
     ("X-Content-Type-Options", "nosniff"),
     ("Referrer-Policy", "no-referrer"),
     ("Cache-Control", "no-store"),
+)
+
+#: CSP of the normal dashboard page. Inline style *attributes* are
+#: allowed because uPlot sets canvas sizes, transforms and legend marks
+#: through dynamic style attributes. Inline style *elements* stay
+#: blocked (style-src-elem 'self'), as do inline scripts.
+DASHBOARD_CSP = (
+    "default-src 'self'; script-src 'self'; style-src 'self'; "
+    "style-src-elem 'self'; style-src-attr 'unsafe-inline'; "
+    "img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; "
+    "base-uri 'none'; form-action 'none'"
 )
 
 _LOOPBACK_NAMES = {"localhost", "127.0.0.1", "[::1]", "::1"}
@@ -305,7 +324,9 @@ class DashboardApp:
                 .read_bytes()
             )
             csp = None
-            if file_name == "shell.html":
+            if file_name == "index.html":
+                csp = DASHBOARD_CSP
+            elif file_name == "shell.html":
                 csp = (
                     "default-src 'self'; script-src 'self'; "
                     "style-src 'self' 'unsafe-inline'; img-src 'self' data:; "

@@ -1024,14 +1024,27 @@ def test_shell_page_has_relaxed_style_csp_and_ws_connect_src():
     assert b"connect-src 'self' ws://localhost:7700" in head
 
 
-def test_dashboard_page_keeps_strict_csp():
+def test_dashboard_page_allows_style_attributes_but_blocks_inline_style():
+    """uPlot sets canvas sizes and legend marks through style
+    attributes, so the dashboard policy allows those while inline
+    style elements and inline scripts stay blocked."""
     app = _shell_app(
         ShellManager(token="t", argv_factory=lambda s, w: [], notify=lambda l: None)
     )
     response = _respond(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n", app)
     head = response.split(b"\r\n\r\n", 1)[0]
     assert b"style-src 'self';" in head
-    assert b"unsafe-inline" not in head
+    assert b"style-src-elem 'self'" in head
+    assert b"style-src-attr 'unsafe-inline'" in head
+    assert b"script-src 'self'" in head
+    # No unsafe-inline outside the style-attr directive.
+    csp_line = next(
+        line
+        for line in head.split(b"\r\n")
+        if line.startswith(b"Content-Security-Policy")
+    )
+    without_attr = csp_line.replace(b"style-src-attr 'unsafe-inline'", b"")
+    assert b"unsafe-inline" not in without_attr
 
 
 def test_favicon_is_served_as_png():

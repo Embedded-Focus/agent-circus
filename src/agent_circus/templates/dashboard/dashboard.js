@@ -87,6 +87,13 @@
       : null;
   var history = metricHelpers ? metricHelpers.createHistory() : null;
 
+  // Full-chart adapter (vendored uPlot). A missing module only
+  // disables the full charts; compact sparklines and all text stay.
+  var charts =
+    typeof AgentCircusCharts === "object" && AgentCircusCharts
+      ? AgentCircusCharts
+      : null;
+
   /** Record one state payload into the history store (no-op without it). */
   function recordHistory(data) {
     if (history) history.record(data);
@@ -314,130 +321,6 @@
   var SVG_NS = "http://www.w3.org/2000/svg";
 
   /**
-   * Pointer and keyboard selection of the nearest chart point.
-   *
-   * Adds the chart's only hover hit region: one transparent overlay
-   * rect over the whole plot, plus a crosshair line and a tooltip.
-   * The pointer position maps to a timestamp in the visible range and
-   * nearestPointIndex selects the valid point closest to it. Drawing
-   * and selection share chartX, so the crosshair and the tooltip always
-   * describe the same horizontal position. The svg becomes focusable;
-   * focus selects the newest valid point, ArrowLeft and ArrowRight step
-   * through valid points, and Escape hides the exact-point display.
-   *
-   * :param holder: positioned div that contains the svg and tooltip
-   * :param svg: the chart svg; the crosshair and overlay are appended to it
-   * :param points: chart points, oldest first
-   * :param valueKey: property that must hold a finite number for the point to be selectable
-   * :param bounds: chartTimeBounds result for the horizontal mapping
-   * :param width: viewBox width of the svg
-   * :param height: viewBox height of the svg
-   * :param tipText: function(point) returning the tooltip text
-   */
-  function addChartSelection(holder, svg, points, valueKey, bounds, width, height, tipText) {
-    var tooltip = make("div", "spark-tooltip");
-    tooltip.style.display = "none";
-    var crosshair = document.createElementNS(SVG_NS, "line");
-    crosshair.setAttribute("y1", "0");
-    crosshair.setAttribute("y2", String(height));
-    crosshair.setAttribute("stroke", "var(--text-muted)");
-    crosshair.setAttribute("stroke-width", "1");
-    crosshair.setAttribute("vector-effect", "non-scaling-stroke");
-    crosshair.style.display = "none";
-    var overlay = document.createElementNS(SVG_NS, "rect");
-    overlay.setAttribute("x", "0");
-    overlay.setAttribute("y", "0");
-    overlay.setAttribute("width", String(width));
-    overlay.setAttribute("height", String(height));
-    overlay.setAttribute("fill", "transparent");
-    overlay.setAttribute("class", "chart-overlay");
-
-    // Indexes of the points a user can select.
-    var valid = [];
-    points.forEach(function (point, i) {
-      var value = point ? point[valueKey] : null;
-      if (
-        point &&
-        typeof point.t === "number" && isFinite(point.t) &&
-        typeof value === "number" && isFinite(value)
-      ) {
-        valid.push(i);
-      }
-    });
-    var selected = -1;
-
-    /** Show crosshair and tooltip for one point. Also used by the keyboard. */
-    function select(index) {
-      var point = points[index];
-      if (!point) return;
-      selected = index;
-      var x = metricHelpers ? metricHelpers.chartX(point.t, bounds, width) : 0;
-      crosshair.setAttribute("x1", x.toFixed(2));
-      crosshair.setAttribute("x2", x.toFixed(2));
-      crosshair.style.display = "";
-      tooltip.textContent = tipText(point);
-      tooltip.style.display = "block";
-      // Keep the tooltip inside its holder: measure holder and tooltip,
-      // then clamp the left position to the holder width.
-      var holderWidth = holder.clientWidth;
-      var tipWidth = tooltip.offsetWidth;
-      var svgRect = svg.getBoundingClientRect();
-      var pixelX = (x / width) * (svgRect.width || holderWidth);
-      var left = Math.max(0, Math.min(pixelX - tipWidth / 2, holderWidth - tipWidth));
-      tooltip.style.left = Math.round(left) + "px";
-      tooltip.style.top = "0";
-    }
-
-    function hide() {
-      tooltip.style.display = "none";
-      crosshair.style.display = "none";
-    }
-
-    overlay.addEventListener("pointermove", function (event) {
-      var rect = svg.getBoundingClientRect();
-      if (rect.width <= 0) return;
-      // SVG coordinate, then timestamp in the visible range.
-      var svgX = ((event.clientX - rect.left) / rect.width) * width;
-      var span = bounds.end - bounds.start;
-      var timestamp = bounds.start + (svgX / width) * span;
-      var index = metricHelpers
-        ? metricHelpers.nearestPointIndex(points, timestamp, valueKey)
-        : -1;
-      if (index < 0) {
-        hide();
-        return;
-      }
-      select(index);
-    });
-    overlay.addEventListener("pointerleave", hide);
-
-    svg.setAttribute("tabindex", "0");
-    svg.addEventListener("focus", function () {
-      if (valid.length > 0) select(valid[valid.length - 1]);
-    });
-    svg.addEventListener("blur", hide);
-    svg.addEventListener("keydown", function (event) {
-      if (valid.length === 0) return;
-      if (event.key === "ArrowLeft" || event.key === "ArrowRight") {
-        event.preventDefault();
-        var pos = valid.indexOf(selected);
-        if (pos < 0) pos = valid.length - 1;
-        var next =
-          event.key === "ArrowLeft"
-            ? Math.max(0, pos - 1)
-            : Math.min(valid.length - 1, pos + 1);
-        select(valid[next]);
-      } else if (event.key === "Escape") {
-        hide();
-      }
-    });
-
-    svg.append(crosshair);
-    svg.append(overlay);
-    holder.append(svg, tooltip);
-  }
-
-  /**
    * Visible totals line of the traffic panel: connections, bytes and
    * errors summed over the ten-minute window.
    */
@@ -456,162 +339,23 @@
     );
   }
 
-  /** Compact legend of the traffic panel. */
-  function trafficLegend() {
-    var row = make("div", "chart-legend");
-    row.append(legendItem("lg-line-area", "connections per 10 s"));
-    var errors = make("span", "chart-legend-item");
-    errors.append(make("span", "lg-mark lg-x", "×"), make("span", null, "request errors"));
-    row.append(errors);
-    return row;
-  }
-
   /**
-   * Traffic chart: line with a light filled area, × error marks, hover
-   * selection, visible time range and legend. The vertical scale is
-   * automatic with zero at the bottom and a minimum maximum of 1, so
-   * empty traffic never divides by zero.
+   * Full traffic chart on uPlot, with the visible time range below it.
+   * uPlot renders the line, the area fill, the error points and the
+   * live legend; the totals stay as plain text outside the canvas.
    */
-  function sparkline(buckets) {
-    var W = 240;
-    var H = 48;
-    var svg = document.createElementNS(SVG_NS, "svg");
-    svg.setAttribute("viewBox", "0 0 " + W + " " + H);
-    svg.setAttribute("preserveAspectRatio", "none");
-    svg.setAttribute("role", "img");
-    var maxConn = metricHelpers
-      ? metricHelpers.seriesPeak(buckets, "connections")
-      : null;
-    if (maxConn === null || maxConn < 1) maxConn = 1;
-    var totalConn = 0;
-    var totalBytes = 0;
-    var totalErrors = 0;
-    buckets.forEach(function (b) {
-      totalConn += b.connections;
-      totalBytes += b.bytes;
-      totalErrors += b.errors;
-    });
-    svg.setAttribute(
-      "aria-label",
-      "Traffic: " + totalConn + " connections, " + totalErrors +
-        " errors, " + fmtBytes(totalBytes) + " in 10 minutes"
-    );
-
-    // The window is fixed and ends at the newest bucket; drawing and
-    // selection share these timestamp positions (see chartX in
-    // dashboard-metrics.js).
-    var bounds = metricHelpers
-      ? metricHelpers.chartTimeBounds(buckets)
-      : { start: 0, end: 1 };
-    function x(t) {
-      return metricHelpers ? metricHelpers.chartX(t, bounds, W) : 0;
-    }
-    function y(v) {
-      return H - (v / maxConn) * (H - 4) - 2;
-    }
-
-    if (buckets.length === 0) {
-      // Quiet empty plot: a flat baseline, no line, area or marks.
-      var base = document.createElementNS(SVG_NS, "line");
-      base.setAttribute("x1", "0");
-      base.setAttribute("x2", String(W));
-      base.setAttribute("y1", String(H - 2));
-      base.setAttribute("y2", String(H - 2));
-      base.setAttribute("stroke", "var(--border)");
-      base.setAttribute("stroke-width", "1");
-      base.setAttribute("vector-effect", "non-scaling-stroke");
-      svg.append(base);
-    } else if (buckets.length === 1) {
-      // One bucket sits at the right edge of the ten-minute window; a
-      // dot stays visible where a line or area would collapse.
-      var only = buckets[0];
-      var dot = document.createElementNS(SVG_NS, "circle");
-      dot.setAttribute("cx", (x(only.t) - 2).toFixed(2));
-      dot.setAttribute("cy", y(only.connections).toFixed(2));
-      dot.setAttribute("r", "2.5");
-      dot.setAttribute("fill", "var(--accent)");
-      svg.append(dot);
-      if (only.errors > 0) svg.append(errorMark(x(only.t) - 2, H - 5));
-    } else {
-      // Area fill at 15 % opacity.
-      var area = document.createElementNS(SVG_NS, "polygon");
-      var points = "0," + H;
-      buckets.forEach(function (b) {
-        points += " " + x(b.t).toFixed(2) + "," + y(b.connections).toFixed(2);
-      });
-      points += " " + W + "," + H;
-      area.setAttribute("points", points);
-      area.setAttribute("fill", "var(--accent)");
-      area.setAttribute("fill-opacity", "0.15");
-      svg.append(area);
-
-      // 2 px line.
-      var line = document.createElementNS(SVG_NS, "polyline");
-      var lpoints = "";
-      buckets.forEach(function (b) {
-        lpoints +=
-          x(b.t).toFixed(2) + "," + y(b.connections).toFixed(2) + " ";
-      });
-      line.setAttribute("points", lpoints.trim());
-      line.setAttribute("fill", "none");
-      line.setAttribute("stroke", "var(--accent)");
-      line.setAttribute("stroke-width", "2");
-      line.setAttribute("stroke-linejoin", "round");
-      line.setAttribute("vector-effect", "non-scaling-stroke");
-      svg.append(line);
-
-      // Error marks: a small × above the baseline for each error bucket.
-      buckets.forEach(function (b) {
-        if (b.errors > 0) {
-          svg.append(errorMark(x(b.t), H - 5));
-        }
+  function trafficChart(buckets) {
+    var host = make("div", "chart-host chart-traffic");
+    if (charts) {
+      charts.createTrafficChart(host, buckets, {
+        ariaLabel:
+          "Traffic over the last 10 minutes, connections per 10 s. " +
+          trafficTotals(buckets),
       });
     }
-
-    // One overlay for the whole plot; selection by timestamp.
-    var holder = make("div", "spark-holder");
-    addChartSelection(
-      holder,
-      svg,
-      buckets,
-      "connections",
-      bounds,
-      W,
-      H,
-      function (b) {
-        return (
-          fmtClock(b.t) + " · " + b.connections + " connections · " +
-          b.errors + " errors · " + fmtBytes(b.bytes)
-        );
-      }
-    );
-    // Visible time range and legend; no pointer needed to read them.
     var block = make("div", "spark-block");
-    block.append(holder, sparkTimeLabels(), trafficLegend());
+    block.append(host, sparkTimeLabels());
     return block;
-  }
-
-  /**
-   * Small × error mark built from two crossed lines, so it keeps its
-   * shape in the stretched svg.
-   */
-  function errorMark(cx, cy) {
-    var group = document.createElementNS(SVG_NS, "g");
-    group.setAttribute("stroke", "var(--critical)");
-    group.setAttribute("stroke-width", "1");
-    [
-      [cx - 2.5, cy - 2.5, cx + 2.5, cy + 2.5],
-      [cx - 2.5, cy + 2.5, cx + 2.5, cy - 2.5],
-    ].forEach(function (coords) {
-      var part = document.createElementNS(SVG_NS, "line");
-      part.setAttribute("x1", String(coords[0]));
-      part.setAttribute("y1", String(coords[1]));
-      part.setAttribute("x2", String(coords[2]));
-      part.setAttribute("y2", String(coords[3]));
-      part.setAttribute("vector-effect", "non-scaling-stroke");
-      group.append(part);
-    });
-    return group;
   }
 
   // ---- resource metrics ------------------------------------------------------
@@ -674,23 +418,6 @@
     return null;
   }
 
-  /** Tooltip text of one history point. */
-  function metricPointTip(id, point) {
-    var text = fmtClock(point.t) + " · " + fmtPercent(point.percent);
-    if (point.used_bytes !== null) {
-      text +=
-        " · " + fmtBytes(point.used_bytes) + " used, " +
-        fmtBytes(point.available_bytes) + " avail";
-    }
-    return text;
-  }
-
-  /**
-   * Percent values that get a horizontal guide line on detailed
-   * resource charts; the labels echo them in plain HTML text.
-   */
-  var GUIDE_LINES = [0, 50, 100];
-
   /**
    * One legend entry: a visible mark shape plus its label.
    */
@@ -720,33 +447,11 @@
   }
 
   /**
-   * Detailed chart frame: the stretched svg plus HTML guide labels
-   * (normal text, so the browser does not stretch the letters) and the
-   * visible time range below the plot.
-   */
-  function framedChart(holder) {
-    var plot = make("div", "res-plot");
-    var labels = make("div", "res-guide-labels");
-    GUIDE_LINES.slice()
-      .reverse()
-      .forEach(function (value) {
-        labels.append(make("span", null, value + "%"));
-      });
-    plot.append(labels, holder);
-    var wrap = make("div", "res-plot-wrap");
-    wrap.append(plot, sparkTimeLabels());
-    return wrap;
-  }
-
-  /**
-   * Percent line chart on a fixed 0..100 scale.
+   * Percent line chart on a fixed 0..100 scale (compact card rows).
    * Points are history series items; a gap_before or missing percent
    * starts a new path. opts: {width, height, strokeWidth, fixedSize,
-   * ariaLabel, tooltip, guides, frame}. guides "full" draws 0/50/100
-   * guide lines, "mid" a light 50% reference line. frame wraps the
-   * chart in the detailed layout with guide and time labels.
-   * Returns the chart node (svg, or a holder div with tooltip when
-   * opts.tooltip is set, framed when opts.frame is set).
+   * ariaLabel, guides}. guides "mid" draws a light 50% reference
+   * line. Returns the svg node.
    */
   function percentChart(points, opts) {
     var W = opts.width;
@@ -771,20 +476,17 @@
     function y(percent) {
       return H - (clampPercent(percent) / 100) * (H - 4) - 2;
     }
-    // Horizontal guide lines under the data line.
-    if (opts.guides === "full" || opts.guides === "mid") {
-      var values = opts.guides === "full" ? GUIDE_LINES : [50];
-      values.forEach(function (value) {
-        var guide = document.createElementNS(SVG_NS, "line");
-        guide.setAttribute("x1", "0");
-        guide.setAttribute("x2", String(W));
-        guide.setAttribute("y1", y(value).toFixed(2));
-        guide.setAttribute("y2", y(value).toFixed(2));
-        guide.setAttribute("stroke", "var(--border)");
-        guide.setAttribute("stroke-width", "1");
-        guide.setAttribute("vector-effect", "non-scaling-stroke");
-        svg.append(guide);
-      });
+    // Light 50% reference line under the data line.
+    if (opts.guides === "mid") {
+      var guide = document.createElementNS(SVG_NS, "line");
+      guide.setAttribute("x1", "0");
+      guide.setAttribute("x2", String(W));
+      guide.setAttribute("y1", y(50).toFixed(2));
+      guide.setAttribute("y2", y(50).toFixed(2));
+      guide.setAttribute("stroke", "var(--border)");
+      guide.setAttribute("stroke-width", "1");
+      guide.setAttribute("vector-effect", "non-scaling-stroke");
+      svg.append(guide);
     }
     // One polyline per gap-free run of valid points.
     var run = [];
@@ -818,28 +520,12 @@
       }
     });
     flushRun();
-    if (!opts.tooltip) return svg;
-
-    // One overlay for the whole plot; selection by timestamp (detail charts).
-    var holder = make("div", "spark-holder");
-    addChartSelection(
-      holder,
-      svg,
-      points,
-      "percent",
-      bounds,
-      W,
-      H,
-      function (point) {
-        return metricPointTip(opts.metricId, point);
-      }
-    );
-    return opts.frame ? framedChart(holder) : holder;
+    return svg;
   }
 
   var METRIC_LABELS = {
     cpu: "CPU",
-    memory: "Memory",
+    memory: "RAM",
     "disk:root": "Root disk",
     "disk:docker": "Docker disk",
   };
@@ -947,7 +633,7 @@
     var kt = el("kpi-traffic");
     kt.replaceChildren(
       make("div", "kpi-label", "Traffic"),
-      sparkline(buckets),
+      trafficChart(buckets),
       make("div", "kpi-sub", trafficTotals(buckets))
     );
   }
@@ -1201,7 +887,7 @@
     { cls: "col-daemons", label: "Daemons" },
     { cls: "col-problems", label: "Problems" },
     { cls: "col-cpu", label: "CPU" },
-    { cls: "col-memory", label: "Memory" },
+    { cls: "col-memory", label: "RAM" },
     { cls: "col-storage", label: "Storage" },
     { cls: "col-active", label: "Active", num: true },
     { cls: "col-traffic", label: "Traffic" },
@@ -1609,6 +1295,9 @@
   function renderAll() {
     var data = state.data;
     if (!data) return;
+    // Charts die before their hosts do: rendering replaces the chart
+    // nodes below, so instances and observers are dropped first.
+    if (charts) charts.destroyAll();
     var now = Date.now() / 1000;
     renderBanner(data);
     renderLive();
@@ -1672,8 +1361,16 @@
     if (pillShell) pillCell.append(" ", pillShell);
     renderDetailMeta(sandbox, now, data);
 
+    var hints = Array.isArray(sandbox.hints) ? sandbox.hints : [];
     var hintsEl = el("detail-hints");
-    hintsEl.replaceChildren(hintRows(sandbox));
+    if (hints.length === 0) {
+      // A healthy sandbox needs no repair message: no empty panel.
+      hintsEl.replaceChildren();
+      hintsEl.hidden = true;
+    } else {
+      hintsEl.hidden = false;
+      hintsEl.replaceChildren(hintRows(sandbox));
+    }
 
     renderDetailResources(sandbox);
     renderDetailDaemons(sandbox, data.traffic || {});
@@ -1765,11 +1462,34 @@
 
   var RESOURCE_SERIES_IDS = ["cpu", "memory", "disk:root", "disk:docker"];
 
-  /** Large chart block of one metric in the detail view, or null. */
-  function resourceChartBlock(sandboxName, id, res) {
+  /** Large chart block of one metric in the detail view, or null.
+   *
+   * Required metrics (CPU, RAM, root disk) always render a block for a
+   * running sandbox: without any data the block shows an explicit
+   * unavailable state instead of vanishing. Optional metrics (Docker
+   * disk) return null when they have neither a current value nor
+   * history.
+   */
+  function resourceChartBlock(sandboxName, id, res, required) {
     var points = metricSeries(sandboxName, id); // all retained points
     var current = metricCurrentText(id, res);
-    if (!current && points.length === 0) return null;
+    if (!current && points.length === 0) {
+      if (!required) return null;
+      var missingLabel = METRIC_LABELS[id] || id;
+      var missing = make("div", "res-chart");
+      var missingHead = make("div", "res-chart-head");
+      missingHead.append(make("span", "res-label", missingLabel));
+      missingHead.append(make("span", "res-value", "Not available"));
+      missing.append(missingHead);
+      missing.append(
+        make(
+          "div",
+          "res-summary",
+          "No " + missingLabel + " samples are available."
+        )
+      );
+      return missing;
+    }
     var label = METRIC_LABELS[id] || id;
     var block = make("div", "res-chart");
     var head = make("div", "res-chart-head");
@@ -1778,20 +1498,18 @@
     block.append(head);
     if (points.length > 0) {
       var last = points[points.length - 1];
-      block.append(
-        percentChart(points, {
-          width: 560,
-          height: 104,
-          strokeWidth: 2,
-          metricId: id,
-          tooltip: true,
-          guides: "full",
-          frame: true,
+      // Full chart on uPlot: the host carries role and aria-label;
+      // the value, summary and shared legend stay outside the canvas.
+      var host = make("div", "chart-host chart-resource");
+      if (charts) {
+        charts.createResourceChart(host, points, {
+          label: "used capacity",
           ariaLabel:
             label + " over the last 10 minutes, currently " +
             fmtPercent(last.percent),
-        })
-      );
+        });
+      }
+      block.append(host, sparkTimeLabels());
       var peak = metricHelpers.seriesPeak(points, "percent");
       block.append(
         make(
@@ -1822,7 +1540,7 @@
     var res = sandbox.resources;
     var blocks = [resourceLegend()];
     RESOURCE_SERIES_IDS.forEach(function (id) {
-      var block = resourceChartBlock(sandbox.name, id, res);
+      var block = resourceChartBlock(sandbox.name, id, res, id !== "disk:docker");
       if (block) blocks.push(block);
     });
     if (blocks.length === 1) {
@@ -1933,7 +1651,7 @@
         null
       ),
       kpiTile("Connections", String(inTenMin), errors + " errors"),
-      kpiTile("Traffic", sparkline(buckets), trafficTotals(buckets))
+      kpiTile("Traffic", trafficChart(buckets), trafficTotals(buckets))
     );
     renderConnections(
       traffic,
@@ -2012,6 +1730,9 @@
     state.theme = order[(order.indexOf(state.theme) + 1) % order.length];
     store("theme", state.theme);
     applyTheme();
+    // Canvas colors are concrete strings, not live CSS variables;
+    // recreate the charts so they pick up the new palette.
+    if (state.data) renderAll();
   });
 
   // ---- pause --------------------------------------------------------------

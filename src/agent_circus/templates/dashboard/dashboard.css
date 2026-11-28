@@ -51,7 +51,7 @@
 
 body {
   margin: 0 auto;
-  max-width: 1180px;
+  max-width: 1480px;
   padding: 0 20px 40px;
   background: var(--surface-0);
   color: var(--text-primary);
@@ -202,32 +202,19 @@ button {
   color: var(--critical);
 }
 
-.kpi-traffic svg {
-  display: block;
+/* Full-chart hosts (uPlot). The adapter reads the host width and
+   sizes the canvas; min-width: 0 keeps the host inside its grid cell.
+   Host heights are not fixed here: uPlot adds its legend inside the
+   host, so the host grows with the canvas and legend. */
+.chart-host {
+  min-width: 0;
   width: 100%;
-  height: 48px;
 }
 
-.spark-holder {
-  position: relative;
-}
-
-/* The chart's single hover hit region; selection happens by timestamp. */
-.chart-overlay {
-  cursor: crosshair;
-}
-
-.spark-tooltip {
-  position: absolute;
-  background: var(--surface-1);
-  border: 1px solid var(--border);
-  border-radius: 4px;
-  padding: 2px 7px;
-  font-size: 11px;
-  font-family: var(--mono);
-  color: var(--text-primary);
-  white-space: nowrap;
-  z-index: 2;
+/* Quiet empty traffic plot: a flat baseline, no canvas. */
+.chart-empty {
+  height: 80px;
+  border-bottom: 1px solid var(--border);
 }
 
 /* Controls */
@@ -303,6 +290,11 @@ button {
 .sandbox-list th.col-age { width: 52px; }
 .sandbox-list th.col-actions { width: 120px; }
 
+/* A stable share for sandbox names at normal desktop sizes. */
+.sandbox-list th.col-name {
+  width: 22%;
+}
+
 .sandbox-list .col-name {
   overflow-wrap: anywhere;
 }
@@ -331,7 +323,7 @@ button {
 }
 
 /* Medium: secondary columns hide; the detail view keeps their data. */
-@media (max-width: 1050px) {
+@media (max-width: 1360px) {
   .sandbox-list .col-workspace,
   .sandbox-list .col-problems,
   .sandbox-list .col-age {
@@ -593,35 +585,6 @@ button {
   color: var(--text-primary);
 }
 
-.res-chart .spark-holder svg {
-  display: block;
-  width: 100%;
-  height: 104px;
-}
-
-/* Detailed chart frame: HTML guide labels beside the stretched svg,
-   time range below the plot. */
-.res-plot {
-  display: flex;
-  align-items: stretch;
-  gap: 6px;
-}
-
-.res-guide-labels {
-  display: flex;
-  flex-direction: column;
-  justify-content: space-between;
-  text-align: right;
-  font-size: 11px;
-  color: var(--text-muted);
-  font-variant-numeric: tabular-nums;
-}
-
-.res-chart .spark-holder {
-  flex: 1;
-  min-width: 0;
-}
-
 .spark-time-labels {
   display: flex;
   justify-content: space-between;
@@ -673,19 +636,6 @@ button {
     transparent 6px 10px,
     var(--accent) 10px 16px
   );
-}
-
-.lg-line-area {
-  height: 9px;
-  border-top: 2px solid var(--accent);
-  background: linear-gradient(to bottom, var(--accent), transparent);
-  opacity: 0.5;
-}
-
-.lg-x {
-  width: auto;
-  color: var(--critical);
-  font-weight: 700;
 }
 
 .res-summary {
@@ -859,6 +809,12 @@ tr.open-row .pulse {
 }
 
 /* Detail view */
+
+/* The detail view keeps the former page width and stays centered. */
+#view-detail {
+  max-width: 1180px;
+  margin: 0 auto;
+}
 
 .crumbs {
   font-size: 13px;
