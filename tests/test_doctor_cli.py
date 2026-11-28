@@ -10,6 +10,7 @@ from typer.testing import CliRunner
 import agent_circus.doctor as doctor_module
 from agent_circus.cli import app
 from agent_circus.exceptions import AgentCircusError
+from agent_circus.hostports import pick_free_port
 
 runner = CliRunner()
 
@@ -81,7 +82,9 @@ def test_doctor_text_report_and_exit_zero(doctor_env):
     assert result.output.startswith("Agent Circus Doctor")
     assert "PASS" in result.output
     assert "msb can read its sandbox storage" in result.output
-    assert result.output.splitlines()[-1] == "6 passed"
+    assert "FAIL" not in result.output
+    last_line = result.output.splitlines()[-1]
+    assert "failed" not in last_line
 
 
 def test_doctor_exit_one_on_failed_check(doctor_env):
@@ -190,3 +193,41 @@ def test_doctor_uses_workspace_sandbox_from_single_list(doctor_env):
         args for args in FakeInvoker.behavior["invocations"] if args[0] == "list"
     ]
     assert len(list_calls) == 1
+
+
+def test_doctor_json_reports_workspace_and_port_checks(doctor_env):
+    result = runner.invoke(
+        app, ["doctor", "--workspace", str(doctor_env), "--format", "json"]
+    )
+    assert result.exit_code == 0
+    document = json.loads(result.output)
+    ids = [r["id"] for r in document["results"]]
+    assert ids.index("config.paths") < ids.index("workspace.worktree")
+    assert ids.index("workspace.worktrees") < ids.index("msb.binary")
+    assert ids.index("ports.forwarded") < ids.index("ports.proxy")
+    assert "ports.forwarded" in ids and "ports.proxy" in ids
+
+
+def test_doctor_json_warns_on_occupied_configured_port(doctor_env):
+    import socket
+
+    host_port = pick_free_port()
+    blocker = socket.socket()
+    blocker.bind(("127.0.0.1", host_port))
+    blocker.listen(1)
+    try:
+        config_dir = doctor_env / ".agent-circus"
+        config_dir.mkdir()
+        (config_dir / "config.toml").write_bytes(
+            f"[[port_forwards]]\nguest_port = 8000\nhost_port = {host_port}\n".encode()
+        )
+        result = runner.invoke(
+            app, ["doctor", "--workspace", str(doctor_env), "--format", "json"]
+        )
+        assert result.exit_code == 0
+        document = json.loads(result.output)
+        forwarded = next(r for r in document["results"] if r["id"] == "ports.forwarded")
+        assert forwarded["status"] == "warn"
+        assert str(host_port) in (forwarded["detail"] or "")
+    finally:
+        blocker.close()

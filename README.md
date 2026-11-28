@@ -2319,6 +2319,26 @@ Doctor never prints:
 Doctor can print environment variable names, paths, sandbox names, port
 numbers, versions, and short known error messages.
 
+### What Doctor Checks
+
+Doctor runs these checks in a fixed order. Every check ID is stable, so
+scripts can rely on it.
+
+| Check | What it reports |
+| --- | --- |
+| `host.platform` | Operating system, architecture, Python version, agent-circus version. |
+| `host.git` | That Git is installed and answers. Missing Git is a warning. |
+| `config.parse` | That the merged user and project configuration is valid. |
+| `config.paths` | That configured host paths exist. Missing required mount sources fail. Missing optional agent config directories warn. |
+| `workspace.worktree` | That the workspace is not a linked Git worktree. A linked worktree fails. |
+| `workspace.worktrees` | That registered Git worktrees exist on the host. Missing ones warn. |
+| `workspace.skill_links` | That skill links resolve in the sandbox. Broken links warn. |
+| `msb.binary` | That an msb binary was found (configured, bundled, or on `PATH`). |
+| `msb.version` | That the msb binary reports a version. Drift from the `microsandbox` package warns. |
+| `msb.storage` | That msb can read its sandbox storage. Known permission problems fail. |
+| `ports.forwarded` | That configured host ports are free. Ports held by this workspace's own running sandbox do not warn. |
+| `ports.proxy` | That the central proxy port answers like the agent-circus proxy. Another listener or no listener warns. |
+
 ## Troubleshooting
 
 If the sandbox boots but the Docker engine stays unreachable, read the

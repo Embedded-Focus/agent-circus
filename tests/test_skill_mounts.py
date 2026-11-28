@@ -217,12 +217,13 @@ def test_system_skill_mounts_warns_and_skips_when_store_cannot_be_created(
 ) -> None:
     """A store that cannot be created gives no mount and a warning."""
     import agent_circus.cli as cli_module
+    import agent_circus.system_skills as system_skills_module
 
     def fail(_store: Path) -> Path:
         raise PermissionError("denied")
 
     monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "xdg-data"))
-    monkeypatch.setattr(cli_module, "ensure_store", fail)
+    monkeypatch.setattr(system_skills_module, "ensure_store", fail)
     with caplog.at_level(logging.WARNING):
         mounts = cli_module._system_skill_mounts(AgentCircusConfig(), create=True)
     assert mounts == []

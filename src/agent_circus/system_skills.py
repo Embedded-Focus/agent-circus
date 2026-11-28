@@ -11,11 +11,18 @@ write access to the store.
 
 from __future__ import annotations
 
+import logging
 import os
 from collections.abc import Mapping, Sequence
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from .exceptions import ConfigurationError
+
+if TYPE_CHECKING:
+    from .config import AgentCircusConfig
+
+logger = logging.getLogger(__name__)
 
 #: Name of the short-lived installer sandbox. It does not use the
 #: ``agents-`` prefix, so ps and the dashboard do not treat it as a
@@ -165,6 +172,40 @@ def system_skill_mounts(store: Path) -> list[tuple[str, str]]:
         (skills_dir, f"{SYSTEM_SKILLS_GUEST_DIR}:ro"),
         (skills_dir, f"{CLAUDE_MANAGED_SKILLS_GUEST_DIR}:ro"),
     ]
+
+
+def resolve_system_skill_mounts(
+    config: AgentCircusConfig, *, create: bool
+) -> list[tuple[str, str]]:
+    """Return the read-only system skill mounts for a sandbox.
+
+    Resolves the store from ``[skills] store``. With ``create=True``
+    (sandbox creation) the store's skill directory is created when
+    missing, so a skill installed later is visible without a re-create;
+    a failure to create it only warns and the sandbox starts without
+    system skills. With ``create=False`` (drift and link checks) an
+    absent store means no mount to expect.
+
+    :param config: Resolved agent-circus configuration.
+    :param create: Create the store directory when missing.
+    :returns: ``(host path, guest spec)`` pairs; empty without a usable
+        store.
+    """
+    store = system_skills_store(config.skills.store)
+    if create:
+        try:
+            ensure_store(store)
+        except OSError as e:
+            logger.warning(
+                "cannot create the system skill store %s: %s; sandboxes "
+                "start without system skills",
+                store,
+                e,
+            )
+            return []
+    elif not store_skills_dir(store).is_dir():
+        return []
+    return system_skill_mounts(store)
 
 
 def build_skills_command(args: Sequence[str]) -> list[str]:

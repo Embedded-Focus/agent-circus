@@ -1,28 +1,38 @@
 """Unit tests for the doctor result model, formatters, and host checks."""
 
+import socket
 from pathlib import Path
 from typing import cast
 
 import pytest
 
 import agent_circus.doctor as doctor_module
-from agent_circus.config import AgentCircusConfig
+from agent_circus.config import AgentCircusConfig, parse_config
 from agent_circus.doctor import (
     CHECK_ORDER,
     DoctorReport,
     DoctorResult,
     DoctorStatus,
     check_config_parse,
+    check_config_paths,
     check_host_git,
     check_host_platform,
     check_msb_binary,
     check_msb_storage,
     check_msb_version,
+    check_ports_forwarded,
+    check_ports_proxy,
+    check_workspace_skill_links,
+    check_workspace_worktree,
+    check_workspace_worktrees,
     collect_results,
+    probe_proxy_port,
     sanitize_error,
+    skill_link_inputs,
     skip_result,
 )
 from agent_circus.exceptions import AgentCircusError, MsbNotFoundError
+from agent_circus.hostports import pick_free_port
 
 PASS = DoctorStatus.PASS
 WARN = DoctorStatus.WARN
@@ -356,3 +366,270 @@ def test_collect_results_order_is_stable(isolated_doctor):
     first = [r.check_id for r in collect_results(context)]
     second = [r.check_id for r in collect_results(context)]
     assert first == second
+
+
+# --- Workspace and port checks (commit 2) ------------------------------------
+
+
+def test_check_config_paths_passes_when_all_present(tmp_path):
+    config = parse_config(
+        {
+            "msb": {"mounts": {".": "/workspace"}},
+            "additional_dirs": [{"path": str(tmp_path / "extra"), "name": "extra"}],
+        }
+    )
+    (tmp_path / "extra").mkdir()
+    result = check_config_paths(config, tmp_path)
+    assert result.status is PASS
+
+
+def test_check_config_paths_fails_on_missing_mount_source(tmp_path):
+    config = parse_config(
+        {"msb": {"mounts": {".": "/workspace", str(tmp_path / "gone"): "/data"}}}
+    )
+    result = check_config_paths(config, tmp_path)
+    assert result.status is FAIL
+    assert result.detail is not None
+    assert str(tmp_path / "gone") in result.detail
+
+
+def test_check_config_paths_fails_on_non_directory_source(tmp_path):
+    source = tmp_path / "file"
+    source.write_text("x")
+    config = parse_config(
+        {"msb": {"mounts": {".": "/workspace", str(source): "/data"}}}
+    )
+    result = check_config_paths(config, tmp_path)
+    assert result.status is FAIL
+    assert "not a directory" in (result.detail or "")
+
+
+def test_check_config_paths_warns_on_missing_agent_config_dir(tmp_path, monkeypatch):
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    config = parse_config({"msb": {"mounts": {".": "/workspace"}}})
+    result = check_config_paths(config, tmp_path)
+    assert result.status is WARN
+    assert result.remedy is not None
+    assert "rm -f" in result.remedy
+
+
+def test_check_workspace_worktree_passes_in_main_checkout(tmp_path):
+    (tmp_path / ".git").mkdir()
+    assert check_workspace_worktree(tmp_path).status is PASS
+
+
+def test_check_workspace_worktree_fails_in_linked_worktree(tmp_path):
+    main = tmp_path / "main"
+    main.mkdir()
+    (main / ".git").mkdir()
+    (main / ".git" / "worktrees").mkdir()
+    link = tmp_path / "linked"
+    link.mkdir()
+    git_dir = tmp_path / "meta"
+    git_dir.mkdir()
+    (git_dir / "commondir").write_text(
+        str((main / ".git").resolve()) + "\n", encoding="utf-8"
+    )
+    (link / ".git").write_text(f"gitdir: {git_dir}\n", encoding="utf-8")
+    result = check_workspace_worktree(link)
+    assert result.status is FAIL
+    assert result.remedy is not None
+
+
+def test_check_workspace_worktrees_warns_on_missing_worktree(tmp_path):
+    (tmp_path / ".git" / "worktrees" / "gone").mkdir(parents=True)
+    (tmp_path / ".git" / "worktrees" / "gone" / "gitdir").write_text(
+        str(tmp_path / "nowhere" / ".git") + "\n", encoding="utf-8"
+    )
+    result = check_workspace_worktrees(tmp_path)
+    assert result.status is WARN
+    assert result.detail is not None
+    assert "nowhere" in result.detail
+
+
+def test_check_workspace_worktrees_passes_without_git(tmp_path):
+    assert check_workspace_worktrees(tmp_path).status is PASS
+
+
+def test_check_workspace_skill_links_warns_on_broken_link(tmp_path):
+    skills = tmp_path / ".agents" / "skills"
+    skills.mkdir(parents=True)
+    (skills / "broken").symlink_to("missing-target")
+    config = parse_config({"msb": {"mounts": {".": "/workspace"}}})
+    result = check_workspace_skill_links(config, tmp_path)
+    assert result.status is WARN
+    assert result.detail is not None
+    assert "broken" in result.detail
+
+
+def test_check_workspace_skill_links_passes_without_links(tmp_path):
+    config = parse_config({"msb": {"mounts": {".": "/workspace"}}})
+    assert check_workspace_skill_links(config, tmp_path).status is PASS
+
+
+def test_skill_link_inputs_match_mount_order(tmp_path):
+    config = parse_config({"msb": {"mounts": {".": "/workspace"}}})
+    skill_dirs, mounts = skill_link_inputs(config, tmp_path)
+    assert (str(tmp_path), "/workspace") in mounts
+    assert tmp_path / ".agents" / "skills" in skill_dirs
+
+
+def _tcp_server(response: bytes | None):
+    """Serve one canned response on an ephemeral localhost port."""
+    server = socket.socket()
+    server.bind(("127.0.0.1", 0))
+    server.listen(1)
+    port = server.getsockname()[1]
+
+    def serve_once() -> None:
+        conn, _ = server.accept()
+        try:
+            conn.recv(1024)
+            if response is not None:
+                conn.sendall(response)
+        except OSError:
+            pass
+        finally:
+            conn.close()
+
+    return server, port, serve_once
+
+
+def test_probe_proxy_port_identifies_agent_circus_proxy():
+    import threading
+
+    response = b"HTTP/1.1 421 Misdirected Request\r\nContent-Length: 0\r\n\r\n"
+    server, port, serve_once = _tcp_server(response)
+    thread = threading.Thread(target=serve_once, daemon=True)
+    thread.start()
+    assert probe_proxy_port(port) == "agent-circus"
+    thread.join(timeout=5)
+    server.close()
+
+
+def test_probe_proxy_port_reports_other_listener():
+    import threading
+
+    server, port, serve_once = _tcp_server(b"HTTP/1.1 200 OK\r\n\r\nhi")
+    thread = threading.Thread(target=serve_once, daemon=True)
+    thread.start()
+    assert probe_proxy_port(port) == "other"
+    thread.join(timeout=5)
+    server.close()
+
+
+def test_probe_proxy_port_reports_free_port():
+    free = pick_free_port()
+    assert probe_proxy_port(free) == "free"
+
+
+def test_check_ports_proxy_passes_for_agent_circus_proxy():
+    result = check_ports_proxy(7700, probe=lambda _port: "agent-circus")
+    assert result.status is PASS
+    assert "7700" in result.summary
+
+
+def test_check_ports_proxy_warns_on_foreign_listener():
+    result = check_ports_proxy(7700, probe=lambda _port: "other")
+    assert result.status is WARN
+    assert result.remedy is not None
+
+
+def test_check_ports_proxy_warns_when_not_running():
+    result = check_ports_proxy(7700, probe=lambda _port: "free")
+    assert result.status is WARN
+    assert "agent-circus proxy" in (result.remedy or "")
+
+
+def test_check_ports_forwarded_passes_when_free(tmp_path):
+    config = parse_config(
+        {"port_forwards": [{"guest_port": 8000, "host_port": pick_free_port()}]}
+    )
+    assert check_ports_forwarded(config).status is PASS
+
+
+def test_check_ports_forwarded_passes_without_forwards():
+    config = parse_config({})
+    assert check_ports_forwarded(config).status is PASS
+
+
+def test_check_ports_forwarded_warns_on_occupied_port():
+    import socket as _socket
+
+    host_port = pick_free_port()
+    blocker = _socket.socket()
+    blocker.bind(("127.0.0.1", host_port))
+    blocker.listen(1)
+    try:
+        config = parse_config(
+            {"port_forwards": [{"guest_port": 8000, "host_port": host_port}]}
+        )
+        result = check_ports_forwarded(config)
+        assert result.status is WARN
+        assert result.detail is not None
+        assert str(host_port) in result.detail
+    finally:
+        blocker.close()
+
+
+def test_check_ports_forwarded_ignores_sandbox_owned_ports():
+    import socket as _socket
+
+    host_port = pick_free_port()
+    blocker = _socket.socket()
+    blocker.bind(("127.0.0.1", host_port))
+    blocker.listen(1)
+    try:
+        config = parse_config(
+            {"port_forwards": [{"guest_port": 8000, "host_port": host_port}]}
+        )
+        result = check_ports_forwarded(
+            config, owned_ports=frozenset({("127.0.0.1", host_port, "tcp")})
+        )
+        assert result.status is PASS
+    finally:
+        blocker.close()
+
+
+def test_collect_results_full_order_with_config_and_no_msb(tmp_path, monkeypatch):
+    (tmp_path / ".git").mkdir()
+    monkeypatch.setattr(
+        doctor_module,
+        "resolve_msb_binary",
+        lambda _binary: (_ for _ in ()).throw(MsbNotFoundError("No msb binary found")),
+    )
+    context = doctor_module.build_context(tmp_path)
+    results = collect_results(context)
+    ids = [r.check_id for r in results]
+    assert ids == list(CHECK_ORDER)
+    by_id = {r.check_id: r for r in results}
+    assert by_id["config.paths"].status is PASS
+    assert by_id["workspace.worktree"].status is PASS
+    assert by_id["workspace.worktrees"].status is PASS
+    assert by_id["workspace.skill_links"].status is PASS
+    assert by_id["ports.forwarded"].status is PASS
+    assert by_id["ports.proxy"].status is not SKIP
+
+
+def test_collect_results_skips_config_dependent_checks_on_bad_config(
+    tmp_path, monkeypatch
+):
+    (tmp_path / ".agent-circus").mkdir()
+    (tmp_path / ".agent-circus" / "config.toml").write_text("not [ valid toml")
+    monkeypatch.setattr(
+        doctor_module,
+        "resolve_msb_binary",
+        lambda _binary: (_ for _ in ()).throw(MsbNotFoundError("No msb binary found")),
+    )
+    context = doctor_module.build_context(tmp_path)
+    results = collect_results(context)
+    by_id = {r.check_id: r for r in results}
+    assert by_id["config.parse"].status is FAIL
+    assert by_id["config.paths"].status is SKIP
+    assert by_id["workspace.skill_links"].status is SKIP
+    assert by_id["ports.forwarded"].status is SKIP
+    # Independent checks still run.
+    assert by_id["workspace.worktree"].status is PASS
+    assert by_id["workspace.worktrees"].status is PASS

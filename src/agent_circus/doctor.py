@@ -24,8 +24,10 @@ exception becomes report text.
 from __future__ import annotations
 
 import logging
+import os
 import platform as _platform
 import shutil
+import socket
 import subprocess
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -34,8 +36,22 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from . import __version__
-from .config import AgentCircusConfig, load_config, sandbox_name_for_workspace
-from .exceptions import AgentCircusError
+from .config import (
+    AGENT_CONFIG_DIR_MOUNTS,
+    AgentCircusConfig,
+    effective_mounts,
+    load_config,
+    resolve_agent_config_mounts,
+    resolve_agent_skill_mounts,
+    resolve_proxy_port,
+    sandbox_name_for_workspace,
+)
+from .exceptions import AgentCircusError, ConfigurationError
+from .gitworktree import (
+    ensure_not_linked_worktree,
+    find_missing_worktrees,
+)
+from .hostports import find_occupied_ports
 from .msb import (
     MsbInvoker,
     expected_msb_version,
@@ -43,7 +59,18 @@ from .msb import (
     probe_version,
     resolve_msb_binary,
 )
-from .sandbox import build_list_args, parse_sandbox_list_output
+from .sandbox import (
+    build_inspect_args,
+    build_list_args,
+    parse_inspect_ports_ordered,
+    parse_sandbox_list_output,
+)
+from .skills import (
+    CONFIG_MOUNT_SKILL_DIRS,
+    PROJECT_SKILL_DIRS,
+    find_broken_skill_links,
+)
+from .system_skills import resolve_system_skill_mounts
 
 if TYPE_CHECKING:
     from .sandbox import SandboxInfo
@@ -419,6 +446,13 @@ class DoctorContext:
         the list failed or msb is unavailable.
     :ivar list_error: Sanitized ``msb list`` error, if any.
     :ivar sandbox: This workspace's sandbox entry, or ``None``.
+    :ivar inspect_output: Raw ``msb inspect`` output of the workspace
+        sandbox, or ``None`` when the sandbox does not exist or the
+        inspect failed.
+    :ivar inspect_error: Sanitized ``msb inspect`` error, if any.
+    :ivar published_ports: The workspace sandbox's published port
+        mappings as ``(host, host_port, guest_port, protocol)`` tuples,
+        or ``None`` when unknown.
     """
 
     workspace: Path
@@ -431,6 +465,9 @@ class DoctorContext:
     sandboxes: list[SandboxInfo] | None = None
     list_error: str | None = None
     sandbox: SandboxInfo | None = None
+    inspect_output: str | None = None
+    inspect_error: str | None = None
+    published_ports: tuple[tuple[str, int, int, str], ...] | None = None
 
 
 def build_context(workspace: Path, *, verbose: bool = False) -> DoctorContext:
@@ -473,6 +510,15 @@ def build_context(workspace: Path, *, verbose: bool = False) -> DoctorContext:
             context.sandbox = next(
                 (s for s in context.sandboxes if s.name == name), None
             )
+    if context.sandbox is not None and context.invoker is not None:
+        try:
+            result = context.invoker.run(build_inspect_args(context.sandbox.name))
+            context.inspect_output = result.stdout
+            context.published_ports = tuple(
+                parse_inspect_ports_ordered(context.inspect_output)
+            )
+        except AgentCircusError as e:
+            context.inspect_error = sanitize_error(e)
     return context
 
 
@@ -482,9 +528,15 @@ CHECK_ORDER: tuple[str, ...] = (
     "host.platform",
     "host.git",
     "config.parse",
+    "config.paths",
+    "workspace.worktree",
+    "workspace.worktrees",
+    "workspace.skill_links",
     "msb.binary",
     "msb.version",
     "msb.storage",
+    "ports.forwarded",
+    "ports.proxy",
 )
 
 
@@ -502,8 +554,42 @@ def collect_results(context: DoctorContext) -> tuple[DoctorResult, ...]:
         check_host_platform(),
         check_host_git(),
         check_config_parse(context.config, context.config_error),
-        check_msb_binary(context.binary, context.binary_error, verbose=context.verbose),
     ]
+    if context.config is None:
+        results.extend(
+            (
+                skip_result("config.paths", "Skipped: the configuration is invalid."),
+                skip_result(
+                    "workspace.skill_links",
+                    "Skipped: the configuration is invalid.",
+                ),
+                skip_result(
+                    "ports.forwarded", "Skipped: the configuration is invalid."
+                ),
+            )
+        )
+    else:
+        assert context.config is not None
+        results.extend(
+            (
+                check_config_paths(context.config, context.workspace),
+                check_workspace_skill_links(context.config, context.workspace),
+            )
+        )
+        owned = frozenset(
+            (host, host_port, protocol)
+            for host, host_port, _guest, protocol in (context.published_ports or ())
+        )
+        results.append(check_ports_forwarded(context.config, owned_ports=owned))
+    results.extend(
+        (
+            check_workspace_worktree(context.workspace),
+            check_workspace_worktrees(context.workspace),
+            check_msb_binary(
+                context.binary, context.binary_error, verbose=context.verbose
+            ),
+        )
+    )
     if context.binary is None:
         results.extend(
             (
@@ -518,6 +604,27 @@ def collect_results(context: DoctorContext) -> tuple[DoctorResult, ...]:
                 check_msb_storage(context.sandboxes, context.list_error),
             )
         )
+    if context.config is None:
+        # resolve_proxy_port does not need the config, but an invalid
+        # proxy port is a configuration problem, and the config is
+        # already known to be broken in this case.
+        results.append(
+            skip_result("ports.proxy", "Skipped: the configuration is invalid.")
+        )
+    else:
+        try:
+            proxy_port = resolve_proxy_port(None)
+        except ConfigurationError as e:
+            results.append(
+                DoctorResult(
+                    "ports.proxy",
+                    DoctorStatus.SKIP,
+                    "Skipped: the proxy port is not configured correctly.",
+                    detail=sanitize_error(e),
+                )
+            )
+        else:
+            results.append(check_ports_proxy(proxy_port))
     return _order_results(results)
 
 
@@ -549,3 +656,314 @@ def _order_results(results: list[DoctorResult]) -> tuple[DoctorResult, ...]:
         return prefix_rank, exact_rank.get(result.check_id, len(CHECK_ORDER)), index
 
     return tuple(result for _, result in sorted(enumerate(results), key=key))
+
+
+# --- Configuration path checks -----------------------------------------------
+
+
+def check_config_paths(config: AgentCircusConfig, workspace: Path) -> DoctorResult:
+    """Validate the configured host-side paths without changing them.
+
+    Required mount sources (the workspace mount, ``additional_dirs``)
+    must exist and be directories; startup would fail without them, so
+    a missing one fails. Optional agent harness config directories stay
+    a warning, because normal startup already skips them.
+
+    :param config: Resolved agent-circus configuration.
+    :param workspace: Workspace directory.
+    :returns: The ``config.paths`` result.
+    """
+    try:
+        mounts = effective_mounts(config, workspace)
+    except ConfigurationError as e:
+        return DoctorResult(
+            "config.paths",
+            DoctorStatus.FAIL,
+            "The mount configuration is invalid.",
+            detail=sanitize_error(e),
+            remedy="Fix the mount conflict in .agent-circus/config.toml.",
+        )
+    failures: list[str] = []
+    for host_path, guest in mounts:
+        if not os.path.exists(host_path):
+            failures.append(
+                f"mount source {host_path} (mounted at {guest}) does not exist"
+            )
+        elif not os.path.isdir(host_path):
+            failures.append(
+                f"mount source {host_path} (mounted at {guest}) is not a directory"
+            )
+    warnings: list[str] = []
+    home = Path(os.environ.get("HOME", str(Path.home())))
+    present = {host for host, _ in resolve_agent_config_mounts(warn_missing=False)}
+    for harness, (below_home, _guest) in AGENT_CONFIG_DIR_MOUNTS.items():
+        host_dir = home / below_home
+        if str(host_dir) in present:
+            continue
+        warnings.append(
+            f"{harness} config directory {host_dir} is missing; "
+            "the sandbox starts without it"
+        )
+    if failures:
+        return DoctorResult(
+            "config.paths",
+            DoctorStatus.FAIL,
+            f"{len(failures)} configured host path(s) are missing or invalid.",
+            detail="\n".join(failures + warnings) or None,
+            remedy="Create the missing directories, or fix the paths in "
+            ".agent-circus/config.toml.",
+        )
+    if warnings:
+        return DoctorResult(
+            "config.paths",
+            DoctorStatus.WARN,
+            f"{len(warnings)} optional agent config directory(ies) are missing.",
+            detail="\n".join(warnings),
+            remedy="Create the directory or log in inside the guest, then "
+            "re-create the sandbox to mount it: agent-circus rm -f && "
+            "agent-circus up.",
+        )
+    return DoctorResult(
+        "config.paths", DoctorStatus.PASS, "All configured host paths exist."
+    )
+
+
+# --- Workspace checks ---------------------------------------------------------
+
+
+def check_workspace_worktree(workspace: Path) -> DoctorResult:
+    """Detect a linked Git worktree that agent-circus cannot use.
+
+    A linked worktree keeps its Git metadata outside the workspace, so
+    Git cannot work inside the sandbox. Startup refuses it, which makes
+    the condition a failure.
+
+    :param workspace: Workspace directory.
+    :returns: The ``workspace.worktree`` result.
+    """
+    try:
+        ensure_not_linked_worktree(workspace)
+    except ConfigurationError as e:
+        return DoctorResult(
+            "workspace.worktree",
+            DoctorStatus.FAIL,
+            "The workspace is a linked Git worktree.",
+            detail=sanitize_error(e),
+            remedy="Run agent-circus from the main checkout.",
+        )
+    return DoctorResult(
+        "workspace.worktree",
+        DoctorStatus.PASS,
+        "The workspace is not a linked Git worktree.",
+    )
+
+
+def check_workspace_worktrees(workspace: Path) -> DoctorResult:
+    """Detect registered Git worktrees that are missing on the host.
+
+    Worktrees created in the sandbox outside every mount exist only in
+    the guest; their uncommitted changes are lost when the sandbox is
+    removed. The workspace itself still works, so this is a warning.
+
+    :param workspace: Workspace directory.
+    :returns: The ``workspace.worktrees`` result.
+    """
+    missing = find_missing_worktrees(workspace)
+    if not missing:
+        return DoctorResult(
+            "workspace.worktrees",
+            DoctorStatus.PASS,
+            "All registered Git worktrees exist on the host.",
+        )
+    return DoctorResult(
+        "workspace.worktrees",
+        DoctorStatus.WARN,
+        f"{len(missing)} registered Git worktree(s) do not exist on the host.",
+        detail="\n".join(str(path) for path in missing),
+        remedy="Create worktrees below .agent-circus/worktrees/ instead, "
+        "and run 'git worktree prune' on the host to drop stale entries.",
+    )
+
+
+def skill_link_inputs(
+    config: AgentCircusConfig, workspace: Path
+) -> tuple[list[Path], list[tuple[str, str]]]:
+    """Return the skill directories and mounts the link check inspects.
+
+    Shared by doctor and the ``up``/``start`` warning so both classify
+    skill links against the same mounts. Reads host files only.
+
+    :param config: Resolved agent-circus configuration.
+    :param workspace: Workspace directory.
+    :returns: ``(skill directories, sandbox mounts)`` pairs.
+    :raises ConfigurationError: If the configured mounts are invalid.
+    """
+    home = Path(os.environ.get("HOME", str(Path.home())))
+    system_mounts = resolve_system_skill_mounts(config, create=False)
+    mounts = (
+        effective_mounts(config, workspace)
+        + resolve_agent_config_mounts(warn_missing=False)
+        + resolve_agent_skill_mounts()
+        + system_mounts
+    )
+    skill_dirs = (
+        [workspace / d for d in PROJECT_SKILL_DIRS]
+        + [Path(host) for host, _ in resolve_agent_skill_mounts()]
+        + list(dict.fromkeys(Path(host) for host, _ in system_mounts))
+        + [home / d for d in CONFIG_MOUNT_SKILL_DIRS]
+    )
+    return skill_dirs, mounts
+
+
+def check_workspace_skill_links(
+    config: AgentCircusConfig, workspace: Path
+) -> DoctorResult:
+    """Detect skill links that do not resolve in the sandbox.
+
+    A broken link means agents in the sandbox cannot load that skill;
+    the workspace itself still works, so this is a warning.
+
+    :param config: Resolved agent-circus configuration.
+    :param workspace: Workspace directory.
+    :returns: The ``workspace.skill_links`` result.
+    """
+    try:
+        skill_dirs, mounts = skill_link_inputs(config, workspace)
+    except ConfigurationError as e:
+        return DoctorResult(
+            "workspace.skill_links",
+            DoctorStatus.SKIP,
+            "Skipped: the configured mounts are invalid.",
+            detail=sanitize_error(e),
+        )
+    broken = find_broken_skill_links(skill_dirs, mounts)
+    if not broken:
+        return DoctorResult(
+            "workspace.skill_links", DoctorStatus.PASS, "No broken skill links."
+        )
+    return DoctorResult(
+        "workspace.skill_links",
+        DoctorStatus.WARN,
+        f"{len(broken)} skill link(s) do not work in the sandbox.",
+        detail="\n".join(
+            f"{link.path} -> {link.target} ({link.problem})" for link in broken
+        ),
+        remedy="Use relative links between mounted directories (installers "
+        "such as 'npx skills' create them), and reinstall skills whose "
+        "target is missing.",
+    )
+
+
+# --- Port checks ---------------------------------------------------------------
+
+
+def probe_proxy_port(port: int) -> str:
+    """Classify what listens on the central proxy port (read-only).
+
+    Opens one TCP connection, sends a single HTTP request with a Host
+    that is neither the dashboard nor a daemon route, and reads the
+    response head. The agent-circus proxy answers such a request with
+    a distinctive ``421 Misdirected Request``; another HTTP server
+    answers differently. Never starts or stops anything.
+
+    :param port: Host port to probe.
+    :returns: ``"agent-circus"``, ``"other"``, or ``"free"``.
+    """
+    try:
+        with socket.create_connection(("127.0.0.1", port), timeout=1.0) as sock:
+            sock.settimeout(1.0)
+            sock.sendall(
+                b"GET / HTTP/1.1\r\n"
+                b"Host: doctor.probe.invalid\r\n"
+                b"Connection: close\r\n\r\n"
+            )
+            data = sock.recv(1024)
+    except OSError:
+        return "free"
+    if b"Misdirected Request" in data or b"agent-circus" in data:
+        return "agent-circus"
+    return "other"
+
+
+def check_ports_proxy(
+    port: int, probe: Callable[[int], str] = probe_proxy_port
+) -> DoctorResult:
+    """Check the host port of the central agent-circus proxy.
+
+    The agent-circus proxy passing the probe passes the check. Another
+    process owning the port warns, because the proxy cannot start.
+    A free port also warns, because exposed daemon URLs only work with
+    a running proxy. Doctor never starts the proxy.
+
+    :param port: Resolved proxy host port.
+    :param probe: Port classifier; overridable for tests.
+    :returns: The ``ports.proxy`` result.
+    """
+    state = probe(port)
+    if state == "agent-circus":
+        return DoctorResult(
+            "ports.proxy",
+            DoctorStatus.PASS,
+            f"The agent-circus proxy is listening on port {port}.",
+        )
+    if state == "other":
+        return DoctorResult(
+            "ports.proxy",
+            DoctorStatus.WARN,
+            f"Port {port} is used by another process; the agent-circus "
+            "proxy cannot start.",
+            remedy="Stop the other process, or start the proxy on another "
+            "port: agent-circus proxy --port <port>.",
+        )
+    return DoctorResult(
+        "ports.proxy",
+        DoctorStatus.WARN,
+        f"The agent-circus proxy is not running on port {port}.",
+        remedy="Start it with: agent-circus proxy",
+    )
+
+
+def check_ports_forwarded(
+    config: AgentCircusConfig,
+    *,
+    owned_ports: frozenset[tuple[str, int, str]] = frozenset(),
+) -> DoctorResult:
+    """Check that the configured host ports are free to bind.
+
+    Ports held by the workspace's own running sandbox are expected
+    bindings and are not reported. Anything else holding a configured
+    port only warns: the boot may still work, and ownership cannot be
+    established safely.
+
+    :param config: Resolved agent-circus configuration.
+    :param owned_ports: ``(host, host_port, protocol)`` triples already
+        published by the workspace sandbox.
+    :returns: The ``ports.forwarded`` result.
+    """
+    if not config.port_forwards:
+        return DoctorResult(
+            "ports.forwarded", DoctorStatus.PASS, "No host ports are configured."
+        )
+    occupied = [
+        forward
+        for forward in find_occupied_ports(config.port_forwards)
+        if (forward.host, forward.host_port, forward.protocol) not in owned_ports
+    ]
+    if not occupied:
+        return DoctorResult(
+            "ports.forwarded",
+            DoctorStatus.PASS,
+            "All configured host ports are free.",
+        )
+    detail = "\n".join(
+        f"{f.host}:{f.host_port} -> {f.guest_port}/{f.protocol}" for f in occupied
+    )
+    return DoctorResult(
+        "ports.forwarded",
+        DoctorStatus.WARN,
+        f"{len(occupied)} configured host port(s) are already bound by "
+        "another process.",
+        detail=detail,
+        remedy="Stop the other process (another VM or sandbox?), or change "
+        "host_port in the [[port_forwards]] entry.",
+    )

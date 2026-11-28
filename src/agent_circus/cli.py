@@ -74,6 +74,7 @@ from .daemons import (
 )
 from .dashboard import DashboardCollector
 from .dashboard_http import DashboardApp
+from .doctor import skill_link_inputs
 from .envs import merged_env, parse_env_assignments, uv_project_environment
 from .exceptions import AgentCircusError, ConfigurationError, MsbCommandError
 from .exec_ import (
@@ -185,8 +186,6 @@ from .sandbox import (
     router_forward,
 )
 from .skills import (
-    CONFIG_MOUNT_SKILL_DIRS,
-    PROJECT_SKILL_DIRS,
     find_broken_skill_links,
 )
 from .skills_installer import InstallerError, run_skills_installer
@@ -196,9 +195,7 @@ from .ssh_agent import (
     ssh_sandbox_env,
 )
 from .system_skills import (
-    ensure_store,
-    store_skills_dir,
-    system_skill_mounts,
+    resolve_system_skill_mounts,
     system_skills_store,
 )
 from .tracing import TraceSession
@@ -1746,35 +1743,12 @@ def _ensure_agent_config_copies(invoker: MsbInvoker, name: str) -> None:
 def _system_skill_mounts(
     config: AgentCircusConfig, *, create: bool
 ) -> list[tuple[str, str]]:
-    """Return the read-only system skill mounts for a new sandbox.
+    """Return the read-only system skill mounts for a sandbox.
 
-    Resolves the store from ``[skills] store``. With ``create=True``
-    (sandbox creation) the store's skill directory is created when
-    missing, so a skill installed later is visible without a re-create;
-    a failure to create it only warns and the sandbox starts without
-    system skills. With ``create=False`` (drift/link checks) an absent
-    store means no mount to expect.
-
-    :param config: Resolved agent-circus configuration.
-    :param create: Create the store directory when missing.
-    :returns: ``(host path, guest spec)`` pairs; empty without a usable
-        store.
+    Thin wrapper kept for existing callers and tests; the logic lives in
+    :func:`agent_circus.system_skills.resolve_system_skill_mounts`.
     """
-    store = system_skills_store(config.skills.store)
-    if create:
-        try:
-            ensure_store(store)
-        except OSError as e:
-            logger.warning(
-                "cannot create the system skill store %s: %s; sandboxes "
-                "start without system skills",
-                store,
-                e,
-            )
-            return []
-    elif not store_skills_dir(store).is_dir():
-        return []
-    return system_skill_mounts(store)
+    return resolve_system_skill_mounts(config, create=create)
 
 
 def _warn_on_agent_config_mount_drift(invoker: MsbInvoker, name: str) -> None:
@@ -2201,24 +2175,11 @@ def _warn_on_broken_skill_links(config: AgentCircusConfig, workspace: Path) -> N
     :param config: Resolved agent-circus configuration.
     :param workspace: Workspace directory.
     """
-    home = Path(os.environ.get("HOME", str(Path.home())))
     try:
-        system_mounts = _system_skill_mounts(config, create=False)
-        mounts = (
-            effective_mounts(config, workspace)
-            + resolve_agent_config_mounts(warn_missing=False)
-            + resolve_agent_skill_mounts()
-            + system_mounts
-        )
+        skill_dirs, mounts = skill_link_inputs(config, workspace)
     except ConfigurationError as e:
         logger.debug("Skill link check skipped: %s", e)
         return
-    skill_dirs = (
-        [workspace / d for d in PROJECT_SKILL_DIRS]
-        + [Path(host) for host, _ in resolve_agent_skill_mounts()]
-        + list(dict.fromkeys(Path(host) for host, _ in system_mounts))
-        + [home / d for d in CONFIG_MOUNT_SKILL_DIRS]
-    )
     broken = find_broken_skill_links(skill_dirs, mounts)
     if not broken:
         return
