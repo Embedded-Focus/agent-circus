@@ -1,0 +1,204 @@
+"""Shared drift comparisons between a sandbox and the configuration.
+
+The ``up``/``start`` lifecycle commands and ``agent-circus doctor`` must
+classify drift the same way, so every rule lives here exactly once. The
+module is pure and neutral: it imports neither caller, never logs, never
+invokes ``msb``, and never touches the filesystem. Each function receives
+already-parsed data and returns booleans, missing paths, or short problem
+descriptions. Message formatting stays with the callers.
+"""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+from .config import (
+    DOCKER_VOLUME_SUFFIX,
+    ROUTER_GUEST_PORT,
+    AgentCircusConfig,
+    resolve_agent_config_mounts,
+    resolve_agent_skill_mounts,
+)
+from .sandbox import (
+    GuestDiskConfig,
+    configured_ports,
+    parse_root_disk_spec,
+    parse_size_mib,
+)
+from .system_skills import resolve_system_skill_mounts
+
+
+def port_forwards_match(
+    config: AgentCircusConfig,
+    published: frozenset[tuple[str, int, int, str]],
+) -> bool:
+    """Compare configured port forwards with a sandbox's published ports.
+
+    The router forward that agent-circus itself adds at creation (guest
+    port :data:`ROUTER_GUEST_PORT`) is ignored on both sides, because it
+    is not part of the user's ``[[port_forwards]]`` configuration.
+
+    :param config: Resolved agent-circus configuration.
+    :param published: ``(host, host_port, guest_port, protocol)`` tuples
+        parsed from ``msb inspect``.
+    :returns: ``True`` when the sandbox publishes exactly the configured
+        forwards (ignoring the router forward).
+    """
+    configured = configured_ports(config.port_forwards)
+    if not configured:
+        return True
+    published = frozenset(
+        p for p in published if not (p[2] == ROUTER_GUEST_PORT and p[3] == "tcp")
+    )
+    return published == configured
+
+
+def disk_drift_problems(
+    config: AgentCircusConfig, name: str, guest: GuestDiskConfig
+) -> list[str]:
+    """Compare the configured disk settings with a sandbox's disks.
+
+    :param config: Resolved agent-circus configuration.
+    :param name: Sandbox name (for the expected docker volume name).
+    :param guest: Disk config parsed from ``msb inspect``.
+    :returns: Human-readable problem descriptions; empty when the
+        sandbox matches the configuration.
+    """
+    problems: list[str] = []
+
+    # Docker data disk: compare presence and size. A smaller persisted
+    # disk is a drift; a larger one is fine (the user raised it via
+    # `msb modify`-style growth or manually). Named volume sizes are not
+    # in the inspect output; they are checked at creation instead.
+    requested_docker_disk = config.sandbox.docker_disk
+    expected_volume = (
+        f"{name}{DOCKER_VOLUME_SUFFIX}" if config.sandbox.docker_disk_persist else None
+    )
+    if expected_volume is not None:
+        if guest.docker_volume_name == expected_volume:
+            pass
+        elif guest.docker_volume_name is not None:
+            problems.append(
+                f"sandbox uses docker volume {guest.docker_volume_name}, but the "
+                f"config expects {expected_volume}"
+            )
+        elif guest.docker_disk_size_mib is not None:
+            problems.append(
+                "docker_disk_persist is set, but the sandbox keeps docker data "
+                "on a private disk that is deleted with the sandbox"
+            )
+        elif guest.mounts_seen:
+            problems.append(
+                f"persistent docker volume {expected_volume} is not mounted "
+                "in the sandbox"
+            )
+    elif guest.docker_volume_name is not None:
+        problems.append(
+            f"sandbox uses persistent docker volume {guest.docker_volume_name}, "
+            "but msb.sandbox.docker_disk_persist is not set"
+        )
+    elif requested_docker_disk is not None:
+        if guest.docker_disk_size_mib is None:
+            if guest.mounts_seen:
+                problems.append(
+                    f"docker_disk={requested_docker_disk} is not present in the sandbox"
+                )
+        else:
+            wanted = parse_size_mib(requested_docker_disk)
+            if wanted is not None and guest.docker_disk_size_mib < wanted:
+                problems.append(
+                    f"docker disk is {guest.docker_disk_size_mib} MiB, smaller than "
+                    f"the configured {requested_docker_disk}"
+                )
+    elif guest.docker_disk_size_mib is not None:
+        problems.append(
+            "sandbox has a docker data disk but the config does not set "
+            "msb.sandbox.docker_disk"
+        )
+
+    # Root disk: compare kind always, size only when both are known. With
+    # no root_disk configured, the expected kind is msb's managed default.
+    requested_kind, requested_size_mib = (
+        parse_root_disk_spec(config.sandbox.root_disk)
+        if config.sandbox.root_disk is not None
+        else ("managed", None)
+    )
+    if (
+        requested_kind is not None
+        and guest.root_disk_kind is not None
+        and guest.root_disk_kind != requested_kind
+    ):
+        problems.append(
+            f"root disk kind is {guest.root_disk_kind}, but the config asks "
+            f"for {requested_kind}"
+        )
+    elif (
+        guest.root_disk_kind == requested_kind
+        and requested_size_mib is not None
+        and guest.root_disk_size_mib is not None
+        and guest.root_disk_size_mib < requested_size_mib
+    ):
+        problems.append(
+            f"root disk is {guest.root_disk_size_mib} MiB, smaller than the "
+            f"configured {requested_size_mib} MiB"
+        )
+    return problems
+
+
+def worktree_mirror_mount_missing(
+    config: AgentCircusConfig, workspace: Path, binds: list[tuple[str, str]]
+) -> bool:
+    """Tell whether the sandbox lacks the git worktree mirror mount.
+
+    :param config: Resolved agent-circus configuration.
+    :param workspace: Workspace directory whose host path is mirrored.
+    :param binds: Bind mounts parsed from ``msb inspect``.
+    :returns: ``True`` when the mirror is configured but not mounted.
+    """
+    if not config.git_worktree_mirror:
+        return False
+    host_path = str(workspace)
+    return (host_path, host_path) not in binds
+
+
+def host_cas_drift(config: AgentCircusConfig, answer: str) -> bool:
+    """Compare ``trust_host_cas`` with the guest bundle probe answer.
+
+    :param config: Resolved agent-circus configuration.
+    :param answer: ``"present"`` or ``"absent"``, as printed by the
+        host CA probe in the guest.
+    :returns: ``True`` when the sandbox was created with the opposite
+        setting.
+    """
+    return (answer == "present") != config.network.trust_host_cas
+
+
+def missing_agent_config_mounts(binds: list[tuple[str, str]]) -> list[str]:
+    """Return the guest paths of agent config mounts missing in a sandbox.
+
+    :param binds: Bind mounts parsed from ``msb inspect``.
+    :returns: Missing guest paths, in declaration order.
+    """
+    expected = resolve_agent_config_mounts(warn_missing=False)
+    return [guest for host, guest in expected if (host, guest) not in binds]
+
+
+def missing_agent_skill_mounts(
+    config: AgentCircusConfig, binds: list[tuple[str, str]]
+) -> list[str]:
+    """Return the guest paths of skill mounts missing in a sandbox.
+
+    The ``:ro`` option is stripped before comparing, because ``msb
+    inspect`` may report the read-only flag separately from the guest
+    path.
+
+    :param config: Resolved agent-circus configuration.
+    :param binds: Bind mounts parsed from ``msb inspect``.
+    :returns: Missing guest paths, in declaration order.
+    """
+    expected = resolve_agent_skill_mounts() + resolve_system_skill_mounts(
+        config, create=False
+    )
+    mounted = {(host, guest.split(":", 1)[0]) for host, guest in binds}
+    wanted = [(host, guest.split(":", 1)[0]) for host, guest in expected]
+    return [guest for host, guest in wanted if (host, guest) not in mounted]

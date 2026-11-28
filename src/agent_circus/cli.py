@@ -75,6 +75,14 @@ from .daemons import (
 from .dashboard import DashboardCollector
 from .dashboard_http import DashboardApp
 from .doctor import skill_link_inputs
+from .drift import (
+    disk_drift_problems,
+    host_cas_drift,
+    missing_agent_config_mounts,
+    missing_agent_skill_mounts,
+    port_forwards_match,
+    worktree_mirror_mount_missing,
+)
 from .envs import merged_env, parse_env_assignments, uv_project_environment
 from .exceptions import AgentCircusError, ConfigurationError, MsbCommandError
 from .exec_ import (
@@ -174,12 +182,10 @@ from .sandbox import (
     build_stop_args,
     build_volume_list_args,
     build_volume_remove_args,
-    configured_ports,
     parse_inspect_bind_mounts,
     parse_inspect_disk_config,
     parse_inspect_ports,
     parse_inspect_ports_ordered,
-    parse_root_disk_spec,
     parse_sandbox_list_output,
     parse_size_mib,
     parse_volume_list_output,
@@ -1187,19 +1193,13 @@ def _warn_on_port_drift(
     :param config: Resolved agent-circus configuration.
     :param name: Sandbox name to inspect.
     """
-    configured = configured_ports(config.port_forwards)
-    if not configured:
-        return
     try:
         result = invoker.run(build_inspect_args(name))
         published = parse_inspect_ports(result.stdout)
     except (MsbCommandError, ConfigurationError) as e:
         logger.debug("Port drift check for %s failed: %s", name, e)
         return
-    published = frozenset(
-        p for p in published if not (p[2] == ROUTER_GUEST_PORT and p[3] == "tcp")
-    )
-    if published == configured:
+    if port_forwards_match(config, published):
         return
     logger.warning(
         "Port forwards for %s differ from the configuration. "
@@ -1207,7 +1207,9 @@ def _warn_on_port_drift(
         "to this sandbox. Remove and re-create it to apply: "
         "agent-circus rm -f && agent-circus up (ports: %s).",
         name,
-        sorted(published),
+        sorted(
+            p for p in published if not (p[2] == ROUTER_GUEST_PORT and p[3] == "tcp")
+        ),
     )
 
 
@@ -1256,87 +1258,16 @@ def _warn_on_disk_drift(
 
     problems: list[str] = []
 
-    # Docker data disk: compare presence and size. A smaller persisted
-    # disk is a drift; a larger one is fine (the user raised it via
-    # `msb modify`-style growth or manually). Named volume sizes are not
-    # in the inspect output; they are checked at creation instead.
-    requested_docker_disk = config.sandbox.docker_disk
-    expected_volume = (
-        f"{name}{DOCKER_VOLUME_SUFFIX}" if config.sandbox.docker_disk_persist else None
-    )
-    if expected_volume is not None:
-        if guest.docker_volume_name == expected_volume:
-            logger.debug(
-                "Persistent docker volume %s is mounted in sandbox %s.",
-                expected_volume,
-                name,
-            )
-        elif guest.docker_volume_name is not None:
-            problems.append(
-                f"sandbox uses docker volume {guest.docker_volume_name}, but the "
-                f"config expects {expected_volume}"
-            )
-        elif guest.docker_disk_size_mib is not None:
-            problems.append(
-                "docker_disk_persist is set, but the sandbox keeps docker data "
-                "on a private disk that is deleted with the sandbox"
-            )
-        elif guest.mounts_seen:
-            problems.append(
-                f"persistent docker volume {expected_volume} is not mounted "
-                "in the sandbox"
-            )
-    elif guest.docker_volume_name is not None:
-        problems.append(
-            f"sandbox uses persistent docker volume {guest.docker_volume_name}, "
-            "but msb.sandbox.docker_disk_persist is not set"
-        )
-    elif requested_docker_disk is not None:
-        if guest.docker_disk_size_mib is None:
-            if guest.mounts_seen:
-                problems.append(
-                    f"docker_disk={requested_docker_disk} is not present in the sandbox"
-                )
-        else:
-            wanted = parse_size_mib(requested_docker_disk)
-            if wanted is not None and guest.docker_disk_size_mib < wanted:
-                problems.append(
-                    f"docker disk is {guest.docker_disk_size_mib} MiB, smaller than "
-                    f"the configured {requested_docker_disk}"
-                )
-    elif guest.docker_disk_size_mib is not None:
-        problems.append(
-            "sandbox has a docker data disk but the config does not set "
-            "msb.sandbox.docker_disk"
-        )
-
-    # Root disk: compare kind always, size only when both are known. With
-    # no root_disk configured, the expected kind is msb's managed default.
-    requested_kind, requested_size_mib = (
-        parse_root_disk_spec(config.sandbox.root_disk)
-        if config.sandbox.root_disk is not None
-        else ("managed", None)
-    )
     if (
-        requested_kind is not None
-        and guest.root_disk_kind is not None
-        and guest.root_disk_kind != requested_kind
+        config.sandbox.docker_disk_persist
+        and guest.docker_volume_name == f"{name}{DOCKER_VOLUME_SUFFIX}"
     ):
-        problems.append(
-            f"root disk kind is {guest.root_disk_kind}, but the config asks "
-            f"for {requested_kind}"
+        logger.debug(
+            "Persistent docker volume %s is mounted in sandbox %s.",
+            f"{name}{DOCKER_VOLUME_SUFFIX}",
+            name,
         )
-    elif (
-        guest.root_disk_kind == requested_kind
-        and requested_size_mib is not None
-        and guest.root_disk_size_mib is not None
-        and guest.root_disk_size_mib < requested_size_mib
-    ):
-        problems.append(
-            f"root disk is {guest.root_disk_size_mib} MiB, smaller than the "
-            f"configured {requested_size_mib} MiB"
-        )
-
+    problems = disk_drift_problems(config, name, guest)
     if not problems:
         return
     logger.warning(
@@ -1373,8 +1304,7 @@ def _warn_on_mount_drift(
     except (MsbCommandError, ConfigurationError) as e:
         logger.debug("Mount drift check for %s failed: %s", name, e)
         return
-    host_path = str(workspace)
-    if (host_path, host_path) in binds:
+    if not worktree_mirror_mount_missing(config, workspace, binds):
         return
     if config.git_worktree_mirror_explicit:
         logger.warning(
@@ -1422,7 +1352,7 @@ def _warn_on_trust_host_cas_drift(
             result.returncode,
         )
         return
-    if (answer == "present") == config.network.trust_host_cas:
+    if not host_cas_drift(config, answer):
         return
     state = "enabled" if config.network.trust_host_cas else "disabled"
     logger.warning(
@@ -1762,8 +1692,7 @@ def _warn_on_agent_config_mount_drift(invoker: MsbInvoker, name: str) -> None:
     :param invoker: Invoker bound to the resolved msb binary.
     :param name: Sandbox name to inspect.
     """
-    expected = resolve_agent_config_mounts()
-    if not expected:
+    if not resolve_agent_config_mounts(warn_missing=False):
         return
     try:
         result = invoker.run(build_inspect_args(name))
@@ -1771,7 +1700,7 @@ def _warn_on_agent_config_mount_drift(invoker: MsbInvoker, name: str) -> None:
     except (MsbCommandError, ConfigurationError) as e:
         logger.debug("Agent config mount drift check for %s failed: %s", name, e)
         return
-    missing = [guest for host, guest in expected if (host, guest) not in binds]
+    missing = missing_agent_config_mounts(binds)
     if not missing:
         return
     logger.warning(
@@ -1800,7 +1729,9 @@ def _warn_on_agent_skill_mount_drift(
     :param config: Resolved agent-circus configuration.
     :param name: Sandbox name to inspect.
     """
-    expected = resolve_agent_skill_mounts() + _system_skill_mounts(config, create=False)
+    expected = resolve_agent_skill_mounts() + resolve_system_skill_mounts(
+        config, create=False
+    )
     if not expected:
         return
     try:
@@ -1809,9 +1740,7 @@ def _warn_on_agent_skill_mount_drift(
     except (MsbCommandError, ConfigurationError) as e:
         logger.debug("Agent skill mount drift check for %s failed: %s", name, e)
         return
-    mounted = {(host, guest.split(":", 1)[0]) for host, guest in binds}
-    wanted = [(host, guest.split(":", 1)[0]) for host, guest in expected]
-    missing = [guest for host, guest in wanted if (host, guest) not in mounted]
+    missing = missing_agent_skill_mounts(config, binds)
     if not missing:
         return
     logger.warning(
