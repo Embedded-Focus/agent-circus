@@ -55,6 +55,10 @@ class FakeInvoker:
                     "stderr": "",
                 },
             )()
+        text = " ".join(args)
+        for marker, (rc, out) in self.behavior.get("exec_handlers", {}).items():
+            if marker in text:
+                return type("R", (), {"returncode": rc, "stdout": out, "stderr": ""})()
         return type("R", (), {"returncode": 0, "stdout": "", "stderr": ""})()
 
 
@@ -231,3 +235,51 @@ def test_doctor_json_warns_on_occupied_configured_port(doctor_env):
         assert str(host_port) in (forwarded["detail"] or "")
     finally:
         blocker.close()
+
+
+def test_doctor_json_with_running_sandbox(doctor_env):
+    from agent_circus.config import sandbox_name_for_workspace
+
+    name = sandbox_name_for_workspace(doctor_env)
+    FakeInvoker.behavior["list_output"] = json.dumps(
+        [{"name": name, "status": "Running"}]
+    )
+    FakeInvoker.behavior["inspect_json"] = json.dumps(
+        {
+            "config": {
+                "spec": {"root_disk": {"kind": "managed", "size_mib": 4096}},
+                "network": {"ports": []},
+            }
+        }
+    )
+    FakeInvoker.behavior["exec_handlers"] = {"/proc/1/comm": (0, "s6-svscan\n")}
+    result = runner.invoke(
+        app, ["doctor", "--workspace", str(doctor_env), "--format", "json"]
+    )
+    assert result.exit_code == 0
+    document = json.loads(result.output)
+    by_id = {r["id"]: r for r in document["results"]}
+    assert by_id["sandbox.exists"]["status"] == "pass"
+    assert by_id["sandbox.state"]["status"] == "pass"
+    assert by_id["sandbox.exec"]["status"] == "pass"
+    assert by_id["sandbox.exists"]["remedy"] is None
+
+
+def test_doctor_json_warns_when_sandbox_missing(doctor_env):
+    result = runner.invoke(
+        app, ["doctor", "--workspace", str(doctor_env), "--format", "json"]
+    )
+    assert result.exit_code == 0
+    document = json.loads(result.output)
+    by_id = {r["id"]: r for r in document["results"]}
+    assert by_id["sandbox.exists"]["status"] == "warn"
+    assert by_id["sandbox.exists"]["remedy"] == "Run: agent-circus up"
+    assert by_id["sandbox.exec"]["status"] == "skip"
+    assert by_id["sandbox.router"]["status"] == "skip"
+
+
+def test_doctor_text_counts_sandbox_skips(doctor_env):
+    result = runner.invoke(app, ["doctor", "--workspace", str(doctor_env)])
+    assert result.exit_code == 0
+    assert "skipped" in result.output.splitlines()[-1]
+    assert "WARN" in result.output

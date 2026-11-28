@@ -7,7 +7,7 @@ from typing import cast
 import pytest
 
 import agent_circus.doctor as doctor_module
-from agent_circus.config import AgentCircusConfig, parse_config
+from agent_circus.config import ROUTER_GUEST_PORT, AgentCircusConfig, parse_config
 from agent_circus.doctor import (
     CHECK_ORDER,
     DoctorReport,
@@ -38,6 +38,18 @@ PASS = DoctorStatus.PASS
 WARN = DoctorStatus.WARN
 FAIL = DoctorStatus.FAIL
 SKIP = DoctorStatus.SKIP
+
+
+def field(result: DoctorResult, name: str) -> str:
+    """Return a string field of a result, asserting that it is present.
+
+    :param result: The result to read from.
+    :param name: Field name (``summary``, ``detail``, or ``remedy``).
+    :returns: The field value.
+    """
+    value = getattr(result, name)
+    assert value is not None
+    return value
 
 
 def make_result(check_id: str, status: DoctorStatus) -> DoctorResult:
@@ -633,3 +645,497 @@ def test_collect_results_skips_config_dependent_checks_on_bad_config(
     # Independent checks still run.
     assert by_id["workspace.worktree"].status is PASS
     assert by_id["workspace.worktrees"].status is PASS
+
+
+# --- Sandbox checks (commit 3) ------------------------------------------------
+
+import json as _json
+from types import SimpleNamespace
+
+
+def inspect_document(*, ports=(), binds=(), root_disk=None, owned=()):
+    """Build an ``msb inspect`` JSON document for tests.
+
+    :param ports: ``(host_bind, host_port, guest_port, protocol)`` tuples.
+    :param binds: ``(host, guest)`` bind mounts.
+    :param root_disk: ``{"kind": ..., "size_mib": ...}`` or None.
+    :param owned: ``(guest, capacity_mib)`` owned disk mounts.
+    """
+    mount_entries = [
+        {"type": "Bind", "host": host, "guest": guest} for host, guest in binds
+    ]
+    mount_entries += [
+        {
+            "type": "Owned",
+            "guest": guest,
+            "storage": {"kind": "disk", "capacity_mib": capacity},
+        }
+        for guest, capacity in owned
+    ]
+    spec: dict = {"mounts": mount_entries}
+    if root_disk is not None:
+        spec["root_disk"] = root_disk
+    return _json.dumps(
+        {
+            "config": {
+                "spec": spec,
+                "network": {
+                    "ports": [
+                        {
+                            "host_bind": host_bind,
+                            "host_port": host_port,
+                            "guest_port": guest_port,
+                            "protocol": protocol,
+                        }
+                        for host_bind, host_port, guest_port, protocol in ports
+                    ]
+                },
+            }
+        }
+    )
+
+
+class ScriptedMsb:
+    """Fake invoker: canned list/inspect output and scripted exec probes.
+
+    ``exec_handlers`` maps a marker substring of the rendered argv to
+    ``(returncode, stdout)``. Every invocation is recorded.
+    """
+
+    def __init__(
+        self,
+        list_output: str = "[]",
+        inspect_json: str = "{}",
+        exec_handlers: dict[str, tuple[int, str]] | None = None,
+        *,
+        fail_list: bool = False,
+    ) -> None:
+        self.calls: list[list[str]] = []
+        self.list_output = list_output
+        self.inspect_json = inspect_json
+        self.exec_handlers = exec_handlers or {}
+        self.fail_list = fail_list
+
+    def run(self, args, **kwargs):
+        self.calls.append(list(args))
+        if args[0] == "list":
+            if self.fail_list:
+                raise AgentCircusError("msb list failed")
+            return SimpleNamespace(returncode=0, stdout=self.list_output, stderr="")
+        if args[0] == "inspect":
+            return SimpleNamespace(returncode=0, stdout=self.inspect_json, stderr="")
+        text = " ".join(args)
+        for marker, (rc, out) in self.exec_handlers.items():
+            if marker in text:
+                return SimpleNamespace(returncode=rc, stdout=out, stderr="")
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+
+def make_sandbox_context(
+    tmp_path, monkeypatch, invoker, config_text="", status="Running", present=True
+):
+    """Build a doctor context with a fake msb and a workspace sandbox.
+
+    Isolates ``$HOME`` and the XDG data directory so host agent config
+    and skill lookups see an empty home.
+
+    :param tmp_path: Workspace directory.
+    :param monkeypatch: Pytest patch helper.
+    :param invoker: The scripted invoker to inject.
+    :param config_text: Optional project config TOML.
+    :param status: Lifecycle status reported by ``msb list``.
+    :param present: Whether the workspace sandbox exists.
+    :returns: The populated DoctorContext.
+    """
+    from agent_circus.config import sandbox_name_for_workspace
+
+    home = tmp_path / "home"
+    home.mkdir(exist_ok=True)
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "xdg-data"))
+    if config_text:
+        config_dir = tmp_path / ".agent-circus"
+        config_dir.mkdir(exist_ok=True)
+        (config_dir / "config.toml").write_text(config_text)
+    entries = (
+        [{"name": sandbox_name_for_workspace(tmp_path), "status": status}]
+        if present
+        else []
+    )
+    invoker.list_output = _json.dumps(entries)
+    monkeypatch.setattr(doctor_module, "resolve_msb_binary", lambda _b: Path("/fake"))
+    monkeypatch.setattr(doctor_module, "MsbInvoker", lambda _b: invoker)
+    return doctor_module.build_context(tmp_path)
+
+
+RUNNING_INSPECT = inspect_document(
+    ports=(("127.0.0.1", 8000, 8000, "tcp"),),
+    root_disk={"kind": "managed", "size_mib": 4096},
+)
+
+MATCHING_CONFIG = "[[port_forwards]]\nguest_port = 8000\nhost_port = 8000\n"
+MIRROR_OFF_CONFIG = MATCHING_CONFIG + "[git]\nworktree_mirror = false\n"
+
+
+def test_sandbox_group_skips_all_without_config(tmp_path, monkeypatch):
+    monkeypatch.setattr(
+        doctor_module,
+        "resolve_msb_binary",
+        lambda _b: (_ for _ in ()).throw(MsbNotFoundError("No msb binary found")),
+    )
+    context = doctor_module.build_context(tmp_path)
+    results = doctor_module._collect_sandbox_results(context)
+    assert len(results) == len(doctor_module._SANDBOX_CHECK_IDS)
+    assert all(r.status is SKIP for r in results)
+
+
+def test_sandbox_group_warns_and_skips_without_sandbox(tmp_path, monkeypatch):
+    invoker = ScriptedMsb()
+    context = make_sandbox_context(tmp_path, monkeypatch, invoker, present=False)
+    results = doctor_module._collect_sandbox_results(context)
+    by_id = {r.check_id: r for r in results}
+    assert by_id["sandbox.exists"].status is WARN
+    assert "agent-circus up" in field(by_id["sandbox.exists"], "remedy")
+    assert by_id["sandbox.state"].status is SKIP
+    assert by_id["sandbox.exec"].status is SKIP
+
+
+def test_sandbox_group_skips_after_failed_list(tmp_path, monkeypatch):
+    invoker = ScriptedMsb(fail_list=True)
+    context = make_sandbox_context(tmp_path, monkeypatch, invoker)
+    assert context.sandboxes is None
+    results = doctor_module._collect_sandbox_results(context)
+    assert all(r.status is SKIP for r in results)
+
+
+def test_running_matching_sandbox_passes_all_static_and_probe_checks(
+    tmp_path, monkeypatch
+):
+    invoker = ScriptedMsb(
+        inspect_json=RUNNING_INSPECT,
+        exec_handlers={"/proc/1/comm": (0, "s6-svscan\n")},
+    )
+    context = make_sandbox_context(
+        tmp_path, monkeypatch, invoker, config_text=MIRROR_OFF_CONFIG
+    )
+    results = doctor_module._collect_sandbox_results(context)
+    by_id = {r.check_id: r for r in results}
+    assert by_id["sandbox.exists"].status is PASS
+    assert by_id["sandbox.state"].status is PASS
+    assert by_id["sandbox.ports"].status is PASS
+    assert by_id["sandbox.disks"].status is PASS
+    assert by_id["sandbox.mounts"].status is PASS
+    assert by_id["sandbox.exec"].status is PASS
+    assert by_id["sandbox.init"].status is PASS
+    assert by_id["sandbox.daemons"].status is SKIP
+    assert by_id["sandbox.router"].status is SKIP
+    assert by_id["sandbox.docker"].status is SKIP
+    assert by_id["sandbox.ssh_agent"].status is SKIP
+
+
+def test_stopped_sandbox_checks_static_drift_and_skips_probes(tmp_path, monkeypatch):
+    drifted = inspect_document(
+        ports=(("127.0.0.1", 9000, 9000, "tcp"),),
+        root_disk={"kind": "managed", "size_mib": 4096},
+    )
+    invoker = ScriptedMsb(inspect_json=drifted)
+    context = make_sandbox_context(
+        tmp_path, monkeypatch, invoker, config_text=MATCHING_CONFIG, status="Stopped"
+    )
+    results = doctor_module._collect_sandbox_results(context)
+    by_id = {r.check_id: r for r in results}
+    assert by_id["sandbox.state"].status is WARN
+    assert "agent-circus start" in field(by_id["sandbox.state"], "remedy")
+    assert by_id["sandbox.ports"].status is WARN
+    assert by_id["sandbox.exec"].status is SKIP
+    assert by_id["sandbox.init"].status is SKIP
+
+
+def test_sandbox_port_disk_and_mount_drift_warn_with_recreate_remedy(
+    tmp_path, monkeypatch
+):
+    drifted = inspect_document(
+        ports=(("127.0.0.1", 9000, 9000, "tcp"),),
+        root_disk={"kind": "flat", "size_mib": 32768},
+    )
+    invoker = ScriptedMsb(inspect_json=drifted)
+    config_text = (
+        MATCHING_CONFIG + "[git]\nworktree_mirror = true\n[msb.sandbox]\n"
+        'docker_disk = "10G"\n'
+    )
+    context = make_sandbox_context(
+        tmp_path, monkeypatch, invoker, config_text=config_text
+    )
+    results = doctor_module._collect_sandbox_results(context)
+    by_id = {r.check_id: r for r in results}
+    assert by_id["sandbox.ports"].status is WARN
+    assert "rm -f" in field(by_id["sandbox.ports"], "remedy")
+    assert by_id["sandbox.disks"].status is WARN
+    assert "rm -f" in field(by_id["sandbox.disks"], "remedy")
+    assert by_id["sandbox.mounts"].status is WARN
+    assert "worktree mirror" in field(by_id["sandbox.mounts"], "detail")
+
+
+def test_sandbox_mounts_warn_on_missing_agent_config_mount(tmp_path, monkeypatch):
+    home = tmp_path / "home"
+    (home / ".codex").mkdir(parents=True)
+    monkeypatch.setenv("HOME", str(home))
+    invoker = ScriptedMsb(inspect_json=RUNNING_INSPECT)
+    context = make_sandbox_context(
+        tmp_path, monkeypatch, invoker, config_text=MATCHING_CONFIG
+    )
+    results = doctor_module._collect_sandbox_results(context)
+    by_id = {r.check_id: r for r in results}
+    assert by_id["sandbox.mounts"].status is WARN
+    assert ".codex" in field(by_id["sandbox.mounts"], "detail")
+
+
+def test_sandbox_host_cas_warns_on_drift(tmp_path, monkeypatch):
+    invoker = ScriptedMsb(
+        inspect_json=RUNNING_INSPECT,
+        exec_handlers={"host-cas": (0, "present\n")},
+    )
+    config_text = MATCHING_CONFIG + "[msb.network]\ntrust_host_cas = false\n"
+    context = make_sandbox_context(
+        tmp_path, monkeypatch, invoker, config_text=config_text
+    )
+    results = doctor_module._collect_sandbox_results(context)
+    by_id = {r.check_id: r for r in results}
+    assert by_id["sandbox.host_cas"].status is WARN
+    assert "rm -f" in field(by_id["sandbox.host_cas"], "remedy")
+
+
+def test_sandbox_exec_fails_when_probe_fails(tmp_path, monkeypatch):
+    invoker = ScriptedMsb(inspect_json=RUNNING_INSPECT, exec_handlers={"true": (7, "")})
+    context = make_sandbox_context(
+        tmp_path, monkeypatch, invoker, config_text=MATCHING_CONFIG
+    )
+    results = doctor_module._collect_sandbox_results(context)
+    by_id = {r.check_id: r for r in results}
+    assert by_id["sandbox.exec"].status is FAIL
+    assert "7" in field(by_id["sandbox.exec"], "detail")
+
+
+def test_sandbox_init_fails_when_pid1_is_not_s6(tmp_path, monkeypatch):
+    invoker = ScriptedMsb(
+        inspect_json=RUNNING_INSPECT, exec_handlers={"/proc/1/comm": (0, "systemd\n")}
+    )
+    context = make_sandbox_context(
+        tmp_path, monkeypatch, invoker, config_text=MATCHING_CONFIG
+    )
+    results = doctor_module._collect_sandbox_results(context)
+    by_id = {r.check_id: r for r in results}
+    assert by_id["sandbox.init"].status is FAIL
+    assert field(by_id["sandbox.init"], "remedy")
+
+
+def test_sandbox_docker_passes_and_fails(tmp_path, monkeypatch):
+    config_text = MATCHING_CONFIG + '[msb.sandbox]\ndocker_disk = "10G"\n'
+    ok = ScriptedMsb(
+        inspect_json=RUNNING_INSPECT, exec_handlers={"docker info": (0, "")}
+    )
+    context = make_sandbox_context(tmp_path, monkeypatch, ok, config_text=config_text)
+    by_id = {r.check_id: r for r in doctor_module._collect_sandbox_results(context)}
+    assert by_id["sandbox.docker"].status is PASS
+
+    bad = ScriptedMsb(
+        inspect_json=RUNNING_INSPECT, exec_handlers={"docker info": (1, "")}
+    )
+    context = make_sandbox_context(tmp_path, monkeypatch, bad, config_text=config_text)
+    by_id = {r.check_id: r for r in doctor_module._collect_sandbox_results(context)}
+    assert by_id["sandbox.docker"].status is FAIL
+    assert "dockerd.log" in field(by_id["sandbox.docker"], "remedy")
+
+
+def test_sandbox_ssh_agent_states(tmp_path, monkeypatch):
+    config_text = MATCHING_CONFIG + "[ssh]\n"
+    no_keys = ScriptedMsb(
+        inspect_json=RUNNING_INSPECT, exec_handlers={"ssh-add": (1, "")}
+    )
+    context = make_sandbox_context(
+        tmp_path, monkeypatch, no_keys, config_text=config_text
+    )
+    by_id = {r.check_id: r for r in doctor_module._collect_sandbox_results(context)}
+    assert by_id["sandbox.ssh_agent"].status is PASS
+    assert "ssh-add" in (by_id["sandbox.ssh_agent"].detail or "")
+
+    unreachable = ScriptedMsb(
+        inspect_json=RUNNING_INSPECT, exec_handlers={"ssh-add": (2, "")}
+    )
+    context = make_sandbox_context(
+        tmp_path, monkeypatch, unreachable, config_text=config_text
+    )
+    by_id = {r.check_id: r for r in doctor_module._collect_sandbox_results(context)}
+    assert by_id["sandbox.ssh_agent"].status is FAIL
+
+
+def test_sandbox_daemons_states(tmp_path, monkeypatch):
+    config_text = (
+        MATCHING_CONFIG
+        + '[[daemons]]\nname = "web"\ncommand = ["sleep", "1"]\nport = 8000\n'
+    )
+    running = ScriptedMsb(
+        inspect_json=RUNNING_INSPECT,
+        exec_handlers={
+            "circus-daemon": (0, "web 0 true true 123 45\n"),
+            "socat": (0, ""),
+        },
+    )
+    context = make_sandbox_context(
+        tmp_path, monkeypatch, running, config_text=config_text
+    )
+    by_id = {r.check_id: r for r in doctor_module._collect_sandbox_results(context)}
+    assert by_id["sandbox.daemons"].status is PASS
+
+    crashed = ScriptedMsb(
+        inspect_json=RUNNING_INSPECT,
+        exec_handlers={"circus-daemon": (0, "web 1 false false 0 0\n")},
+    )
+    context = make_sandbox_context(
+        tmp_path, monkeypatch, crashed, config_text=config_text
+    )
+    by_id = {r.check_id: r for r in doctor_module._collect_sandbox_results(context)}
+    assert by_id["sandbox.daemons"].status is FAIL
+    assert "daemon restart" in field(by_id["sandbox.daemons"], "remedy")
+
+    stopped = ScriptedMsb(
+        inspect_json=RUNNING_INSPECT,
+        exec_handlers={"circus-daemon": (0, "web 0 false false 0 0\n")},
+    )
+    context = make_sandbox_context(
+        tmp_path, monkeypatch, stopped, config_text=config_text
+    )
+    by_id = {r.check_id: r for r in doctor_module._collect_sandbox_results(context)}
+    assert by_id["sandbox.daemons"].status is WARN
+    assert "daemon start" in field(by_id["sandbox.daemons"], "remedy")
+
+    closed_port = ScriptedMsb(
+        inspect_json=RUNNING_INSPECT,
+        exec_handlers={
+            "circus-daemon": (0, "web 0 true true 123 45\n"),
+            "socat": (1, ""),
+        },
+    )
+    context = make_sandbox_context(
+        tmp_path, monkeypatch, closed_port, config_text=config_text
+    )
+    by_id = {r.check_id: r for r in doctor_module._collect_sandbox_results(context)}
+    assert by_id["sandbox.daemons"].status is WARN
+    assert "closed" in field(by_id["sandbox.daemons"], "detail")
+
+
+def test_sandbox_daemons_skip_without_config_or_when_stopped(tmp_path, monkeypatch):
+    invoker = ScriptedMsb(inspect_json=RUNNING_INSPECT)
+    context = make_sandbox_context(tmp_path, monkeypatch, invoker)
+    by_id = {r.check_id: r for r in doctor_module._collect_sandbox_results(context)}
+    assert by_id["sandbox.daemons"].status is SKIP
+
+    context = make_sandbox_context(tmp_path, monkeypatch, invoker, status="Stopped")
+    by_id = {r.check_id: r for r in doctor_module._collect_sandbox_results(context)}
+    assert by_id["sandbox.daemons"].status is SKIP
+
+
+def test_sandbox_router_states(tmp_path, monkeypatch):
+    config_text = (
+        MATCHING_CONFIG
+        + '[[daemons]]\nname = "web"\ncommand = ["sleep", "1"]\nport = 8000\nexpose = true\n'
+    )
+    missing_port = ScriptedMsb(
+        inspect_json=inspect_document(
+            ports=(), root_disk={"kind": "managed", "size_mib": 4096}
+        )
+    )
+    context = make_sandbox_context(
+        tmp_path, monkeypatch, missing_port, config_text=config_text
+    )
+    by_id = {r.check_id: r for r in doctor_module._collect_sandbox_results(context)}
+    assert by_id["sandbox.router"].status is FAIL
+    assert "router port" in field(by_id["sandbox.router"], "summary")
+
+    down = ScriptedMsb(
+        inspect_json=inspect_document(
+            ports=(
+                ("127.0.0.1", 8000, 8000, "tcp"),
+                ("127.0.0.1", 19000, ROUTER_GUEST_PORT, "tcp"),
+            ),
+            root_disk={"kind": "managed", "size_mib": 4096},
+        ),
+        exec_handlers={"circus-router": (0, "down\n")},
+    )
+    context = make_sandbox_context(tmp_path, monkeypatch, down, config_text=config_text)
+    by_id = {r.check_id: r for r in doctor_module._collect_sandbox_results(context)}
+    assert by_id["sandbox.router"].status is FAIL
+
+    up = ScriptedMsb(
+        inspect_json=inspect_document(
+            ports=(
+                ("127.0.0.1", 8000, 8000, "tcp"),
+                ("127.0.0.1", 19000, ROUTER_GUEST_PORT, "tcp"),
+            ),
+            root_disk={"kind": "managed", "size_mib": 4096},
+        ),
+        exec_handlers={"circus-router": (0, "up\n")},
+    )
+    context = make_sandbox_context(tmp_path, monkeypatch, up, config_text=config_text)
+    by_id = {r.check_id: r for r in doctor_module._collect_sandbox_results(context)}
+    assert by_id["sandbox.router"].status is PASS
+
+
+def test_sandbox_group_skips_router_and_daemon_probes_when_stopped(
+    tmp_path, monkeypatch
+):
+    config_text = (
+        MATCHING_CONFIG
+        + '[[daemons]]\nname = "web"\ncommand = ["sleep", "1"]\nport = 8000\nexpose = true\n'
+    )
+    invoker = ScriptedMsb(inspect_json=RUNNING_INSPECT)
+    context = make_sandbox_context(
+        tmp_path, monkeypatch, invoker, config_text=config_text, status="Stopped"
+    )
+    by_id = {r.check_id: r for r in doctor_module._collect_sandbox_results(context)}
+    assert by_id["sandbox.router"].status is SKIP
+    assert by_id["sandbox.daemons"].status is SKIP
+    exec_calls = [c for c in invoker.calls if c and c[0] == "exec"]
+    assert exec_calls == []
+
+
+def test_sandbox_reports_do_not_leak_env_secrets(tmp_path, monkeypatch):
+    config_text = (
+        MATCHING_CONFIG
+        + '[env]\nSECRET_TOKEN = "hunter2-secret"\n'
+        + '[[daemons]]\nname = "web"\ncommand = ["sleep", "1"]\nport = 8000\n'
+    )
+    invoker = ScriptedMsb(
+        inspect_json=RUNNING_INSPECT,
+        exec_handlers={"circus-daemon": (0, "web 0 true true 1 1\n")},
+    )
+    context = make_sandbox_context(
+        tmp_path, monkeypatch, invoker, config_text=config_text
+    )
+    report = DoctorReport(
+        results=tuple(doctor_module._collect_sandbox_results(context))
+    )
+    assert "hunter2-secret" not in report.to_text()
+    assert "hunter2-secret" not in _json.dumps(report.to_json())
+
+
+def test_sandbox_group_list_runs_once(tmp_path, monkeypatch):
+    invoker = ScriptedMsb(inspect_json=RUNNING_INSPECT)
+    context = make_sandbox_context(
+        tmp_path, monkeypatch, invoker, config_text=MATCHING_CONFIG
+    )
+    before = len([c for c in invoker.calls if c[0] in ("list", "inspect")])
+    doctor_module._collect_sandbox_results(context)
+    after = [c for c in invoker.calls if c[0] in ("list", "inspect")]
+    assert len(after) == before  # The group reuses the fetched snapshot.
+
+
+def test_collect_results_full_order_with_running_sandbox(tmp_path, monkeypatch):
+    invoker = ScriptedMsb(inspect_json=RUNNING_INSPECT)
+    context = make_sandbox_context(
+        tmp_path, monkeypatch, invoker, config_text=MATCHING_CONFIG
+    )
+    results = collect_results(context)
+    ids = [r.check_id for r in results]
+    assert ids == list(CHECK_ORDER)
+    assert ids[-1] == "sandbox.router"

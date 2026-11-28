@@ -38,21 +38,35 @@ from typing import TYPE_CHECKING
 from . import __version__
 from .config import (
     AGENT_CONFIG_DIR_MOUNTS,
+    DOCKER_VOLUME_SUFFIX,
+    INIT_NONE,
+    ROUTER_GUEST_PORT,
     AgentCircusConfig,
+    docker_enabled,
     effective_mounts,
+    exposed_routes,
     load_config,
     resolve_agent_config_mounts,
     resolve_agent_skill_mounts,
     resolve_proxy_port,
     sandbox_name_for_workspace,
 )
+from .daemons import build_status_script, parse_status_output
 from .exceptions import AgentCircusError, ConfigurationError
+from .exec_ import (
+    S6_PID1_COMM,
+    build_exec_args,
+    build_host_cas_probe_args,
+    build_pid1_probe_args,
+    build_ssh_agent_probe_args,
+)
 from .gitworktree import (
     ensure_not_linked_worktree,
     find_missing_worktrees,
 )
 from .hostports import find_occupied_ports
 from .msb import (
+    MsbCommandError,
     MsbInvoker,
     expected_msb_version,
     is_bundled_msb,
@@ -60,10 +74,17 @@ from .msb import (
     resolve_msb_binary,
 )
 from .sandbox import (
+    GuestDiskConfig,
     build_inspect_args,
     build_list_args,
+    configured_ports,
+    parse_inspect_bind_mounts,
+    parse_inspect_disk_config,
     parse_inspect_ports_ordered,
+    parse_root_disk_spec,
     parse_sandbox_list_output,
+    parse_size_mib,
+    router_forward,
 )
 from .skills import (
     CONFIG_MOUNT_SKILL_DIRS,
@@ -537,6 +558,18 @@ CHECK_ORDER: tuple[str, ...] = (
     "msb.storage",
     "ports.forwarded",
     "ports.proxy",
+    "sandbox.exists",
+    "sandbox.state",
+    "sandbox.ports",
+    "sandbox.disks",
+    "sandbox.mounts",
+    "sandbox.host_cas",
+    "sandbox.exec",
+    "sandbox.init",
+    "sandbox.docker",
+    "sandbox.ssh_agent",
+    "sandbox.daemons",
+    "sandbox.router",
 )
 
 
@@ -625,7 +658,71 @@ def collect_results(context: DoctorContext) -> tuple[DoctorResult, ...]:
             )
         else:
             results.append(check_ports_proxy(proxy_port))
+    results.extend(_collect_sandbox_results(context))
     return _order_results(results)
+
+
+def _collect_sandbox_results(context: DoctorContext) -> list[DoctorResult]:
+    """Run the sandbox group for one doctor run.
+
+    The group needs a valid configuration (for the sandbox name and the
+    drift comparisons) and a readable sandbox list (for discovery).
+    With an absent sandbox only ``sandbox.exists`` reports; everything
+    else skips. Runtime probes run only in a running sandbox. Static
+    drift (ports, disks, mounts) is checked from the already-fetched
+    inspect output whenever it is readable.
+
+    :param context: Shared inputs for this run.
+    :returns: The sandbox group results in execution order.
+    """
+    if context.config is None or context.sandboxes is None:
+        reason = (
+            "Skipped: the configuration is invalid."
+            if context.config is None
+            else "Skipped: the sandbox list is unavailable."
+        )
+        return [skip_result(check_id, reason) for check_id in _SANDBOX_CHECK_IDS]
+    assert context.config is not None
+    try:
+        name = sandbox_name_for_workspace(context.workspace)
+    except AgentCircusError as e:
+        logger.debug("No sandbox name for workspace %s: %s", context.workspace, e)
+        return [
+            skip_result(check_id, "Skipped: the sandbox name is invalid.")
+            for check_id in _SANDBOX_CHECK_IDS
+        ]
+    sandbox = context.sandbox
+    if sandbox is None:
+        return [
+            check_sandbox_exists(name, None, discoverable=True),
+            *(
+                skip_result(check_id, "Skipped: the sandbox does not exist yet.")
+                for check_id in _SANDBOX_CHECK_IDS[1:]
+            ),
+        ]
+    assert sandbox is not None and context.invoker is not None
+    running = _sandbox_is_running(sandbox)
+    invoker = context.invoker
+    return [
+        check_sandbox_exists(name, sandbox, discoverable=True),
+        check_sandbox_state(name, sandbox),
+        check_sandbox_ports(context.config, context.published_ports),
+        check_sandbox_disks(context.config, name, context.inspect_output),
+        check_sandbox_mounts(context.config, context.workspace, context.inspect_output),
+        check_sandbox_host_cas(invoker, context.config, name, running=running),
+        check_sandbox_exec(invoker, name, running=running),
+        check_sandbox_init(invoker, context.config, name, running=running),
+        check_sandbox_docker(invoker, context.config, name, running=running),
+        check_sandbox_ssh_agent(invoker, context.config, name, running=running),
+        check_sandbox_daemons(invoker, context.config, name, running=running),
+        check_sandbox_router(
+            invoker,
+            context.config,
+            name,
+            running=running,
+            published_ports=context.published_ports,
+        ),
+    ]
 
 
 def _order_results(results: list[DoctorResult]) -> tuple[DoctorResult, ...]:
@@ -966,4 +1063,882 @@ def check_ports_forwarded(
         detail=detail,
         remedy="Stop the other process (another VM or sandbox?), or change "
         "host_port in the [[port_forwards]] entry.",
+    )
+
+
+# --- Shared drift classifications --------------------------------------------
+#
+# The up/start commands and doctor must classify drift the same way, so
+# the comparisons live here and both call them. The functions are pure:
+# they take already-parsed data and never invoke msb.
+
+
+def port_forwards_match(
+    config: AgentCircusConfig,
+    published: frozenset[tuple[str, int, int, str]],
+) -> bool:
+    """Compare configured port forwards with a sandbox's published ports.
+
+    The router forward that agent-circus itself adds at creation (guest
+    port :data:`ROUTER_GUEST_PORT`) is ignored on both sides, because it
+    is not part of the user's ``[[port_forwards]]`` configuration.
+
+    :param config: Resolved agent-circus configuration.
+    :param published: ``(host, host_port, guest_port, protocol)`` tuples
+        parsed from ``msb inspect``.
+    :returns: ``True`` when the sandbox publishes exactly the configured
+        forwards (ignoring the router forward).
+    """
+    configured = configured_ports(config.port_forwards)
+    if not configured:
+        return True
+    published = frozenset(
+        p for p in published if not (p[2] == ROUTER_GUEST_PORT and p[3] == "tcp")
+    )
+    return published == configured
+
+
+def disk_drift_problems(
+    config: AgentCircusConfig, name: str, guest: GuestDiskConfig
+) -> list[str]:
+    """Compare the configured disk settings with a sandbox's disks.
+
+    Moved verbatim from the ``up``/``start`` drift warning so doctor and
+    the lifecycle commands classify from one source.
+
+    :param config: Resolved agent-circus configuration.
+    :param name: Sandbox name (for the expected docker volume name).
+    :param guest: Disk config parsed from ``msb inspect``.
+    :returns: Human-readable problem descriptions; empty when the
+        sandbox matches the configuration.
+    """
+    problems: list[str] = []
+
+    # Docker data disk: compare presence and size. A smaller persisted
+    # disk is a drift; a larger one is fine (the user raised it via
+    # `msb modify`-style growth or manually). Named volume sizes are not
+    # in the inspect output; they are checked at creation instead.
+    requested_docker_disk = config.sandbox.docker_disk
+    expected_volume = (
+        f"{name}{DOCKER_VOLUME_SUFFIX}" if config.sandbox.docker_disk_persist else None
+    )
+    if expected_volume is not None:
+        if guest.docker_volume_name == expected_volume:
+            pass
+        elif guest.docker_volume_name is not None:
+            problems.append(
+                f"sandbox uses docker volume {guest.docker_volume_name}, but the "
+                f"config expects {expected_volume}"
+            )
+        elif guest.docker_disk_size_mib is not None:
+            problems.append(
+                "docker_disk_persist is set, but the sandbox keeps docker data "
+                "on a private disk that is deleted with the sandbox"
+            )
+        elif guest.mounts_seen:
+            problems.append(
+                f"persistent docker volume {expected_volume} is not mounted "
+                "in the sandbox"
+            )
+    elif guest.docker_volume_name is not None:
+        problems.append(
+            f"sandbox uses persistent docker volume {guest.docker_volume_name}, "
+            "but msb.sandbox.docker_disk_persist is not set"
+        )
+    elif requested_docker_disk is not None:
+        if guest.docker_disk_size_mib is None:
+            if guest.mounts_seen:
+                problems.append(
+                    f"docker_disk={requested_docker_disk} is not present in the sandbox"
+                )
+        else:
+            wanted = parse_size_mib(requested_docker_disk)
+            if wanted is not None and guest.docker_disk_size_mib < wanted:
+                problems.append(
+                    f"docker disk is {guest.docker_disk_size_mib} MiB, smaller than "
+                    f"the configured {requested_docker_disk}"
+                )
+    elif guest.docker_disk_size_mib is not None:
+        problems.append(
+            "sandbox has a docker data disk but the config does not set "
+            "msb.sandbox.docker_disk"
+        )
+
+    # Root disk: compare kind always, size only when both are known. With
+    # no root_disk configured, the expected kind is msb's managed default.
+    requested_kind, requested_size_mib = (
+        parse_root_disk_spec(config.sandbox.root_disk)
+        if config.sandbox.root_disk is not None
+        else ("managed", None)
+    )
+    if (
+        requested_kind is not None
+        and guest.root_disk_kind is not None
+        and guest.root_disk_kind != requested_kind
+    ):
+        problems.append(
+            f"root disk kind is {guest.root_disk_kind}, but the config asks "
+            f"for {requested_kind}"
+        )
+    elif (
+        guest.root_disk_kind == requested_kind
+        and requested_size_mib is not None
+        and guest.root_disk_size_mib is not None
+        and guest.root_disk_size_mib < requested_size_mib
+    ):
+        problems.append(
+            f"root disk is {guest.root_disk_size_mib} MiB, smaller than the "
+            f"configured {requested_size_mib} MiB"
+        )
+    return problems
+
+
+def worktree_mirror_mount_missing(
+    config: AgentCircusConfig, workspace: Path, binds: list[tuple[str, str]]
+) -> bool:
+    """Tell whether the sandbox lacks the git worktree mirror mount.
+
+    :param config: Resolved agent-circus configuration.
+    :param workspace: Workspace directory whose host path is mirrored.
+    :param binds: Bind mounts parsed from ``msb inspect``.
+    :returns: ``True`` when the mirror is configured but not mounted.
+    """
+    if not config.git_worktree_mirror:
+        return False
+    host_path = str(workspace)
+    return (host_path, host_path) not in binds
+
+
+def host_cas_drift(config: AgentCircusConfig, answer: str) -> bool:
+    """Compare ``trust_host_cas`` with the guest bundle probe answer.
+
+    :param config: Resolved agent-circus configuration.
+    :param answer: ``"present"`` or ``"absent"``, as printed by the
+        host CA probe in the guest.
+    :returns: ``True`` when the sandbox was created with the opposite
+        setting.
+    """
+    return (answer == "present") != config.network.trust_host_cas
+
+
+def missing_agent_config_mounts(binds: list[tuple[str, str]]) -> list[str]:
+    """Return the guest paths of agent config mounts missing in a sandbox.
+
+    :param binds: Bind mounts parsed from ``msb inspect``.
+    :returns: Missing guest paths, in declaration order.
+    """
+    expected = resolve_agent_config_mounts(warn_missing=False)
+    return [guest for host, guest in expected if (host, guest) not in binds]
+
+
+def missing_agent_skill_mounts(
+    config: AgentCircusConfig, binds: list[tuple[str, str]]
+) -> list[str]:
+    """Return the guest paths of skill mounts missing in a sandbox.
+
+    The ``:ro`` option is stripped before comparing, because ``msb
+    inspect`` may report the read-only flag separately from the guest
+    path.
+
+    :param config: Resolved agent-circus configuration.
+    :param binds: Bind mounts parsed from ``msb inspect``.
+    :returns: Missing guest paths, in declaration order.
+    """
+    expected = resolve_agent_skill_mounts() + resolve_system_skill_mounts(
+        config, create=False
+    )
+    mounted = {(host, guest.split(":", 1)[0]) for host, guest in binds}
+    wanted = [(host, guest.split(":", 1)[0]) for host, guest in expected]
+    return [guest for host, guest in wanted if (host, guest) not in mounted]
+
+
+# --- Sandbox checks -----------------------------------------------------------
+#
+# Discovery comes from the already-fetched ``msb list`` and the one
+# ``msb inspect`` of the workspace sandbox (see DoctorContext). Every
+# guest probe is a fixed, read-only script; none repairs anything.
+
+_SANDBOX_CHECK_IDS: tuple[str, ...] = (
+    "sandbox.exists",
+    "sandbox.state",
+    "sandbox.ports",
+    "sandbox.disks",
+    "sandbox.mounts",
+    "sandbox.host_cas",
+    "sandbox.exec",
+    "sandbox.init",
+    "sandbox.docker",
+    "sandbox.ssh_agent",
+    "sandbox.daemons",
+    "sandbox.router",
+)
+
+#: Seconds budget for the fixed no-op exec probe.
+_EXEC_PROBE_TIMEOUT_S = 15
+
+#: Seconds budget for the dockerd readiness probe (single attempt).
+_DOCKERD_PROBE_TIMEOUT_S = 20
+
+#: Severity ranking used to aggregate per-daemon findings.
+_STATUS_SEVERITY: dict[DoctorStatus, int] = {
+    DoctorStatus.PASS: 0,
+    DoctorStatus.SKIP: 1,
+    DoctorStatus.WARN: 2,
+    DoctorStatus.FAIL: 3,
+}
+
+#: Fixed read-only probe that reports whether the router service is up.
+_ROUTER_SERVICE_PROBE_SCRIPT = (
+    "if [ -d /run/service/circus-router ] && "
+    '[ "$(/command/s6-svstat -o up /run/service/circus-router 2>/dev/null)" '
+    "= true ]; then echo up; else echo down; fi"
+)
+
+
+def _sandbox_is_running(sandbox: SandboxInfo) -> bool:
+    """Return whether the sandbox entry reports the running state.
+
+    :param sandbox: Sandbox entry from ``msb list``.
+    :returns: ``True`` for the running state.
+    """
+    return (sandbox.status or "").lower() == "running"
+
+
+def check_sandbox_exists(
+    name: str, sandbox: SandboxInfo | None, discoverable: bool
+) -> DoctorResult:
+    """Report whether the workspace sandbox exists.
+
+    :param name: Expected sandbox name.
+    :param sandbox: The sandbox entry, or ``None`` when absent.
+    :param discoverable: Whether the sandbox list was readable at all.
+    :returns: The ``sandbox.exists`` result.
+    """
+    if not discoverable:
+        return skip_result(
+            "sandbox.exists", "Skipped: the sandbox list is unavailable."
+        )
+    if sandbox is None:
+        return DoctorResult(
+            "sandbox.exists",
+            DoctorStatus.WARN,
+            f"Sandbox {name} does not exist yet.",
+            remedy="Run: agent-circus up",
+        )
+    return DoctorResult(
+        "sandbox.exists",
+        DoctorStatus.PASS,
+        f"Sandbox {name} exists.",
+    )
+
+
+def check_sandbox_state(name: str, sandbox: SandboxInfo) -> DoctorResult:
+    """Report the lifecycle state of the workspace sandbox.
+
+    A stopped or failed sandbox warns; doctor never starts it.
+
+    :param name: Sandbox name.
+    :param sandbox: The sandbox entry.
+    :returns: The ``sandbox.state`` result.
+    """
+    status = (sandbox.status or "unknown").lower()
+    if status == "running":
+        return DoctorResult(
+            "sandbox.state", DoctorStatus.PASS, f"Sandbox {name} is running."
+        )
+    remedy = (
+        "Remove and re-create it: agent-circus rm -f && agent-circus up"
+        if status == "failed"
+        else "Start it with: agent-circus start"
+    )
+    return DoctorResult(
+        "sandbox.state",
+        DoctorStatus.WARN,
+        f"Sandbox {name} is {status}.",
+        remedy=remedy,
+    )
+
+
+def check_sandbox_ports(
+    config: AgentCircusConfig,
+    published_ports: tuple[tuple[str, int, int, str], ...] | None,
+) -> DoctorResult:
+    """Compare the sandbox's published ports with the configuration.
+
+    Uses the same comparison as the ``up``/``start`` drift warning
+    (:func:`port_forwards_match`). Drift warns, because msb fixes ports
+    at sandbox creation.
+
+    :param config: Resolved agent-circus configuration.
+    :param published_ports: Ports parsed from ``msb inspect``, or
+        ``None`` when the inspect failed.
+    :returns: The ``sandbox.ports`` result.
+    """
+    if published_ports is None:
+        return skip_result(
+            "sandbox.ports", "Skipped: the sandbox configuration is unreadable."
+        )
+    if port_forwards_match(config, frozenset(published_ports)):
+        return DoctorResult(
+            "sandbox.ports",
+            DoctorStatus.PASS,
+            "Port forwards match the configuration.",
+        )
+    return DoctorResult(
+        "sandbox.ports",
+        DoctorStatus.WARN,
+        "Port forwards of the sandbox differ from the configuration.",
+        detail="msb fixes ports at sandbox creation; a configuration "
+        "change only applies to a new sandbox.",
+        remedy="Remove and re-create it to apply: agent-circus rm -f && "
+        "agent-circus up",
+    )
+
+
+def check_sandbox_disks(
+    config: AgentCircusConfig,
+    name: str,
+    inspect_output: str | None,
+) -> DoctorResult:
+    """Compare the sandbox's disks with the configured disk settings.
+
+    Uses the same comparison as the ``up``/``start`` drift warning
+    (:func:`disk_drift_problems`). Drift warns, because disks are fixed
+    at sandbox creation.
+
+    :param config: Resolved agent-circus configuration.
+    :param name: Sandbox name (for the expected docker volume name).
+    :param inspect_output: Raw ``msb inspect`` output, or ``None`` when
+        the inspect failed.
+    :returns: The ``sandbox.disks`` result.
+    """
+    if inspect_output is None:
+        return skip_result(
+            "sandbox.disks", "Skipped: the sandbox configuration is unreadable."
+        )
+    try:
+        guest = parse_inspect_disk_config(inspect_output)
+    except (MsbCommandError, ConfigurationError) as e:
+        return DoctorResult(
+            "sandbox.disks",
+            DoctorStatus.SKIP,
+            "Skipped: the sandbox disk configuration is unreadable.",
+            detail=sanitize_error(e),
+        )
+    problems = disk_drift_problems(config, name, guest)
+    if not problems:
+        return DoctorResult(
+            "sandbox.disks", DoctorStatus.PASS, "Disk settings match the configuration."
+        )
+    return DoctorResult(
+        "sandbox.disks",
+        DoctorStatus.WARN,
+        "Disk settings of the sandbox differ from the configuration.",
+        detail="\n".join(problems)
+        + "\nDisks are fixed at sandbox creation; removing the sandbox "
+        "deletes a private docker data disk (a persistent docker volume "
+        "is kept).",
+        remedy="Remove and re-create it to apply: agent-circus rm -f && "
+        "agent-circus up",
+    )
+
+
+def check_sandbox_mounts(
+    config: AgentCircusConfig, workspace: Path, inspect_output: str | None
+) -> DoctorResult:
+    """Compare the sandbox's mounts with the configured mounts.
+
+    Covers the git worktree mirror, the agent config directory mounts,
+    and the user and system skill mounts, with the same comparisons as
+    the ``up``/``start`` drift warnings. Drift warns, because mounts
+    are fixed at sandbox creation.
+
+    :param config: Resolved agent-circus configuration.
+    :param workspace: Workspace directory.
+    :param inspect_output: Raw ``msb inspect`` output, or ``None`` when
+        the inspect failed.
+    :returns: The ``sandbox.mounts`` result.
+    """
+    if inspect_output is None:
+        return skip_result(
+            "sandbox.mounts", "Skipped: the sandbox configuration is unreadable."
+        )
+    try:
+        binds = parse_inspect_bind_mounts(inspect_output)
+    except (MsbCommandError, ConfigurationError) as e:
+        return DoctorResult(
+            "sandbox.mounts",
+            DoctorStatus.SKIP,
+            "Skipped: the sandbox mounts are unreadable.",
+            detail=sanitize_error(e),
+        )
+    missing: list[str] = []
+    if worktree_mirror_mount_missing(config, workspace, binds):
+        missing.append(f"{workspace} (git worktree mirror)")
+    missing.extend(missing_agent_config_mounts(binds))
+    missing.extend(missing_agent_skill_mounts(config, binds))
+    if not missing:
+        return DoctorResult(
+            "sandbox.mounts",
+            DoctorStatus.PASS,
+            "The sandbox mounts match the configuration.",
+        )
+    return DoctorResult(
+        "sandbox.mounts",
+        DoctorStatus.WARN,
+        f"{len(missing)} expected mount(s) are missing from the sandbox.",
+        detail="\n".join(missing)
+        + "\nMounts are fixed at sandbox creation, so the sandbox starts "
+        "without them until it is re-created.",
+        remedy="Remove and re-create it to apply: agent-circus rm -f && "
+        "agent-circus up",
+    )
+
+
+def check_sandbox_host_cas(
+    invoker: MsbInvoker, config: AgentCircusConfig, name: str, *, running: bool
+) -> DoctorResult:
+    """Compare ``trust_host_cas`` with the guest CA bundle probe.
+
+    Reuses the fixed host CA probe. Drift warns, because msb applies
+    the flag at sandbox creation only.
+
+    :param invoker: Invoker bound to the resolved msb binary.
+    :param config: Resolved agent-circus configuration.
+    :param name: Sandbox name.
+    :param running: Whether the sandbox is running (the probe needs exec).
+    :returns: The ``sandbox.host_cas`` result.
+    """
+    if not running:
+        return skip_result("sandbox.host_cas", "Skipped: the sandbox is not running.")
+    try:
+        result = invoker.run(build_host_cas_probe_args(name), check=False)
+    except MsbCommandError as e:
+        return DoctorResult(
+            "sandbox.host_cas",
+            DoctorStatus.SKIP,
+            "Skipped: the host CA probe failed.",
+            detail=sanitize_error(e),
+        )
+    answer = (result.stdout or "").strip()
+    if answer not in ("present", "absent"):
+        return DoctorResult(
+            "sandbox.host_cas",
+            DoctorStatus.SKIP,
+            "Skipped: the sandbox gave no host CA answer.",
+        )
+    if not host_cas_drift(config, answer):
+        return DoctorResult(
+            "sandbox.host_cas",
+            DoctorStatus.PASS,
+            "The host CA setting matches the configuration.",
+        )
+    return DoctorResult(
+        "sandbox.host_cas",
+        DoctorStatus.WARN,
+        "The sandbox was created with the opposite msb.network.trust_host_cas setting.",
+        detail="msb applies trust_host_cas at sandbox creation only.",
+        remedy="Remove and re-create it to apply: agent-circus rm -f && "
+        "agent-circus up",
+    )
+
+
+def check_sandbox_exec(
+    invoker: MsbInvoker, name: str, *, running: bool
+) -> DoctorResult:
+    """Prove the control path by running a fixed no-op command.
+
+    Executes ``true`` in the guest with a short timeout. This is the
+    only probe that proves commands can run at all; everything else
+    could fail for transport reasons.
+
+    :param invoker: Invoker bound to the resolved msb binary.
+    :param name: Sandbox name.
+    :param running: Whether the sandbox is running.
+    :returns: The ``sandbox.exec`` result.
+    """
+    if not running:
+        return skip_result("sandbox.exec", "Skipped: the sandbox is not running.")
+    try:
+        result = invoker.run(
+            build_exec_args(name, ["true"], tty=None),
+            check=False,
+            timeout=_EXEC_PROBE_TIMEOUT_S,
+        )
+    except MsbCommandError as e:
+        return DoctorResult(
+            "sandbox.exec",
+            DoctorStatus.FAIL,
+            "Could not run a command in the sandbox.",
+            detail=sanitize_error(e),
+            remedy="Check 'agent-circus ps', or re-create the sandbox: "
+            "agent-circus rm -f && agent-circus up",
+        )
+    if result.returncode == 0:
+        return DoctorResult(
+            "sandbox.exec",
+            DoctorStatus.PASS,
+            "Commands can run in the sandbox.",
+        )
+    return DoctorResult(
+        "sandbox.exec",
+        DoctorStatus.FAIL,
+        "Could not run a command in the sandbox.",
+        detail=f"The probe exited with code {result.returncode}.",
+        remedy="Check 'agent-circus ps', or re-create the sandbox: "
+        "agent-circus rm -f && agent-circus up",
+    )
+
+
+def check_sandbox_init(
+    invoker: MsbInvoker, config: AgentCircusConfig, name: str, *, running: bool
+) -> DoctorResult:
+    """Probe the guest's PID 1 service supervisor.
+
+    Reuses the fixed PID 1 probe. Daemons and the router need s6-overlay
+    as PID 1; doctor never repairs the init or any service.
+
+    :param invoker: Invoker bound to the resolved msb binary.
+    :param config: Resolved agent-circus configuration.
+    :param name: Sandbox name.
+    :param running: Whether the sandbox is running.
+    :returns: The ``sandbox.init`` result.
+    """
+    if not running:
+        return skip_result("sandbox.init", "Skipped: the sandbox is not running.")
+    if config.sandbox.init == INIT_NONE:
+        return DoctorResult(
+            "sandbox.init",
+            DoctorStatus.SKIP,
+            'The sandbox runs without a service supervisor (init = "none").',
+        )
+    try:
+        result = invoker.run(build_pid1_probe_args(name), check=False)
+    except MsbCommandError as e:
+        return DoctorResult(
+            "sandbox.init",
+            DoctorStatus.FAIL,
+            "Could not read PID 1 in the sandbox.",
+            detail=sanitize_error(e),
+            remedy="Re-create the sandbox: agent-circus rm -f && agent-circus up",
+        )
+    if (result.stdout or "").strip() == S6_PID1_COMM:
+        return DoctorResult(
+            "sandbox.init", DoctorStatus.PASS, "s6-overlay is PID 1 in the sandbox."
+        )
+    return DoctorResult(
+        "sandbox.init",
+        DoctorStatus.FAIL,
+        "PID 1 is not s6-overlay; daemons and the router cannot run.",
+        remedy="Re-create the sandbox with an image that has s6-overlay as "
+        "init: agent-circus rm -f && agent-circus up",
+    )
+
+
+def check_sandbox_docker(
+    invoker: MsbInvoker, config: AgentCircusConfig, name: str, *, running: bool
+) -> DoctorResult:
+    """Probe dockerd readiness inside the guest (single attempt).
+
+    Skips when Docker is not enabled for the sandbox: the image's s6
+    services then never start dockerd. Doctor does not run any host
+    Docker command.
+
+    :param invoker: Invoker bound to the resolved msb binary.
+    :param config: Resolved agent-circus configuration.
+    :param name: Sandbox name.
+    :param running: Whether the sandbox is running.
+    :returns: The ``sandbox.docker`` result.
+    """
+    if not running:
+        return skip_result("sandbox.docker", "Skipped: the sandbox is not running.")
+    if not docker_enabled(config):
+        return DoctorResult(
+            "sandbox.docker",
+            DoctorStatus.SKIP,
+            "Docker is not enabled for this sandbox.",
+        )
+    try:
+        result = invoker.run(
+            build_exec_args(name, ["docker", "info"], tty=None),
+            check=False,
+            timeout=_DOCKERD_PROBE_TIMEOUT_S,
+        )
+    except MsbCommandError as e:
+        return DoctorResult(
+            "sandbox.docker",
+            DoctorStatus.FAIL,
+            "dockerd did not answer 'docker info' in the sandbox.",
+            detail=sanitize_error(e),
+            remedy=f"Check the dockerd log in the guest: msb exec {name} -- "
+            "cat /tmp/dockerd.log",
+        )
+    if result.returncode == 0:
+        return DoctorResult(
+            "sandbox.docker", DoctorStatus.PASS, "dockerd answers in the sandbox."
+        )
+    return DoctorResult(
+        "sandbox.docker",
+        DoctorStatus.FAIL,
+        "dockerd did not answer 'docker info' in the sandbox.",
+        remedy=f"Check the dockerd log in the guest: msb exec {name} -- "
+        "cat /tmp/dockerd.log",
+    )
+
+
+def check_sandbox_ssh_agent(
+    invoker: MsbInvoker, config: AgentCircusConfig, name: str, *, running: bool
+) -> DoctorResult:
+    """Probe the forwarded SSH agent inside the guest.
+
+    Reuses the fixed ``ssh-add -l`` probe, once, without the retry loop
+    the start path uses. Never prints key data: the report only carries
+    the exit-code classification.
+
+    :param invoker: Invoker bound to the resolved msb binary.
+    :param config: Resolved agent-circus configuration.
+    :param name: Sandbox name.
+    :param running: Whether the sandbox is running.
+    :returns: The ``sandbox.ssh_agent`` result.
+    """
+    if config.ssh is None:
+        return DoctorResult(
+            "sandbox.ssh_agent",
+            DoctorStatus.SKIP,
+            "SSH agent forwarding is not configured.",
+        )
+    if not running:
+        return skip_result("sandbox.ssh_agent", "Skipped: the sandbox is not running.")
+    try:
+        result = invoker.run(build_ssh_agent_probe_args(name), check=False)
+    except MsbCommandError as e:
+        return DoctorResult(
+            "sandbox.ssh_agent",
+            DoctorStatus.FAIL,
+            "The SSH agent probe failed to run.",
+            detail=sanitize_error(e),
+            remedy="Re-create the sandbox: agent-circus rm -f && agent-circus up",
+        )
+    if result.returncode == 0:
+        return DoctorResult(
+            "sandbox.ssh_agent",
+            DoctorStatus.PASS,
+            "The forwarded SSH agent is reachable.",
+        )
+    if result.returncode == 1:
+        return DoctorResult(
+            "sandbox.ssh_agent",
+            DoctorStatus.PASS,
+            "The forwarded SSH agent is reachable.",
+            detail="The agent has no keys; add one on the host with: ssh-add",
+        )
+    if result.returncode == 2:
+        return DoctorResult(
+            "sandbox.ssh_agent",
+            DoctorStatus.FAIL,
+            "The forwarded SSH agent is not reachable in the sandbox.",
+            remedy="If [ssh] was added after the sandbox was created, "
+            "re-create it: agent-circus rm -f && agent-circus up. Otherwise "
+            "check the host agent (ssh-add -l) and the guest bridge log "
+            "/tmp/ssh-agent-bridge.log.",
+        )
+    return DoctorResult(
+        "sandbox.ssh_agent",
+        DoctorStatus.FAIL,
+        f"The SSH agent probe exited with code {result.returncode}.",
+        remedy="If the image predates openssh-client, rebuild the image "
+        "with: agent-circus build",
+    )
+
+
+def _daemon_port_open_args(name: str, port: int) -> list[str]:
+    """Build the argv for a single guest TCP port probe.
+
+    The probe uses ``socat`` with a one-second connect timeout, like
+    the daemon port wait script. It never runs daemon code.
+
+    :param name: Sandbox name.
+    :param port: Guest TCP port to probe on 127.0.0.1.
+    :returns: Argv list for :class:`agent_circus.msb.MsbInvoker`.
+    """
+    script = (
+        f"socat -u OPEN:/dev/null TCP:127.0.0.1:{port},connect-timeout=1 "
+        ">/dev/null 2>&1"
+    )
+    return build_exec_args(name, ["sh", "-c", script], tty=None)
+
+
+def check_sandbox_daemons(
+    invoker: MsbInvoker, config: AgentCircusConfig, name: str, *, running: bool
+) -> DoctorResult:
+    """Report the s6 state of every configured daemon.
+
+    Reads the daemon status script output. A deliberately stopped daemon
+    warns, a daemon in the crash-limit state fails, and a running daemon
+    with a declared closed port warns. Doctor does not repair daemons.
+
+    :param invoker: Invoker bound to the resolved msb binary.
+    :param config: Resolved agent-circus configuration.
+    :param name: Sandbox name.
+    :param running: Whether the sandbox is running.
+    :returns: The ``sandbox.daemons`` result.
+    """
+    if not config.daemons:
+        return DoctorResult(
+            "sandbox.daemons", DoctorStatus.SKIP, "No daemons are configured."
+        )
+    if not running:
+        return skip_result("sandbox.daemons", "Skipped: the sandbox is not running.")
+    try:
+        result = invoker.run(
+            build_exec_args(name, ["sh", "-c", build_status_script()], tty=None),
+            check=False,
+            timeout=_EXEC_PROBE_TIMEOUT_S,
+        )
+    except MsbCommandError as e:
+        return DoctorResult(
+            "sandbox.daemons",
+            DoctorStatus.SKIP,
+            "Skipped: the daemon status could not be read.",
+            detail=sanitize_error(e),
+        )
+    if result.returncode != 0:
+        return DoctorResult(
+            "sandbox.daemons",
+            DoctorStatus.SKIP,
+            "Skipped: the daemon status could not be read.",
+            detail=f"The status script exited with code {result.returncode}.",
+        )
+    statuses = parse_status_output(result.stdout or "")
+    lines: list[str] = []
+    severity = 0
+    remedy: str | None = None
+    for daemon in config.daemons:
+        status = statuses.get(daemon.name)
+        if status is None:
+            lines.append(f"{daemon.name}: not registered in the sandbox")
+            severity = max(severity, _STATUS_SEVERITY[DoctorStatus.WARN])
+            remedy = remedy or "Run: agent-circus up"
+            continue
+        if status.state == "failed":
+            lines.append(f"{daemon.name}: crashed too often; s6 stopped restarting it")
+            severity = _STATUS_SEVERITY[DoctorStatus.FAIL]
+            remedy = (
+                f"Check 'agent-circus daemon logs {daemon.name}', fix the "
+                f"daemon, then restart it: agent-circus daemon restart "
+                f"{daemon.name}"
+            )
+            continue
+        if status.state in ("stopped", "starting", "stopping", "unknown"):
+            lines.append(f"{daemon.name}: {status.state}")
+            severity = max(severity, _STATUS_SEVERITY[DoctorStatus.WARN])
+            remedy = remedy or (
+                f"Start it with: agent-circus daemon start {daemon.name}"
+            )
+            continue
+        if daemon.port is not None:
+            try:
+                probe = invoker.run(
+                    _daemon_port_open_args(name, daemon.port),
+                    check=False,
+                    timeout=_EXEC_PROBE_TIMEOUT_S,
+                )
+                open_ = probe.returncode == 0
+            except MsbCommandError:
+                open_ = False
+            if open_:
+                lines.append(f"{daemon.name}: running, port {daemon.port} answers")
+            else:
+                lines.append(
+                    f"{daemon.name}: running, but port {daemon.port} is closed"
+                )
+                severity = max(severity, _STATUS_SEVERITY[DoctorStatus.WARN])
+                remedy = remedy or (
+                    f"Check the daemon log: agent-circus daemon logs {daemon.name}"
+                )
+        else:
+            lines.append(f"{daemon.name}: running")
+    if severity == _STATUS_SEVERITY[DoctorStatus.PASS]:
+        return DoctorResult(
+            "sandbox.daemons",
+            DoctorStatus.PASS,
+            "All configured daemons are running.",
+            detail="\n".join(lines),
+        )
+    worst = (
+        DoctorStatus.FAIL
+        if severity == _STATUS_SEVERITY[DoctorStatus.FAIL]
+        else DoctorStatus.WARN
+    )
+    return DoctorResult(
+        "sandbox.daemons",
+        worst,
+        "Not all configured daemons are healthy."
+        if worst is DoctorStatus.FAIL
+        else "Not all configured daemons are running normally.",
+        detail="\n".join(lines),
+        remedy=remedy,
+    )
+
+
+def check_sandbox_router(
+    invoker: MsbInvoker,
+    config: AgentCircusConfig,
+    name: str,
+    *,
+    running: bool,
+    published_ports: tuple[tuple[str, int, int, str], ...] | None,
+) -> DoctorResult:
+    """Probe the circus-router service when the configuration has routes.
+
+    Skips without exposed routes and in a stopped sandbox. A sandbox
+    created without the router port, or without a running router,
+    fails, because exposed daemon URLs cannot work.
+
+    :param invoker: Invoker bound to the resolved msb binary.
+    :param config: Resolved agent-circus configuration.
+    :param name: Sandbox name.
+    :param running: Whether the sandbox is running.
+    :param published_ports: Ports parsed from ``msb inspect``, or
+        ``None`` when unknown.
+    :returns: The ``sandbox.router`` result.
+    """
+    if not exposed_routes(config.daemons):
+        return DoctorResult(
+            "sandbox.router",
+            DoctorStatus.SKIP,
+            "No daemon routes are exposed.",
+        )
+    if not running:
+        return skip_result("sandbox.router", "Skipped: the sandbox is not running.")
+    if published_ports is not None and router_forward(published_ports) is None:
+        return DoctorResult(
+            "sandbox.router",
+            DoctorStatus.FAIL,
+            f"Sandbox {name} was created without the router port.",
+            remedy="Re-create it: agent-circus rm -f && agent-circus up",
+        )
+    try:
+        result = invoker.run(
+            build_exec_args(name, ["sh", "-c", _ROUTER_SERVICE_PROBE_SCRIPT], tty=None),
+            check=False,
+            timeout=_EXEC_PROBE_TIMEOUT_S,
+        )
+    except MsbCommandError as e:
+        return DoctorResult(
+            "sandbox.router",
+            DoctorStatus.FAIL,
+            "The router status could not be read.",
+            detail=sanitize_error(e),
+            remedy="Run: agent-circus up",
+        )
+    if (result.stdout or "").strip() == "up":
+        return DoctorResult(
+            "sandbox.router", DoctorStatus.PASS, "The router is running."
+        )
+    return DoctorResult(
+        "sandbox.router",
+        DoctorStatus.FAIL,
+        "The router is not running in the sandbox.",
+        remedy="Run: agent-circus up (it installs and starts the router)",
     )

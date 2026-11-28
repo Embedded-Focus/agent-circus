@@ -2338,6 +2338,24 @@ scripts can rely on it.
 | `msb.storage` | That msb can read its sandbox storage. Known permission problems fail. |
 | `ports.forwarded` | That configured host ports are free. Ports held by this workspace's own running sandbox do not warn. |
 | `ports.proxy` | That the central proxy port answers like the agent-circus proxy. Another listener or no listener warns. |
+| `sandbox.exists` | That the workspace sandbox exists. A missing sandbox warns. |
+| `sandbox.state` | The lifecycle state of the sandbox. A stopped or failed sandbox warns. |
+| `sandbox.ports` | That the sandbox's published ports match the configuration. Drift warns. |
+| `sandbox.disks` | That the sandbox's disks match the configuration. Drift warns. |
+| `sandbox.mounts` | That the sandbox has the configured mounts: the git worktree mirror, agent config directories, and skill directories. Missing mounts warn. |
+| `sandbox.host_cas` | That the sandbox was created with the configured `trust_host_cas` setting. Drift warns. |
+| `sandbox.exec` | That a command can run in the sandbox (a running sandbox only). |
+| `sandbox.init` | That s6-overlay is PID 1 in the sandbox, when the sandbox needs a service supervisor. |
+| `sandbox.docker` | That dockerd answers in the sandbox, when Docker is enabled. |
+| `sandbox.ssh_agent` | That the forwarded SSH agent is reachable, when `[ssh]` is configured. |
+| `sandbox.daemons` | The s6 state of the configured daemons. A stopped daemon warns, a crash-limited daemon fails. |
+| `sandbox.router` | That the router runs in the sandbox, when the configuration exposes routes. |
+
+Static drift checks (ports, disks, mounts) also run for a stopped sandbox.
+Runtime probes (`sandbox.exec`, `sandbox.init`, `sandbox.docker`,
+`sandbox.ssh_agent`, `sandbox.daemons`, `sandbox.router`) only run in a
+running sandbox, and skip otherwise. Doctor never starts, stops, or
+repairs a sandbox.
 
 ## Troubleshooting
 
@@ -2392,6 +2410,12 @@ If a mounted directory is empty inside the sandbox, make sure that the host
 path in the configuration contains files. agent-circus fails the boot when a
 host path does not exist or is not a directory, but it cannot see inside
 the directory, so an empty source produces an empty guest directory.
+
+When a command fails and you cannot tell why, run `agent-circus doctor`.
+It reports the workspace, configuration, and sandbox health with a remedy
+for each problem. Warnings can describe optional or currently harmless
+issues; only failed checks block the sandbox workflow. See the Doctor
+section for details.
 
 ## Limitations
 
