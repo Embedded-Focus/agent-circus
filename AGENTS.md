@@ -7,6 +7,15 @@
 
 Used (minimum) versions can be found in pyproject.toml.
 
+## Agent Skills
+
+Load and use the agent skills that fit the task. The `simple-english`
+and `effective-comments` skills are especially useful: use
+`simple-english` for user-facing text, documentation, and commit
+messages, and `effective-comments` for code comments and docstrings.
+Consider other available skills too (for example planning, spec
+writing, or code review) whenever the task can benefit from them.
+
 ## Layout
 
 - `tests/`: unit tests for the agent-circus tool.
@@ -25,6 +34,11 @@ Always prefix any python-related command with `uv run`, e.g.:
   - Run test in specific path "tests/file.py": `uv run pytest tests/file.py`
 - Collect tests: `uv run pytest --co`
 - Lint/format: `uv run ruff check`, `uv run ruff format --check`, `uv run ty check`
+
+Always run tests inside the `timeout` command, e.g.
+`timeout 300 uv run pytest`. Tests can hang endlessly (for example an
+async test that waits on an event that never fires). The timeout stops
+the run and lets you fix the hang instead of losing the session.
 
 ## Commit Messages
 
