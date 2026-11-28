@@ -176,6 +176,12 @@ button {
   padding: 12px 16px;
 }
 
+/* Traffic needs enough horizontal room for its chart and live legend.
+   A dedicated row also keeps the overview and detail layouts consistent. */
+.kpi-traffic {
+  grid-column: 1 / -1;
+}
+
 .kpi-label {
   font-size: 12px;
   color: var(--text-secondary);
@@ -209,6 +215,32 @@ button {
 .chart-host {
   min-width: 0;
   width: 100%;
+}
+
+/* uPlot renders its live legend as table rows. Keep the two Traffic
+   series beside each other in one compact line below the canvas. */
+.chart-traffic .u-legend {
+  width: 100%;
+  margin: 2px 0 0;
+  overflow: hidden;
+  text-align: left;
+  white-space: nowrap;
+  font-size: 11px;
+}
+
+.chart-traffic .u-legend tbody {
+  display: flex;
+  flex-wrap: nowrap;
+  align-items: baseline;
+  gap: 16px;
+}
+
+.chart-traffic .u-legend .u-series {
+  margin-right: 0;
+}
+
+.chart-traffic .u-legend .u-series > * {
+  padding: 2px 0;
 }
 
 /* Quiet empty traffic plot: a flat baseline, no canvas. */

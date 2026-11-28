@@ -1651,7 +1651,12 @@
         null
       ),
       kpiTile("Connections", String(inTenMin), errors + " errors"),
-      kpiTile("Traffic", trafficChart(buckets), trafficTotals(buckets))
+      kpiTile(
+        "Traffic",
+        trafficChart(buckets),
+        trafficTotals(buckets),
+        "kpi-traffic"
+      )
     );
     renderConnections(
       traffic,
@@ -1665,8 +1670,8 @@
   }
 
   /** One KPI tile: label, value node, optional sub-line text. */
-  function kpiTile(label, value, subText) {
-    var tile = make("div", "kpi");
+  function kpiTile(label, value, subText, extraClass) {
+    var tile = make("div", "kpi" + (extraClass ? " " + extraClass : ""));
     tile.append(make("div", "kpi-label", label));
     if (typeof value === "string") {
       tile.append(make("div", "kpi-value", value));

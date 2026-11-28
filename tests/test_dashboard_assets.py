@@ -270,6 +270,17 @@ def test_full_traffic_chart_uses_uplot_with_totals_and_range():
     assert "u.data[0].length <= 1" in charts
 
 
+def test_traffic_panel_uses_full_row_and_single_line_legend():
+    js = _js()
+    css = _css()
+    assert '"kpi-traffic"' in js
+    assert ".kpi-traffic" in css
+    assert "grid-column: 1 / -1" in css
+    assert ".chart-traffic .u-legend tbody" in css
+    assert "flex-wrap: nowrap" in css
+    assert "white-space: nowrap" in css
+
+
 @needs_node
 def test_traffic_series_data_covers_bucket_edge_cases():
     out = _run_history_test(
