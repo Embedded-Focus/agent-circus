@@ -314,17 +314,22 @@ def _parse_metrics_record(entry: Any) -> SandboxMetrics | None:
         return None
     if state not in ("running", "stalled"):
         return None
-    # ``cpus`` belongs to the report itself, not to the nested metrics
-    # object; msb serializes it next to ``name`` and ``state``.
+    # ``cpus`` belongs to the report itself. Current msb releases also
+    # serialize every metric next to ``name`` and ``state``. Accept the
+    # short-lived nested shape too so dashboards keep working across an
+    # msb downgrade.
     cpu_count: int | None = None
     if "cpus" in entry:
         raw_cpus = entry["cpus"]
         if not isinstance(raw_cpus, int) or isinstance(raw_cpus, bool) or raw_cpus <= 0:
             return None
         cpu_count = raw_cpus
-    report = entry.get("metrics")
-    if not isinstance(report, dict):
-        return None
+    if "metrics" in entry:
+        report = entry["metrics"]
+        if not isinstance(report, dict):
+            return None
+    else:
+        report = entry
     try:
         cpu_percent = _optional_number(report.get("cpu_percent"))
         memory_used = _optional_count(report.get("memory_bytes"))

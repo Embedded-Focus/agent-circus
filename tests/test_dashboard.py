@@ -411,8 +411,8 @@ def test_build_metrics_args_is_bulk_json():
 def _metrics_record(**overrides):
     """One valid msb metrics record, fields overridable.
 
-    ``cpus`` is a top-level report field; ``report`` overrides replace
-    only the nested metrics object.
+    Current msb releases put metric fields at the top level. ``report``
+    overrides replace those fields for malformed and partial fixtures.
     """
     report = {
         "timestamp": "2026-11-27T12:00:00Z",
@@ -424,7 +424,7 @@ def _metrics_record(**overrides):
     }
     report = overrides.pop("report", report)
     overrides.setdefault("cpus", 2)
-    entry = {"name": "agents-foo", "state": "running", "metrics": report}
+    entry = {"name": "agents-foo", "state": "running", **report}
     entry.update(overrides)
     return entry
 
@@ -447,15 +447,32 @@ def test_parse_metrics_output_valid_record():
     assert m.root_free_bytes == 6442450944
 
 
+def test_parse_metrics_output_accepts_legacy_nested_record():
+    entry = _metrics_record()
+    report = {
+        key: entry.pop(key)
+        for key in (
+            "timestamp",
+            "cpu_percent",
+            "memory_bytes",
+            "memory_limit_bytes",
+            "upper_used_bytes",
+            "upper_free_bytes",
+        )
+    }
+    entry["metrics"] = report
+    metrics = parse_metrics_output(json.dumps([entry]))
+    assert metrics["agents-foo"].cpu_percent == pytest.approx(80.0)
+
+
 def test_parse_metrics_output_keeps_valid_drops_invalid_records():
     document = [
         _metrics_record(),
         "not-an-object",
         {"name": "", "state": "running", "metrics": {}},
-        {"name": "agents-x", "state": "exited", "metrics": {}},
-        {"name": "agents-y", "state": "running"},  # no metrics object
-        {"name": "agents-z", "state": "running", "metrics": {"cpu_percent": True}},
-        {"name": "agents-z", "state": "running", "metrics": {"cpu_percent": 5}},
+        {"name": "agents-x", "state": "exited"},
+        {"name": "agents-z", "state": "running", "cpu_percent": True},
+        {"name": "agents-z", "state": "running", "cpu_percent": 5},
     ]
     metrics = parse_metrics_output(json.dumps(document))
     assert set(metrics) == {"agents-foo", "agents-z"}
@@ -816,7 +833,7 @@ def _metrics_entry(name, state="running", report=None, cpus=2):
     """
     if report is None:
         report = _METRICS_REPORT
-    entry = {"name": name, "state": state, "metrics": report}
+    entry = {"name": name, "state": state, **report}
     if cpus is not None:
         entry["cpus"] = cpus
     return entry
@@ -833,17 +850,8 @@ def test_collector_runs_one_bulk_metrics_command_for_all_sandboxes():
         "inspect_json": json.dumps({"config": {}}),
         "metrics_output": json.dumps(
             [
-                {
-                    "name": "agents-a",
-                    "state": "running",
-                    "cpus": 2,
-                    "metrics": _METRICS_REPORT,
-                },
-                {
-                    "name": "agents-b",
-                    "state": "running",
-                    "metrics": {"cpu_percent": 10.0},
-                },
+                _metrics_entry("agents-a"),
+                _metrics_entry("agents-b", report={"cpu_percent": 10.0}, cpus=None),
             ]
         ),
     }
@@ -870,20 +878,10 @@ def test_collector_stopped_sandbox_has_no_resources():
         "inspect_json": json.dumps({"config": {}}),
         "metrics_output": json.dumps(
             [
-                {
-                    "name": "agents-a",
-                    "state": "running",
-                    "cpus": 2,
-                    "metrics": _METRICS_REPORT,
-                },
+                _metrics_entry("agents-a"),
                 # msb may still report a terminal sample for a stopped
                 # sandbox; the view must not use it.
-                {
-                    "name": "agents-b",
-                    "state": "running",
-                    "cpus": 2,
-                    "metrics": _METRICS_REPORT,
-                },
+                _metrics_entry("agents-b"),
             ]
         ),
     }
@@ -954,6 +952,21 @@ def test_collector_metrics_bad_document_is_safe_error():
     assert metrics_error == "msb metrics returned unusable output"
 
 
+def test_collector_warns_when_running_sandbox_has_no_metrics_record():
+    FakeInvoker.behavior = {
+        "list_output": json.dumps(
+            [{"name": "agents-foo", "status": "Running", "created_at": 1.0}]
+        ),
+        "inspect_json": INSPECT_JSON,
+        "metrics_output": "[]",
+    }
+    collector, _, _ = _collector()
+    views, _, refresh_error, metrics_error = asyncio.run(collector.sandboxes())
+    assert views and views[0]["resources"] is None
+    assert refresh_error is None
+    assert metrics_error == "msb metrics returned no running sandbox records"
+
+
 def test_collector_metrics_cached_within_interval():
     FakeInvoker.behavior = {
         "list_output": json.dumps(
@@ -981,6 +994,7 @@ def test_collector_concurrent_callers_share_one_metrics_refresh():
             [{"name": "agents-foo", "status": "Running", "created_at": 1.0}]
         ),
         "inspect_json": INSPECT_JSON,
+        "metrics_output": json.dumps([_metrics_entry("agents-foo")]),
     }
     collector, _, invoker = _collector()
 

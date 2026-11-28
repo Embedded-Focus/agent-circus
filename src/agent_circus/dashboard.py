@@ -639,6 +639,12 @@ class DashboardCollector:
 
         routers = await asyncio.gather(*(router_for(info) for info in infos))
         metrics = await self._collect_metrics()
+        if (
+            self._metrics_error is None
+            and not metrics
+            and any((info.status or "").lower() == "running" for info in infos)
+        ):
+            self._metrics_error = "msb metrics returned no running sandbox records"
         views = [
             build_sandbox_view(
                 info,
