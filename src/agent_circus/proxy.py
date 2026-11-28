@@ -428,11 +428,15 @@ async def serve(
         logger.debug("IPv6 proxy listener on [::1]:%s not available: %s", port, e)
     # The CLI command already echoes the listening line to the terminal;
     # a per-connection log would be too noisy, so this stays at debug.
+    # Collection starts only after both bind attempts, so a bind failure
+    # never leaves a dashboard task behind.
+    if dashboard is not None:
+        dashboard.start()
     try:
         await asyncio.gather(*(server.serve_forever() for server in servers))
     finally:
         if dashboard is not None:
-            await dashboard.shells.close_all()
+            await dashboard.close()
         for server in servers:
             server.close()
             await server.wait_closed()

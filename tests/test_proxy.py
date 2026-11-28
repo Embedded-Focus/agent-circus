@@ -1,6 +1,7 @@
 """Tests for the central host proxy (agent-circus proxy)."""
 
 import asyncio
+import contextlib
 import importlib.util
 import json
 import socket
@@ -277,44 +278,14 @@ def test_proxy_command_reports_port_in_use(tmp_path, monkeypatch):
         blocker.close()
 
 
-def test_serve_closes_shells_on_shutdown():
-    """serve() terminates every open shell when it stops."""
-
-    class FakeShells:
-        def __init__(self):
-            self.closed = False
-
-        async def close_all(self):
-            self.closed = True
-
-        @property
-        def enabled(self):
-            return True
-
-        def sessions(self):
-            return []
+def test_serve_starts_and_closes_the_dashboard_on_shutdown():
+    """serve() starts collection after the listeners and closes the
+    app (task plus shells) exactly once when it stops."""
 
     async def scenario():
         import agent_circus.proxy as pm
 
-        class FakeDashboard:
-            pass
-
-        # serve() only touches dashboard.shells in its finally branch; a
-        # cancelled gather makes it reach that branch.
-        task = asyncio.create_task(
-            pm.serve(0, RouterResolver(_FakeInvoker(Path("/fake"))), dashboard=None)
-        )
-        task.cancel()
-
-    # serve() with a dashboard is covered through the CLI wiring test;
-    # here we verify the finally branch calls close_all by cancelling a
-    # serve that owns a dashboard-like object.
-
-    async def scenario2():
-        import agent_circus.proxy as pm
-
-        calls = {"close_all": 0}
+        calls = {"start": 0, "close": 0, "close_all": 0}
 
         class Shells:
             async def close_all(self):
@@ -322,6 +293,13 @@ def test_serve_closes_shells_on_shutdown():
 
         class Dashboard:
             shells = Shells()
+
+            def start(self):
+                calls["start"] += 1
+
+            async def close(self):
+                calls["close"] += 1
+                await self.shells.close_all()
 
         task = asyncio.create_task(
             pm.serve(
@@ -336,9 +314,55 @@ def test_serve_closes_shells_on_shutdown():
             await task
         except asyncio.CancelledError:
             pass
-        return calls["close_all"]
+        return calls
 
-    assert asyncio.run(scenario2()) == 1
+    calls = asyncio.run(scenario())
+    assert calls["start"] == 1
+    assert calls["close"] == 1
+    assert calls["close_all"] == 1
+
+
+def test_serve_bind_failure_never_starts_the_dashboard():
+    """A listener bind failure aborts serve() before start(), so no
+    dashboard task or shell cleanup can be left behind."""
+
+    async def scenario():
+        import agent_circus.proxy as pm
+
+        calls = {"start": 0, "close": 0}
+
+        class Shells:
+            async def close_all(self):
+                return None
+
+        class Dashboard:
+            shells = Shells()
+
+            def start(self):
+                calls["start"] += 1
+
+            async def close(self):
+                calls["close"] += 1
+
+        blocker = await asyncio.start_server(lambda r, w: None, "127.0.0.1", 0)
+        port = blocker.sockets[0].getsockname()[1]
+        try:
+            task = asyncio.create_task(
+                pm.serve(
+                    port,
+                    RouterResolver(_FakeInvoker(Path("/fake"))),
+                    dashboard=cast("DashboardApp", Dashboard()),
+                )
+            )
+            with contextlib.suppress(OSError):
+                await task
+        finally:
+            blocker.close()
+            await blocker.wait_closed()
+        return calls
+
+    calls = asyncio.run(scenario())
+    assert calls == {"start": 0, "close": 0}
 
 
 class _FakeInvoker:

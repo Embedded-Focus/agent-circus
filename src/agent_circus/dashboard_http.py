@@ -14,6 +14,7 @@ dashboard.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import re
 import time
@@ -29,6 +30,7 @@ from .browser_protocol import (
     INCOMPATIBLE_PROTOCOL_MESSAGE,
     parse_header_version,
 )
+from .dashboard_history import OVERVIEW_LIMIT, RETENTION_S
 from .exceptions import MsbCommandError
 from .proxy_stats import parse_request_line
 from .webshell import ShellManager, origin_allowed
@@ -278,6 +280,36 @@ class DashboardApp:
         self.clock = clock
         self.started_at = clock()
         self._static: dict[str, bytes] = {}
+        # Background collection task; owned by start()/close().
+        self._collect_task: asyncio.Task | None = None
+
+    def start(self) -> None:
+        """Start the background resource collection (idempotent).
+
+        Creates exactly one collection task on the running event loop.
+        A second call on a started app does nothing, so the server can
+        call this once per lifetime without guarding.
+        """
+        if self._collect_task is not None:
+            return
+        self._collect_task = asyncio.get_running_loop().create_task(
+            self.collector.collect_forever()
+        )
+
+    async def close(self) -> None:
+        """Stop background collection and close shell sessions.
+
+        Safe to call on a never-started app and safe to call twice: the
+        cancelled task is dropped before awaiting, so the second call
+        finds nothing to cancel.
+        """
+        task = self._collect_task
+        self._collect_task = None
+        if task is not None:
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
+        await self.shells.close_all()
 
     async def respond(self, head: bytes) -> bytes:
         """Render the response for one dashboard request head.
@@ -453,6 +485,12 @@ class DashboardApp:
             refresh_error,
             metrics_error,
         ) = await self.collector.sandboxes()
+        # Overview responses carry the newest OVERVIEW_LIMIT samples of
+        # every retained sandbox; a scoped response carries the full
+        # retained window of that sandbox only.
+        history = self.collector.history_snapshot(
+            scope, limit=None if scope is not None else OVERVIEW_LIMIT
+        )
         payload = {
             "protocol_version": BROWSER_PROTOCOL_VERSION,
             "generated_at": generated_at,
@@ -461,6 +499,10 @@ class DashboardApp:
             # rest of the state; null after a successful refresh.
             "metrics_error": metrics_error,
             "scope": scope,
+            "resource_history": {
+                "retention_s": RETENTION_S,
+                "samples": history,
+            },
             "proxy": {
                 "port": self.proxy_port,
                 "started_at": self.started_at,

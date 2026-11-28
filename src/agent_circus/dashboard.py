@@ -31,6 +31,7 @@ from .config import (
     proxy_url,
 )
 from .daemons import parse_status_output
+from .dashboard_history import ResourceHistory
 from .exceptions import ConfigurationError, MsbCommandError
 from .sandbox import (
     DOCKER_DATA_GUEST_PATH,
@@ -525,6 +526,8 @@ class DashboardCollector:
         *,
         clock: Callable[[], float] = time.time,
         router_fetch=fetch_router_status,
+        history: ResourceHistory | None = None,
+        sleep: Callable[[float], Any] = asyncio.sleep,
     ) -> None:
         """Store the invoker and settings.
 
@@ -533,17 +536,23 @@ class DashboardCollector:
         :param clock: Epoch-seconds callable (injected for tests).
         :param router_fetch: Async router status fetcher (injected for
             tests).
+        :param history: Resource history store (injected for tests);
+            ``None`` creates one bound to *clock*.
+        :param sleep: Awaitable delay used between collection rounds
+            (injected for tests; production uses :func:`asyncio.sleep`).
         """
         self._invoker = invoker
         self._proxy_port = proxy_port
         self._clock = clock
         self._router_fetch = router_fetch
+        self._sleep = sleep
         self._lock = asyncio.Lock()
         self._views: list[dict] = []
         self._generated_at: float | None = None
         self._refresh_error: str | None = None
         self._metrics_error: str | None = None
         self._facts_cache: dict[str, tuple[float | None, InspectFacts | None]] = {}
+        self._history = history if history is not None else ResourceHistory(clock=clock)
 
     async def _collect_metrics(self) -> dict[str, SandboxMetrics]:
         """Run one bulk ``msb metrics`` command for all sandboxes.
@@ -664,6 +673,10 @@ class DashboardCollector:
             )
         )
         self._views = views
+        # The refresh succeeded, so this is the complete view list the
+        # store needs for its retention and removal rules. A failed
+        # refresh returns above and keeps the previous history.
+        self._history.record(views)
 
     async def sandboxes(
         self,
@@ -685,6 +698,49 @@ class DashboardCollector:
                 ):
                     await self._refresh()
         return self._views, self._generated_at, self._refresh_error, self._metrics_error
+
+    def history_snapshot(
+        self,
+        sandbox: str | None = None,
+        *,
+        limit: int | None = None,
+    ) -> dict[str, list[dict]]:
+        """Return a deep-copied resource history snapshot.
+
+        The returned samples are the raw ``resources`` dicts of past
+        refreshes (running samples only, oldest first). The caller
+        cannot reach the mutable store.
+
+        :param sandbox: Restrict the snapshot to this sandbox; ``None``
+            covers every retained sandbox.
+        :param limit: Return only the newest *limit* samples per
+            sandbox; ``None`` returns the full retained window.
+        :returns: Mapping of sandbox name to sample list.
+        """
+        return self._history.snapshot(sandbox, limit=limit)
+
+    async def collect_forever(self) -> None:
+        """Refresh the dashboard state until cancelled.
+
+        The background collection keeps resource history growing while
+        no dashboard page is open. Each round calls :meth:`sandboxes`
+        (which shares the refresh lock with API callers) and then waits
+        :data:`REFRESH_INTERVAL_S`. Cancellation stops the loop
+        promptly; any other unexpected exception is logged and the loop
+        continues after the normal interval. Known command failures
+        never raise here: they become ``refresh_error`` or
+        ``metrics_error`` values.
+
+        :raises asyncio.CancelledError: When the task is cancelled.
+        """
+        while True:
+            try:
+                await self.sandboxes()
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                logger.exception("Dashboard background collection failed")
+            await self._sleep(REFRESH_INTERVAL_S)
 
     async def running_managed_view(self, name: str) -> dict[str, Any] | None:
         """Return the view of a running managed sandbox, refreshing first.

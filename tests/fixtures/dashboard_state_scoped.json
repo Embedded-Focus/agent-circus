@@ -603,5 +603,32 @@
       ]
     }
   },
-  "scope": "agents-foo"
+  "scope": "agents-foo",
+  "resource_history": {
+    "retention_s": 600,
+    "samples": {
+      "agents-foo": [
+        {
+          "sample_state": "running",
+          "sampled_at": 1763379400.0,
+          "cpu_percent": 40.0,
+          "cpu_count": 2,
+          "memory_used_bytes": 100,
+          "memory_available_bytes": 900,
+          "memory_limit_bytes": 1000,
+          "disks": []
+        },
+        {
+          "sample_state": "running",
+          "sampled_at": 1763379401.0,
+          "cpu_percent": 40.0,
+          "cpu_count": 2,
+          "memory_used_bytes": 100,
+          "memory_available_bytes": 900,
+          "memory_limit_bytes": 1000,
+          "disks": []
+        }
+      ]
+    }
+  }
 }

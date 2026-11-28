@@ -1,8 +1,10 @@
 """Tests for the dashboard data collector (agent_circus.dashboard)."""
 
 import asyncio
+import contextlib
 import importlib.util
 import json
+import logging
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, ClassVar
@@ -10,6 +12,7 @@ from typing import Any, ClassVar
 import pytest
 
 from agent_circus.dashboard import (
+    REFRESH_INTERVAL_S,
     DashboardCollector,
     InspectFacts,
     RouterStatus,
@@ -716,7 +719,7 @@ class FakeInvoker:
         return SimpleNamespace(returncode=0, stdout="", stderr="")
 
 
-def _collector(fake_clock=None, invoker=None, router_fetch=None):
+def _collector(fake_clock=None, invoker=None, router_fetch=None, sleep=None):
     clock = fake_clock if fake_clock is not None else {"now": 1000.0}
     invoker = invoker if invoker is not None else FakeInvoker()
     if router_fetch is None:
@@ -724,8 +727,15 @@ def _collector(fake_clock=None, invoker=None, router_fetch=None):
         async def router_fetch(address, timeout=2.0):
             return _router_status()
 
+    kwargs = {}
+    if sleep is not None:
+        kwargs["sleep"] = sleep
     collector = DashboardCollector(
-        invoker, 7700, clock=lambda: clock["now"], router_fetch=router_fetch
+        invoker,
+        7700,
+        clock=lambda: clock["now"],
+        router_fetch=router_fetch,
+        **kwargs,
     )
     return collector, clock, invoker
 
@@ -1005,6 +1015,227 @@ def test_collector_concurrent_callers_share_one_metrics_refresh():
     metrics_calls = [c for c in invoker.behavior["calls"] if c[0] == "metrics"]
     assert len(metrics_calls) == 1
     assert all(r[3] is None for r in results)
+
+
+# ---- resource history recording ---------------------------------------------
+
+
+def _history_behavior(sandbox: str = "agents-foo") -> dict:
+    return {
+        "list_output": json.dumps(
+            [{"name": sandbox, "status": "Running", "created_at": 1.0}]
+        ),
+        "inspect_json": json.dumps({"config": {}}),
+        "metrics_output": json.dumps([_metrics_entry(sandbox)]),
+    }
+
+
+def test_collector_records_one_sample_per_successful_refresh():
+    FakeInvoker.behavior = _history_behavior()
+    collector, clock, _invoker = _collector()
+
+    async def scenario():
+        await collector.sandboxes()
+        clock["now"] += 5.0
+        await collector.sandboxes()
+        clock["now"] += 5.0
+        await collector.sandboxes()
+
+    asyncio.run(scenario())
+    samples = collector.history_snapshot()["agents-foo"]
+    assert len(samples) == 3
+    assert [s["sampled_at"] for s in samples] == [
+        pytest.approx(1000.0),
+        pytest.approx(1005.0),
+        pytest.approx(1010.0),
+    ]
+    # The samples carry the same joined resources the API displays.
+    assert samples[0]["cpu_percent"] == pytest.approx(80.0)
+    assert samples[0]["sample_state"] == "running"
+
+
+def test_collector_cached_reads_do_not_duplicate_samples():
+    FakeInvoker.behavior = _history_behavior()
+    collector, clock, _invoker = _collector()
+
+    async def scenario():
+        await collector.sandboxes()
+        clock["now"] += 1.0  # within REFRESH_INTERVAL_S: cached read
+        await collector.sandboxes()
+        await collector.sandboxes()
+
+    asyncio.run(scenario())
+    assert len(collector.history_snapshot()["agents-foo"]) == 1
+
+
+def test_collector_failed_refresh_does_not_duplicate_previous_sample():
+    FakeInvoker.behavior = _history_behavior()
+    collector, clock, _invoker = _collector()
+
+    async def scenario():
+        await collector.sandboxes()
+        clock["now"] += 10.0
+        FakeInvoker.behavior["list_rc"] = 1  # the refresh fails
+        await collector.sandboxes()
+        clock["now"] += 10.0
+        FakeInvoker.behavior["list_rc"] = 0
+        await collector.sandboxes()
+
+    asyncio.run(scenario())
+    samples = collector.history_snapshot()["agents-foo"]
+    assert [s["sampled_at"] for s in samples] == [
+        pytest.approx(1000.0),
+        pytest.approx(1020.0),
+    ]
+
+
+def test_collector_history_scope_and_limit_pass_through():
+    FakeInvoker.behavior = {
+        "list_output": json.dumps(
+            [
+                {"name": "agents-a", "status": "Running", "created_at": 1.0},
+                {"name": "agents-b", "status": "Running", "created_at": 2.0},
+            ]
+        ),
+        "inspect_json": json.dumps({"config": {}}),
+        "metrics_output": json.dumps(
+            [_metrics_entry("agents-a"), _metrics_entry("agents-b")]
+        ),
+    }
+    collector, clock, _invoker = _collector()
+
+    async def scenario():
+        for _ in range(5):
+            await collector.sandboxes()
+            clock["now"] += 5.0
+
+    asyncio.run(scenario())
+    scoped = collector.history_snapshot("agents-b", limit=2)
+    assert list(scoped) == ["agents-b"]
+    assert len(scoped["agents-b"]) == 2
+    assert scoped["agents-b"][-1]["sampled_at"] == pytest.approx(1020.0)
+    assert collector.history_snapshot("agents-unknown") == {}
+
+
+# ---- background collection loop ----------------------------------------------
+
+
+class RoundGate:
+    """Deterministic pacing for collect_forever tests.
+
+    sleep() records the interval and advances the optional clock dict,
+    so every round performs a real refresh. After max_rounds rounds the
+    gate parks the task in sleep(), where the test's cancel() catches
+    it: no round can overtake the test and no real sleep ever runs.
+    """
+
+    def __init__(self, clock: dict | None = None, max_rounds: int = 1) -> None:
+        self.rounds = 0
+        self.intervals: list[float] = []
+        self.clock = clock
+        self.max_rounds = max_rounds
+        self._cond = asyncio.Condition()
+        self._park = asyncio.Event()
+
+    async def sleep(self, seconds: float) -> None:
+        if self.rounds >= self.max_rounds:
+            # Park until the test cancels the collection task.
+            await self._park.wait()
+            return
+        self.intervals.append(seconds)
+        if self.clock is not None:
+            self.clock["now"] += seconds
+        self.rounds += 1
+        async with self._cond:
+            self._cond.notify_all()
+        await asyncio.sleep(0)  # let the test observe the round
+
+    async def wait_for_round(self, number: int, timeout: float = 2.0) -> None:
+        """Wait until *number* rounds completed."""
+
+        async def wait_for_count() -> None:
+            async with self._cond:
+                await self._cond.wait_for(lambda: self.rounds >= number)
+
+        await asyncio.wait_for(wait_for_count(), timeout)
+
+
+def _loop_collector(gate: RoundGate, router_fetch=None):
+    FakeInvoker.behavior = _history_behavior()
+    clock = gate.clock if gate.clock is not None else {"now": 1000.0}
+    gate.clock = clock  # the gate advances the same clock the collector reads
+
+    async def router(address, timeout=2.0):
+        return _router_status()
+
+    return _collector(
+        clock,
+        router_fetch=router_fetch or router,
+        sleep=gate.sleep,
+    )
+
+
+def _run_forever(collector, gate, rounds, *, router_fetch=None):
+    """Run collect_forever for *rounds* rounds, then cancel it."""
+    gate.max_rounds = rounds
+
+    async def scenario():
+        task = asyncio.get_running_loop().create_task(collector.collect_forever())
+        await gate.wait_for_round(rounds)
+        task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await task
+        return task
+
+    return asyncio.run(scenario())
+
+
+def test_collect_forever_refreshes_repeatedly_without_a_request():
+    clock = {"now": 1000.0}
+    gate = RoundGate(clock)
+    collector, _, _invoker = _loop_collector(gate)
+    task = _run_forever(collector, gate, rounds=3)
+    assert gate.rounds == 3
+    assert all(s == pytest.approx(REFRESH_INTERVAL_S) for s in gate.intervals)
+    list_calls = [c for c in FakeInvoker.behavior["calls"] if c[0] == "list"]
+    assert len(list_calls) == 3  # every round refreshed; no HTTP request
+    assert len(collector.history_snapshot()["agents-foo"]) == 3
+    assert task.cancelled()  # prompt cancellation, no error
+
+
+def test_collect_forever_survives_one_unexpected_exception():
+    gate = RoundGate(clock={"now": 1000.0})
+    calls = {"router": 0}
+
+    async def flaky_router_fetch(address, timeout=2.0):
+        calls["router"] += 1
+        if calls["router"] == 2:
+            raise RuntimeError("boom")
+        return _router_status()
+
+    collector, _, _ = _loop_collector(gate, router_fetch=flaky_router_fetch)
+    # A router fetch only runs for a sandbox with a router port; the
+    # history fixture has none, so this test inspects a ported one.
+    FakeInvoker.behavior["inspect_json"] = INSPECT_JSON
+    _run_forever(collector, gate, rounds=4)
+    assert gate.rounds == 4  # the loop continued past the failure
+    assert calls["router"] >= 4
+
+
+def test_collect_forever_cancellation_logs_no_error(caplog):
+    gate = RoundGate(max_rounds=1)
+    collector, _, _ = _loop_collector(gate)
+
+    async def scenario():
+        task = asyncio.get_running_loop().create_task(collector.collect_forever())
+        await gate.wait_for_round(1)
+        task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await task
+
+    with caplog.at_level(logging.ERROR):
+        asyncio.run(scenario())
+    assert not [r for r in caplog.records if r.levelno >= logging.ERROR]
 
 
 class LogInvoker:

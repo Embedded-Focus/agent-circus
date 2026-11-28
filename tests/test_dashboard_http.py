@@ -46,6 +46,7 @@ CONTRACT_KEYS = {
     "proxy",
     "sandboxes",
     "traffic",
+    "resource_history",
 }
 
 
@@ -76,14 +77,37 @@ def test_is_dashboard_host_rejects_others(host):
 class FakeCollector:
     """Returns one canned sandbox view, counting calls."""
 
-    def __init__(self, view: dict, metrics_error: str | None = None):
+    def __init__(
+        self,
+        view: dict,
+        metrics_error: str | None = None,
+        history: dict[str, list[dict]] | None = None,
+    ):
         self.view = view
         self.metrics_error = metrics_error
         self.calls = 0
+        self.collect_rounds = 0
+        self.history = history if history is not None else {}
+        self.history_calls: list[tuple[str | None, int | None]] = []
 
     async def sandboxes(self):
         self.calls += 1
         return [self.view], 1763380000.0, None, self.metrics_error
+
+    def history_snapshot(self, sandbox: str | None = None, *, limit: int | None = None):
+        self.history_calls.append((sandbox, limit))
+        if sandbox is not None:
+            return {n: list(s) for n, s in self.history.items() if n == sandbox}
+        return {
+            n: list(s[-limit:]) if limit is not None else list(s)
+            for n, s in self.history.items()
+        }
+
+    async def collect_forever(self):
+        while True:
+            self.collect_rounds += 1
+            await self.sandboxes()
+            await asyncio.sleep(0)
 
 
 def _manager():
@@ -126,6 +150,69 @@ def _app(collector=None):
 
 def _respond(head: bytes, app: DashboardApp | None = None) -> bytes:
     return asyncio.run((app or _app()).respond(head))
+
+
+# ---- dashboard app lifecycle --------------------------------------------------
+
+
+def test_app_start_creates_one_task_and_close_awaits_it():
+    app = _app()
+
+    async def scenario():
+        app.start()
+        app.start()  # idempotent
+        task = app._collect_task
+        assert task is not None
+        for _ in range(10):
+            await asyncio.sleep(0)
+        await app.close()
+        await app.close()  # closing twice is safe
+
+    asyncio.run(scenario())
+    assert app._collect_task is None
+    assert app.collector.collect_rounds >= 1
+
+
+def test_app_collection_starts_without_an_http_request():
+    app = _app()
+
+    async def scenario():
+        app.start()
+        for _ in range(10):
+            await asyncio.sleep(0)
+        rounds = app.collector.collect_rounds
+        api_calls = app.collector.calls
+        await app.close()
+        return rounds, api_calls
+
+    rounds, api_calls = asyncio.run(scenario())
+    assert rounds >= 1
+    assert api_calls >= 1  # sandboxes() ran without any respond() call
+
+
+def test_app_close_awaits_task_and_shell_cleanup():
+    app = _app()
+    events: list[str] = []
+
+    class Shells:
+        async def close_all(self):
+            events.append("shells")
+
+    app.shells = Shells()
+
+    async def scenario():
+        app.start()
+        await app.close()
+        events.append("closed")
+
+    asyncio.run(scenario())
+    assert events == ["shells", "closed"]  # the task was awaited first
+
+
+def test_app_close_on_never_started_app_is_safe():
+    app = _app()
+    asyncio.run(app.close())
+    assert app._collect_task is None
 
 
 def test_respond_serves_index_with_security_headers():
@@ -353,6 +440,94 @@ def test_fixture_state_has_contract_keys():
     state = json.loads(FIXTURE_PATH.read_text())
     assert CONTRACT_KEYS <= set(state)
     assert len(state["traffic"]["series"]["buckets"]) == 60
+
+
+# ---- resource_history field ---------------------------------------------------
+
+
+def _history_view():
+    """Canned view plus a 70-sample history for one sandbox."""
+    view = {
+        "name": "agents-foo",
+        "status": "Running",
+        "running": True,
+        "managed": True,
+        "created_at": 1763300000.0,
+        "workspace": "/home/u/src/foo",
+        "router": {"state": "ok", "address": None, "started_at": None},
+        "ports": [],
+        "daemons": [],
+        "hints": [],
+        "resources": {
+            "sample_state": "running",
+            "sampled_at": 1763379900.0,
+            "cpu_percent": 40.0,
+            "cpu_count": 2,
+            "memory_used_bytes": 100,
+            "memory_available_bytes": 900,
+            "memory_limit_bytes": 1000,
+            "disks": [],
+        },
+    }
+    samples = [
+        {"sample_state": "running", "sampled_at": 1763379200.0 + i} for i in range(70)
+    ]
+    return view, {"agents-foo": samples}
+
+
+def test_api_state_overview_limits_history_to_60_samples():
+    view, history = _history_view()
+    app = _app(FakeCollector(view, history=history))
+    response = _respond(_api_get("/api/state"), app)
+    body = json.loads(response.split(b"\r\n\r\n", 1)[1])
+    section = body["resource_history"]
+    assert section["retention_s"] == 600
+    assert list(section["samples"]) == ["agents-foo"]
+    samples = section["samples"]["agents-foo"]
+    assert len(samples) == 60
+    # The newest samples survive the limit; timestamps are Unix seconds.
+    assert samples[-1]["sampled_at"] == pytest.approx(1763379269.0)
+    # The pass-through used the overview limit and no scope.
+    assert app.collector.history_calls == [(None, 60)]
+    # The current resources value is still present.
+    assert body["sandboxes"][0]["resources"]["sampled_at"] == pytest.approx(
+        1763379900.0
+    )
+
+
+def test_api_state_detail_returns_full_history_for_one_sandbox():
+    view, history = _history_view()
+    history["agents-bar"] = [{"sample_state": "running", "sampled_at": 1763379000.0}]
+    app = _app(FakeCollector(view, history=history))
+    response = _respond(_api_get("/api/state?sandbox=agents-foo"), app)
+    body = json.loads(response.split(b"\r\n\r\n", 1)[1])
+    samples = body["resource_history"]["samples"]
+    # Only the requested sandbox, with its full retained window.
+    assert list(samples) == ["agents-foo"]
+    assert len(samples["agents-foo"]) == 70
+    assert app.collector.history_calls == [("agents-foo", None)]
+
+
+def test_api_state_without_history_returns_empty_samples():
+    app = _app()  # no history configured
+    response = _respond(_api_get("/api/state"), app)
+    body = json.loads(response.split(b"\r\n\r\n", 1)[1])
+    assert body["resource_history"] == {"retention_s": 600, "samples": {}}
+    # The protocol version stays at 1: the field is additive.
+    assert body["protocol_version"] == 1
+
+
+def test_fixture_state_carries_resource_history_with_unix_seconds():
+    for path in (FIXTURE_PATH, SCOPED_FIXTURE_PATH):
+        state = json.loads(path.read_text())
+        section = state["resource_history"]
+        assert section["retention_s"] == 600
+        for samples in section["samples"].values():
+            for sample in samples:
+                assert isinstance(sample["sampled_at"], float)
+                assert sample["sample_state"] == "running"
+    scoped = json.loads(SCOPED_FIXTURE_PATH.read_text())
+    assert list(scoped["resource_history"]["samples"]) == ["agents-foo"]
     assert len(state["sandboxes"]) == 3
     assert state["sandboxes"][0]["daemons"]
 
