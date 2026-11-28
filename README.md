@@ -230,6 +230,7 @@ All commands work from your project directory and address the sandbox
 | `agent-circus start` | Start the sandbox again and verify the Docker engine. |
 | `agent-circus rm -f` | Remove the sandbox and its guest state. |
 | `agent-circus destroy` | Remove the sandbox with a confirmation prompt. |
+| `agent-circus doctor` | Check the workspace, configuration, and sandbox health. Read-only. |
 
 `up` never replaces an existing sandbox. Guest state survives every `up`.
 Your workspace files come from the host and stay on the host, so `rm` and
@@ -2237,6 +2238,86 @@ curl, git, the Docker engine, Node-based agents, Python (`requests`,
 to the image need `agent-circus build` and a re-created sandbox.
 Containers that an agent starts with the Docker engine inside the
 sandbox do not get these certificates.
+
+## Doctor
+
+`agent-circus doctor` answers one question: can this workspace create and run
+its agent sandbox, and if not, what must you fix?
+
+``` shell
+agent-circus doctor [--workspace PATH] [--verbose] [--format text|json]
+```
+
+Doctor is read-only. It does not create, start, stop, or remove a sandbox,
+and it does not change configuration, files, or ports. It reads files,
+probes ports, runs read-only msb commands, and runs small fixed probes in
+an already-running sandbox. It reports every problem with a remedy, but it
+never applies the remedy itself.
+
+Every check reports one of four states:
+
+| Status | Meaning |
+| --- | --- |
+| `PASS` | The condition is healthy. |
+| `WARN` | The condition can cause trouble, but does not block normal use. |
+| `FAIL` | The condition breaks the sandbox workflow. |
+| `SKIP` | The check does not apply, or a prerequisite is missing. |
+
+Doctor exits with code `0` when no check failed. It exits with code `1` when
+at least one check failed. Warnings and skipped checks alone keep exit
+code `0`. Doctor runs all checks, even when one of them fails.
+
+The text report prints one row per check, a remedy for problems, and a
+count line:
+
+``` text
+Agent Circus Doctor
+
+PASS  host.platform     Linux x86_64, Python 3.13.2, agent-circus 2.0.0
+PASS  config.parse      Configuration is valid.
+PASS  msb.binary        msb binary found.
+PASS  msb.version       msb 0.7.12 matches microsandbox 0.7.12.
+PASS  msb.storage       msb can read its sandbox storage (2 sandbox(es) known).
+
+5 passed
+```
+
+For scripts and bug reports, `--format json` prints one JSON document and
+nothing else:
+
+``` json
+{
+  "schema_version": 1,
+  "ok": true,
+  "summary": {"pass": 5, "warn": 0, "fail": 0, "skip": 0},
+  "results": [
+    {
+      "id": "config.parse",
+      "status": "pass",
+      "summary": "Configuration is valid.",
+      "detail": null,
+      "remedy": null
+    }
+  ]
+}
+```
+
+`ok` is `true` exactly when no check failed. `schema_version` stays `1`
+until the shape changes.
+
+`--verbose` adds safe diagnostic detail, such as resolved paths. It never
+prints secret values.
+
+Doctor never prints:
+
+- Values from `[env]` or `env_passthrough`.
+- Environment variable values.
+- SSH keys, agent socket contents, tokens, or passwords.
+- Contents of copied agent configuration files, hook scripts, or daemon
+  environment files.
+
+Doctor can print environment variable names, paths, sandbox names, port
+numbers, versions, and short known error messages.
 
 ## Troubleshooting
 

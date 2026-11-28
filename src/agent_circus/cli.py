@@ -22,6 +22,7 @@ from typing import Annotated
 import typer
 
 from . import __version__
+from . import doctor as doctor_module
 from .config import (
     ADDITIONAL_DIRS_GUEST_BASE,
     AGENT_CONFIG_FILE_COPIES,
@@ -355,6 +356,65 @@ def version(
     print(f"msb binary: {binary}")
     actual = check_version(binary)
     print(f"msb version: {actual or 'unknown'}")
+
+
+@app.command()
+def doctor(
+    workspace: Annotated[
+        Path,
+        typer.Option(
+            "--workspace",
+            "-w",
+            help="Workspace directory path.",
+            exists=True,
+            file_okay=False,
+            resolve_path=True,
+        ),
+    ] = Path("."),
+    verbose: Annotated[
+        bool,
+        typer.Option(
+            "--verbose",
+            help="Add safe diagnostic detail (never secret values).",
+        ),
+    ] = False,
+    format_: Annotated[
+        str,
+        typer.Option(
+            "--format",
+            help="Output format: text (default) or json.",
+        ),
+    ] = "text",
+) -> None:
+    """Check workspace, configuration, and sandbox health (read-only).
+
+    Doctor changes nothing: it reads files, probes ports, runs read-only
+    msb commands, and runs small fixed probes in a running sandbox.
+    Every problem comes with a remedy, but doctor does not apply it.
+
+    Exit code 0 means no failed check; exit code 1 means at least one
+    check failed. Warnings and skipped checks alone keep exit code 0.
+
+    For scripts and bug reports use --format json. It prints one JSON
+    document and nothing else.
+
+    Examples:
+        agent-circus doctor
+        agent-circus doctor --verbose
+        agent-circus doctor --format json
+    """
+    if format_ not in ("text", "json"):
+        raise typer.BadParameter(
+            f"unsupported --format {format_!r} (expected text or json)"
+        )
+    context = doctor_module.build_context(workspace, verbose=verbose)
+    report = doctor_module.DoctorReport(results=doctor_module.collect_results(context))
+    if format_ == "json":
+        print(json.dumps(report.to_json(), indent=2))
+    else:
+        print(report.to_text())
+    if not report.ok:
+        raise typer.Exit(code=1)
 
 
 def _list_sandboxes(invoker: MsbInvoker, *, running_only: bool) -> list[SandboxInfo]:
