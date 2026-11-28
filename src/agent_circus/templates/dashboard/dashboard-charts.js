@@ -54,6 +54,17 @@
   }
 
   /**
+   * Resolve one CSS variable name to a concrete color for the canvas.
+   * Falls back when the variable is missing or empty.
+   */
+  function resolveColorVar(name, fallback) {
+    var value = getComputedStyle(document.documentElement)
+      .getPropertyValue(name);
+    value = typeof value === "string" ? value.trim() : "";
+    return value || fallback;
+  }
+
+  /**
    * Six-digit hex color with the alpha suffix appended (26 is about
    * 15 % opacity). Non-hex values pass through unchanged.
    */
@@ -156,7 +167,10 @@
    * Full resource chart (percent of capacity) on a fixed 0..100 scale.
    * points are history series items with {t, percent, gap_before}; a
    * gap or missing value becomes null, so the line stays disconnected
-   * across gaps (spanGaps is false). options: {label, ariaLabel}.
+   * across gaps (spanGaps is false). options: {label, ariaLabel,
+   * colorVar}: colorVar names the CSS variable with this metric's
+   * line color (one distinct color per metric, see dashboard.css);
+   * it falls back to the accent color.
    */
   function createResourceChart(host, points, options) {
     options = options || {};
@@ -184,7 +198,9 @@
       {},
       {
         label: options.label || "used capacity",
-        stroke: theme.accent,
+        stroke: options.colorVar
+          ? resolveColorVar(options.colorVar, theme.accent)
+          : theme.accent,
         width: 2,
         spanGaps: false,
       },
