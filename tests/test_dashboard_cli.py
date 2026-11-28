@@ -20,7 +20,8 @@ def test_dashboard_command_reports_proxy_not_running(monkeypatch):
     assert opened == []
 
 
-def test_dashboard_command_opens_browser(monkeypatch):
+def test_dashboard_command_opens_browser(tmp_path, monkeypatch):
+    monkeypatch.setattr(cli_module, "shell_token_path", lambda: tmp_path / "nope")
     monkeypatch.setattr(cli_module, "resolve_proxy_port", lambda v: 7700)
     monkeypatch.setattr(cli_module, "_proxy_probe_running", lambda port: True)
     opened = []
@@ -54,6 +55,7 @@ def test_dashboard_command_resolves_env_port(monkeypatch):
 def test_dashboard_here_opens_detail_url(tmp_path, monkeypatch):
     workspace = tmp_path / "my-proj"
     workspace.mkdir()
+    monkeypatch.setattr(cli_module, "shell_token_path", lambda: tmp_path / "nope")
     monkeypatch.setattr(cli_module, "resolve_proxy_port", lambda v: 7700)
     monkeypatch.setattr(cli_module, "_proxy_probe_running", lambda port: True)
     opened = []
@@ -79,7 +81,8 @@ def test_dashboard_here_with_no_browser_prints_detail_url(tmp_path, monkeypatch)
     assert opened == []
 
 
-def test_dashboard_without_here_keeps_root_url(monkeypatch):
+def test_dashboard_without_here_keeps_root_url(tmp_path, monkeypatch):
+    monkeypatch.setattr(cli_module, "shell_token_path", lambda: tmp_path / "nope")
     monkeypatch.setattr(cli_module, "resolve_proxy_port", lambda v: 7700)
     monkeypatch.setattr(cli_module, "_proxy_probe_running", lambda port: True)
     opened = []
