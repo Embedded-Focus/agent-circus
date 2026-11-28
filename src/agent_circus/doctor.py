@@ -646,10 +646,19 @@ def collect_results(context: DoctorContext) -> tuple[DoctorResult, ...]:
                 check_workspace_skill_links(context.config, context.workspace),
             )
         )
-        owned = frozenset(
-            (host, host_port, protocol)
-            for host, host_port, _guest, protocol in (context.published_ports or ())
-        )
+        owned = frozenset()
+        if (
+            context.sandbox is not None
+            and _sandbox_is_running(context.sandbox)
+            and context.published_ports is not None
+        ):
+            # Only a running sandbox owns a listening host socket. An
+            # inspect document is configuration data, not proof that a
+            # process currently holds the port.
+            owned = frozenset(
+                (host, host_port, protocol)
+                for host, host_port, _guest, protocol in context.published_ports
+            )
         results.append(check_ports_forwarded(context.config, owned_ports=owned))
     results.extend(
         (

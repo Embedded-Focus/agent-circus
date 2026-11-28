@@ -1192,3 +1192,94 @@ def test_collect_results_full_order_with_running_sandbox(tmp_path, monkeypatch):
     ids = [r.check_id for r in results]
     assert ids == list(CHECK_ORDER)
     assert ids[-1] == "sandbox.router"
+
+
+# --- Stopped-sandbox port ownership (review fix 3) -----------------------------
+
+
+@pytest.mark.parametrize(
+    ("status", "expected"),
+    [
+        ("Running", PASS),
+        ("Stopped", WARN),
+        ("Failed", WARN),
+        ("Unknown", WARN),
+    ],
+)
+def test_port_ownership_depends_on_sandbox_state(
+    tmp_path, monkeypatch, status, expected
+):
+    """Only a running sandbox owns its published host ports."""
+    host_port = pick_free_port()
+    blocker = socket.socket()
+    blocker.bind(("127.0.0.1", host_port))
+    blocker.listen(1)
+    try:
+        inspect = inspect_document(
+            ports=(("127.0.0.1", host_port, 8000, "tcp"),),
+            root_disk={"kind": "managed", "size_mib": 4096},
+        )
+        invoker = ScriptedMsb(inspect_json=inspect)
+        context = make_sandbox_context(
+            tmp_path,
+            monkeypatch,
+            invoker,
+            config_text=(
+                f"[[port_forwards]]\nguest_port = 8000\nhost_port = {host_port}\n"
+            ),
+            status=status,
+        )
+        results = collect_results(context)
+        by_id = {r.check_id: r for r in results}
+        assert by_id["ports.forwarded"].status is expected
+        list_calls = [c for c in invoker.calls if c[0] == "list"]
+        inspect_calls = [c for c in invoker.calls if c[0] == "inspect"]
+        assert len(list_calls) == 1
+        assert len(inspect_calls) == 1
+    finally:
+        blocker.close()
+
+
+def test_stopped_sandbox_with_free_port_passes(tmp_path, monkeypatch):
+    host_port = pick_free_port()
+    inspect = inspect_document(
+        ports=(("127.0.0.1", host_port, 8000, "tcp"),),
+        root_disk={"kind": "managed", "size_mib": 4096},
+    )
+    invoker = ScriptedMsb(inspect_json=inspect)
+    context = make_sandbox_context(
+        tmp_path,
+        monkeypatch,
+        invoker,
+        config_text=(
+            f"[[port_forwards]]\nguest_port = 8000\nhost_port = {host_port}\n"
+        ),
+        status="Stopped",
+    )
+    results = collect_results(context)
+    by_id = {r.check_id: r for r in results}
+    assert by_id["ports.forwarded"].status is PASS
+
+
+def test_missing_sandbox_never_exempts_occupied_ports(tmp_path, monkeypatch):
+    """Without a workspace sandbox no port is owned by agent-circus."""
+    host_port = pick_free_port()
+    blocker = socket.socket()
+    blocker.bind(("127.0.0.1", host_port))
+    blocker.listen(1)
+    try:
+        invoker = ScriptedMsb()
+        context = make_sandbox_context(
+            tmp_path,
+            monkeypatch,
+            invoker,
+            config_text=(
+                f"[[port_forwards]]\nguest_port = 8000\nhost_port = {host_port}\n"
+            ),
+            present=False,
+        )
+        results = collect_results(context)
+        by_id = {r.check_id: r for r in results}
+        assert by_id["ports.forwarded"].status is WARN
+    finally:
+        blocker.close()
