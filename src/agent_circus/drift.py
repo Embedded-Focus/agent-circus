@@ -2,12 +2,14 @@
 
 The ``up``/``start`` lifecycle commands and ``agent-circus doctor`` must
 classify drift the same way, so every rule lives here exactly once. The
-module is neutral: it imports neither caller, never logs, never invokes
-``msb``, and never mutates anything — no files, processes, or sockets.
-It reads host directories only where a rule needs them (the agent
-config and skill resolvers check ``$HOME`` paths). Each function
-receives already-parsed data and returns booleans, missing paths, or
-short problem descriptions. Message formatting stays with the callers.
+module is neutral: it imports neither caller, never invokes ``msb``,
+and never mutates anything — no files, processes, or sockets. It does
+not own or format lifecycle warnings; some resolvers it calls log at
+debug level. It reads host directories only where a rule needs them
+(the agent config and skill resolvers check ``$HOME`` paths). Each
+function receives already-parsed data and returns booleans, missing
+paths, or short problem descriptions. Message formatting stays with
+the callers.
 """
 
 from __future__ import annotations

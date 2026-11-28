@@ -385,9 +385,9 @@ def test_host_cas_rule_agrees_across_both_callers():
 def test_drift_module_does_not_import_callers():
     """Guard the dependency direction: drift must not import its callers.
 
-    Source inspection cannot prove the absence of indirect logging or
-    filesystem access; the behavioral tests cover that. This test only
-    pins the dependency rule that keeps the module neutral.
+    This test only pins the dependency rule that keeps the module
+    neutral. It does not prove anything about logging or filesystem
+    access.
     """
     import agent_circus.drift as drift_module
 
