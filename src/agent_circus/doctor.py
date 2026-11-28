@@ -273,10 +273,11 @@ def safe_error_detail(error: BaseException, limit: int = _MAX_DETAIL_CHARS) -> s
         )
     elif isinstance(error, ConfigurationError):
         text = (
-            "The configuration could not be read or parsed. The command "
-            "output names the exact error; fix the project config "
-            ".agent-circus/config.toml or the user config "
-            "~/.config/agent-circus/config.toml."
+            "The configuration could not be read or parsed. Doctor hides "
+            "the detailed parse error because it can quote configuration "
+            "values. Open .agent-circus/config.toml or the user config "
+            "~/.config/agent-circus/config.toml to find the problem, or "
+            "run another agent-circus command for the exact message."
         )
     elif isinstance(error, OSError):
         text = f"{type(error).__name__}: a host system error occurred."

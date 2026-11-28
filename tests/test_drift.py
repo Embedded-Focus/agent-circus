@@ -382,15 +382,17 @@ def test_host_cas_rule_agrees_across_both_callers():
         assert (result.status.value == "warn") is drifted
 
 
-def test_shared_module_has_no_side_effects():
-    """The shared module imports neither caller and exposes pure functions."""
+def test_drift_module_does_not_import_callers():
+    """Guard the dependency direction: drift must not import its callers.
+
+    Source inspection cannot prove the absence of indirect logging or
+    filesystem access; the behavioral tests cover that. This test only
+    pins the dependency rule that keeps the module neutral.
+    """
     import agent_circus.drift as drift_module
 
     source = Path(drift_module.__file__).read_text(encoding="utf-8")
-    assert "import agent_circus.cli" not in source
     assert "from .cli" not in source
+    assert "import agent_circus.cli" not in source
     assert "from .doctor" not in source
     assert "import agent_circus.doctor" not in source
-    assert "logger" not in source
-    assert "subprocess" not in source
-    assert "socket" not in source
