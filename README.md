@@ -16,9 +16,9 @@
 [![Last commit](https://img.shields.io/github/last-commit/Embedded-Focus/agent-circus?logo=github)](https://github.com/Embedded-Focus/agent-circus/commits/main)
 ![Agents: Claude Code · Codex · OpenCode · Pi](https://img.shields.io/badge/agents-Claude%20Code%20%C2%B7%20Codex%20%C2%B7%20OpenCode%20%C2%B7%20Pi-lightgrey)
 
-**[Open Protocols](#open-protocols)** ·
 **[Getting Started](#getting-started)** ·
 **[How It Works](#how-it-works)** ·
+**[Open Protocols](#open-protocols)** ·
 **[Running Agents](#running-agents)** ·
 **[Editors](#setting-up-editors-to-work-with-acp)** ·
 **[Images](#images)** ·
@@ -44,87 +44,132 @@
 agent-circus runs AI coding agents inside [Microsandbox](https://microsandbox.dev/)
 (msb). Microsandbox starts each sandbox as a small virtual machine on your
 Linux host. Each sandbox boots from an OCI image, the same image format that
-Docker and Podman use.
-
-The sandbox image contains the agent harnesses and a Docker engine. An agent
-harness is the CLI tool that drives an agent, for example `pi` or `opencode`.
-The Docker engine runs inside the sandbox, so agents can build and run
-containers in their own workspace. The Docker or Podman installation on your
-host only builds the sandbox image. It never runs agent workloads.
-
-agent-circus reads `.agent-circus/config.toml` in your project and
-`~/.config/agent-circus/config.toml`. The two files merge key by key:
-tables merge recursively and the project value wins; arrays (for
-example `[[daemons]]` or `env_passthrough`) are replaced as a whole by
-the project value. Known 1.x keys log a warning; any other unknown key
-stops the command with an error.
-
-The supported agent harnesses come preinstalled in the image:
-
-- [Pi](https://pi.dev/) (Earendil Works), the default interactive harness
-- [OpenCode](https://opencode.ai/) (SST)
-- [Claude Code](https://github.com/anthropics/claude-code) (Anthropic)
-- [Codex](https://github.com/openai/codex) (OpenAI)
-- [pi-acp](https://github.com/svkozak/pi-acp), the ACP adapter for Pi
-- [claude-agent-acp](https://github.com/agentclientprotocol/claude-agent-acp),
-  the ACP adapter for Claude Code
-- [codex-acp](https://github.com/agentclientprotocol/codex-acp), the ACP
-  adapter for Codex
-
-Editors and IDEs connect to the agents through the
-[Agent Client Protocol](https://agentclientprotocol.com/) (ACP). In ACP mode,
-the editor talks to the agent through the sandbox, and the sandbox boundary
-stays in place.
-
-## Open Protocols
-
-agent-circus is built around open interfaces instead of editor- or
-vendor-specific integrations:
-
-<p align="center">
-  <img src="assets/open_protocols.svg" alt="Open protocols map showing ACP and MCP relationships" width="680" />
-</p>
-
-- [ACP — Agent Client Protocol](https://agentclientprotocol.com/) connects
-  editors and IDEs to coding agents through a shared client protocol.
-  The image contains an ACP entry point for every harness (`opencode acp`,
-  `pi-acp`, `claude-agent-acp`, `codex-acp`); see
-  [Setting up Editors to Work with ACP](#setting-up-editors-to-work-with-acp).
-- [MCP — Model Context Protocol](https://modelcontextprotocol.io/) connects
-  agents to tools, services, and contextual data sources. The agents
-  reach MCP servers through the sandbox network, or run them inside the
-  sandbox, for example as a daemon; see [Networking](#networking) and
-  [Daemon Settings](#daemon-settings).
-- [Agent Skills](https://agentskills.io/) package reusable agent capabilities
-  as portable, declarative instructions and resources. agent-circus makes
-  project, user, and system skills available in the sandbox; see
-  [Skills](#skills).
-- [A2A — Agent2Agent Protocol](https://a2a-protocol.org/) defines a common
-  protocol for communication and task handoff between agents. agent-circus
-  does not use A2A yet; the map shows where it fits.
+Docker and Podman use. The image contains the agent harnesses and a Docker
+engine. The Docker or Podman installation on your host only builds the
+sandbox image. It never runs agent workloads.
 
 ## Getting Started
 
-This section gets you from zero to a first agent session. Read the
-requirements first, because KVM and an image builder are host features.
+This section takes you from a Linux host to an agent session in the
+sandbox of your project. A sandbox is the micro-VM that agent-circus
+runs for one project.
 
 ### Requirements
 
-You need a Linux host with KVM. KVM is the virtual machine feature of the
-Linux kernel. agent-circus does not need it directly, but msb does. Run
-`ls /dev/kvm` to make sure that KVM is available. You also need
-[uv](https://docs.astral.sh/uv/getting-started/installation/)
-and one image builder, Podman or Docker, on the host.
+You need these on the host:
+
+- Linux with KVM, the virtual machine feature of the Linux kernel
+- Read and write access to `/dev/kvm` for your account
+- [uv](https://docs.astral.sh/uv/getting-started/installation/)
+- Podman or Docker to build the sandbox image (agent-circus uses
+  Podman by default)
+- About 7 GB of free disk space for the first image build
+
+On Debian and Ubuntu, `/dev/kvm` belongs to the `kvm` group. A local
+desktop session often has access without the group, but an SSH session
+does not. If your account is not in the group, add it, then log out and
+log in again:
+
+``` shell
+sudo usermod -aG kvm $USER
+```
 
 You do not need a separate msb installation. The `microsandbox` Python
-package bundles the `msb` binary, and agent-circus finds it there.
+package bundles the `msb` binary, and agent-circus finds it there. Git
+on the host is optional, but some workflows need it.
 
-### Installing agent-circus
+### Start a Sandbox
 
-Until `2.0.0` is released, `uv tool install agent-circus` installs the
-1.x Docker/Podman version. To install a 2.x release candidate, use the
-pre-release command from [Installing a
-Pre-release](#installing-a-pre-release).
+Go to your project directory and boot the sandbox. The project does
+not need a configuration file.
+
+``` shell
+cd ~/src/demo
+uvx agent-circus up --build
+```
+
+`uvx` is part of uv. It downloads agent-circus and runs it without a
+permanent installation. If you build with Docker instead of Podman, add
+`--engine docker`.
+
+The first `up --build` builds the sandbox image on the host and imports
+it into the msb image cache. This takes a few minutes, for example about
+4 minutes on a host with 2 CPUs. Later boots reuse the image and take
+about 2 seconds. When the sandbox runs, `up` ends with this line:
+
+``` console
+[INFO] Booting sandbox agents-demo from docker.io/library/msb-agents:26...
+✓ Project demo is running. Start an agent with: agent-circus exec
+```
+
+The project name `demo` comes from the name of the project directory.
+Then start Pi, the default agent harness. A harness is the CLI tool
+that drives an agent.
+
+``` shell
+uvx agent-circus exec
+```
+
+The agent works in the same path as on the host, in this example
+`/home/user/src/demo`. Your project files stay on the host, and you see
+the changes of the agent there at once.
+
+For a permanent `agent-circus` command, install it with
+`uv tool install agent-circus`. Both ways manage the same sandboxes.
+The rest of this README writes `agent-circus` for both.
+
+### Connect Pi to a Model Provider
+
+Pi needs a model provider before it can answer. agent-circus does not
+select one for you. Configure Pi on the host, as the
+[Pi documentation](https://pi.dev/) describes. agent-circus then brings
+this configuration into the sandbox:
+
+- It copies `~/.pi/agent/settings.json` and `~/.pi/agent/models.json`
+  from the host into the sandbox before each `up` and `exec`. The copy
+  goes one way. Changes in the sandbox do not reach the host.
+- If your provider needs an API key, list the variable under
+  `env_passthrough` in `.agent-circus/config.toml` in your project.
+  agent-circus reads the value from your shell at each command and
+  does not store it in the sandbox.
+
+``` toml
+env_passthrough = ["OPENAI_API_KEY"]
+```
+
+For more about API keys, see [Secrets](#secrets). To use Claude Code,
+Codex, or OpenCode instead of Pi, see [Running Agents](#running-agents).
+
+### Stop and Remove the Sandbox
+
+``` shell
+agent-circus stop
+agent-circus start
+agent-circus rm -f
+```
+
+`stop` shuts the sandbox down and keeps its state. `start` boots it
+again. `rm -f` removes the sandbox. Your project files stay on the host
+in all three cases.
+
+### Find Problems
+
+If something does not work, run `agent-circus doctor` in the project
+directory. It checks the host, the configuration, and the sandbox, and
+it changes nothing. Each check that fails or warns shows a remedy.
+
+### Next Steps
+
+- To run several agents, or to connect an editor, read
+  [Running Agents](#running-agents).
+- To change the sandbox, read [Configuration](#configuration).
+- Docker inside the sandbox is off by default. To turn it on, read
+  [Docker and Disks](#docker-and-disks).
+- If a command fails, read [Troubleshooting](#troubleshooting).
+
+## Installation Options
+
+### Installing from a Checkout
 
 To install agent-circus from a checkout, run this command in the
 repository root:
@@ -133,8 +178,8 @@ repository root:
 uv tool install .
 ```
 
-To run agent-circus without installing it, use `uv run` from the repository
-root:
+To run agent-circus without installing it, use `uv run` from the
+repository root:
 
 ``` shell
 uv run agent-circus version
@@ -147,6 +192,11 @@ binary, and the msb version. agent-circus expects the msb version that matches
 the installed `microsandbox` package. It logs a warning when a msb binary on
 your `PATH` differs from that version, because command line flags can
 change between releases.
+
+To run the msb binary that agent-circus uses, run `agent-circus msb`
+followed by the msb arguments, for example `agent-circus msb image ls`.
+msb commands use the internal sandbox name `agents-<project>`.
+`agent-circus version --msb-path` prints only the path of the binary.
 
 ### Installing a Pre-release
 
@@ -202,6 +252,33 @@ the Docker engine. The services start on every boot, including
 After a boot or a start, agent-circus asks the guest for `docker info` until
 the Docker engine answers. If the engine does not answer within the probe
 budget, agent-circus prints the last probe error and the path to the guest log.
+
+## Open Protocols
+
+agent-circus is built around open interfaces instead of editor- or
+vendor-specific integrations:
+
+<p align="center">
+  <img src="assets/open_protocols.svg" alt="Open protocols map showing ACP and MCP relationships" width="680" />
+</p>
+
+- [ACP — Agent Client Protocol](https://agentclientprotocol.com/) connects
+  editors and IDEs to coding agents through a shared client protocol.
+  The image contains an ACP entry point for every harness (`opencode acp`,
+  `pi-acp`, `claude-agent-acp`, `codex-acp`); see
+  [Setting up Editors to Work with ACP](#setting-up-editors-to-work-with-acp).
+- [MCP — Model Context Protocol](https://modelcontextprotocol.io/) connects
+  agents to tools, services, and contextual data sources. The agents
+  reach MCP servers through the sandbox network, or run them inside the
+  sandbox, for example as a daemon; see [Networking](#networking) and
+  [Daemon Settings](#daemon-settings).
+- [Agent Skills](https://agentskills.io/) package reusable agent capabilities
+  as portable, declarative instructions and resources. agent-circus makes
+  project, user, and system skills available in the sandbox; see
+  [Skills](#skills).
+- [A2A — Agent2Agent Protocol](https://a2a-protocol.org/) defines a common
+  protocol for communication and task handoff between agents. agent-circus
+  does not use A2A yet; the map shows where it fits.
 
 ## Images
 
@@ -261,12 +338,14 @@ Your workspace files come from the host and stay on the host, so `rm` and
 `destroy` do not touch them. To reclaim the space of cached images, run
 `msb image prune`.
 
-`ps` prints a `docker compose ps`-style table (`PROJECT`, `ID`,
-`CREATED`, `STATUS`, `PORTS`) with relative creation ages. The `PROJECT`
-column shows the public project name. The `PORTS` column shows the
-persisted port forwards in `podman ps` style (for example
+`ps` prints a `docker compose ps`-style table (`PROJECT`, `CREATED`,
+`STATUS`, `PORTS`) with relative creation ages. The `PROJECT` column
+shows the public project name. The `PORTS` column shows the persisted
+port forwards in `podman ps` style (for example
 `127.0.0.1:8000->8000/tcp`), comma-joined, and stays empty when the
-sandbox publishes no ports. `ps --all` lists every valid agent-circus
+sandbox publishes no ports. The table does not show the internal
+forward to the router port 7780 that agent-circus adds for the
+[Central Proxy](#central-proxy). `ps --all` lists every valid agent-circus
 project on this host. Plain Microsandbox VMs, and prefixed VMs without a
 valid project-root mount, are never listed. `ps --running` lists only
 running projects.
@@ -286,7 +365,9 @@ For scripts, `ps --format json` prints a JSON array per project with
 `project` (the public name), `sandbox_name` (the internal msb name),
 `workspace` (the recorded host workspace), `status`, `id`, `created_at`,
 `updated_at`, and a typed `ports` array (objects of `host`, `host_port`,
-`guest_port`, `protocol`). `ps --quiet` prints project names only, one
+`guest_port`, `protocol`, `internal`). `internal` is `true` for the
+router forward that the table hides. msb 0.8 reports no sandbox ID and
+no update time, so `id` and `updated_at` are `null`. `ps --quiet` prints project names only, one
 per line; the output of `ps --all --quiet` feeds `rm -f` without name
 translation. Both stay silent when no project matches.
 
@@ -313,6 +394,24 @@ agent-circus exec -- codex
 `exec` boots the sandbox first when it is not running. The workspace is
 mounted at the same absolute path as on the host, so file paths agree
 between your editor and the agent.
+
+These agent harnesses and ACP adapters come preinstalled in the image:
+
+- [Pi](https://pi.dev/) (Earendil Works), the default interactive harness
+- [OpenCode](https://opencode.ai/) (SST)
+- [Claude Code](https://github.com/anthropics/claude-code) (Anthropic)
+- [Codex](https://github.com/openai/codex) (OpenAI)
+- [pi-acp](https://github.com/svkozak/pi-acp), the ACP adapter for Pi
+- [claude-agent-acp](https://github.com/agentclientprotocol/claude-agent-acp),
+  the ACP adapter for Claude Code
+- [codex-acp](https://github.com/agentclientprotocol/codex-acp), the ACP
+  adapter for Codex
+
+Editors and IDEs connect to the agents through the
+[Agent Client Protocol](https://agentclientprotocol.com/) (ACP). In ACP mode,
+the editor talks to the agent through the sandbox, and the sandbox boundary
+stays in place. See [ACP Sessions](#acp-sessions) and
+[Setting up Editors to Work with ACP](#setting-up-editors-to-work-with-acp).
 
 agent-circus brings your host harness configuration into the sandbox:
 
