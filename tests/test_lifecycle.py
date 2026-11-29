@@ -287,6 +287,43 @@ def test_start_prints_msb_start_failure_without_traceback(tmp_path, fake_msb):
     assert "Traceback" not in result.output
 
 
+def test_start_stops_without_kvm_access(tmp_path, fake_msb, monkeypatch):
+    name = sandbox_name_for_workspace(tmp_path)
+    entry = json.dumps([{"name": name, "status": "Stopped"}])
+    # The first list call (host-wide target lookup) finds the sandbox; the
+    # second (--running probe) must not, so start really starts it.
+    fake_msb["list_outputs"] = [entry, "[]"]
+    monkeypatch.setattr(cli_module, "kvm_access_problem", kvm_group_problem)
+    result = runner.invoke(app, ["start", "--workspace", str(tmp_path)])
+    assert result.exit_code == 1
+    assert "kvm group" in result.output
+    assert not [c for c in fake_msb["calls"] if c[0] == "start"]
+
+
+def test_up_starts_stopped_sandbox_only_with_kvm_access(
+    tmp_path, fake_msb, monkeypatch
+):
+    name = sandbox_name_for_workspace(tmp_path)
+    fake_msb["list_output"] = json.dumps([{"name": name, "status": "Stopped"}])
+    monkeypatch.setattr(cli_module, "kvm_access_problem", kvm_group_problem)
+    result = runner.invoke(app, ["up", "--workspace", str(tmp_path)])
+    assert result.exit_code == 1
+    assert "kvm group" in result.output
+    assert not [c for c in fake_msb["calls"] if c[0] == "start"]
+
+
+def test_up_prints_msb_start_failure_without_traceback(tmp_path, fake_msb):
+    name = sandbox_name_for_workspace(tmp_path)
+    fake_msb["list_output"] = json.dumps([{"name": name, "status": "Stopped"}])
+    fake_msb["start_error"] = (
+        f"msb start --name {name} failed with exit code 1: error: failed to start"
+    )
+    result = runner.invoke(app, ["up", "--workspace", str(tmp_path)])
+    assert result.exit_code == 1
+    assert "Error:" in result.output
+    assert "Traceback" not in result.output
+
+
 def test_up_boots_fresh_sandbox_with_documented_workflow(tmp_path, fake_msb):
     name = sandbox_name_for_workspace(tmp_path)
     _enable_docker(tmp_path)
