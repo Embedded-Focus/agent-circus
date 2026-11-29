@@ -748,6 +748,45 @@ def test_collect_results_full_order_with_config_and_no_msb(tmp_path, monkeypatch
     assert "no daemon" in by_id["ports.proxy"].summary
 
 
+def test_collect_results_skips_proxy_for_unexposed_daemon(tmp_path, monkeypatch):
+    _isolate_home_with_agent_dirs(tmp_path, monkeypatch)
+    (tmp_path / ".git").mkdir()
+    config_dir = tmp_path / ".agent-circus"
+    config_dir.mkdir()
+    (config_dir / "config.toml").write_text(
+        "[[daemons]]\nname = 'web'\ncommand = ['true']\nport = 4096\nexpose = false\n"
+    )
+    monkeypatch.setattr(
+        doctor_module,
+        "resolve_msb_binary",
+        lambda _binary: (_ for _ in ()).throw(MsbNotFoundError("No msb binary found")),
+    )
+    context = doctor_module.build_context(tmp_path)
+    results = collect_results(context)
+    by_id = {r.check_id: r for r in results}
+    assert by_id["ports.proxy"].status is SKIP
+
+
+def test_collect_results_warns_proxy_for_exposed_daemon(tmp_path, monkeypatch):
+    _isolate_home_with_agent_dirs(tmp_path, monkeypatch)
+    (tmp_path / ".git").mkdir()
+    config_dir = tmp_path / ".agent-circus"
+    config_dir.mkdir()
+    (config_dir / "config.toml").write_text(
+        "[[daemons]]\nname = 'web'\ncommand = ['true']\nport = 4096\nexpose = true\n"
+    )
+    monkeypatch.setattr(
+        doctor_module,
+        "resolve_msb_binary",
+        lambda _binary: (_ for _ in ()).throw(MsbNotFoundError("No msb binary found")),
+    )
+    context = doctor_module.build_context(tmp_path)
+    results = collect_results(context)
+    by_id = {r.check_id: r for r in results}
+    # The proxy does not run in this test, so an exposed daemon warns.
+    assert by_id["ports.proxy"].status is WARN
+
+
 def test_collect_results_skips_config_dependent_checks_on_bad_config(
     tmp_path, monkeypatch
 ):
