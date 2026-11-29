@@ -248,7 +248,16 @@ def test_doctor_json_with_running_sandbox(doctor_env):
     FakeInvoker.behavior["inspect_json"] = json.dumps(
         {
             "config": {
-                "spec": {"root_disk": {"kind": "managed", "size_mib": 4096}},
+                "spec": {
+                    "root_disk": {"kind": "managed", "size_mib": 4096},
+                    "mounts": [
+                        {
+                            "type": "Bind",
+                            "host": str(doctor_env),
+                            "guest": "/workspace",
+                        }
+                    ],
+                },
                 "network": {"ports": []},
             }
         }

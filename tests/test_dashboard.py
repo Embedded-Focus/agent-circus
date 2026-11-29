@@ -391,7 +391,11 @@ def test_build_hints_stopped_daemon():
 
 
 def test_build_hints_quotes_workspace_with_spaces():
-    facts = InspectFacts(ports=(), workspace="/home/u/My Stuff")
+    facts = InspectFacts(
+        ports=(),
+        workspace="/home/u/My Stuff",
+        project_root_mounts=("/home/u/My Stuff",),
+    )
     info = SandboxInfo(name="agents-foo", status="Stopped", created_at=1.0)
     view = build_sandbox_view(info, facts, None, 7700)
     assert view["hints"][0]["command"].startswith("cd '/home/u/My Stuff' && ")
@@ -402,6 +406,37 @@ def test_build_hints_none_for_unmanaged_sandbox():
     view = build_sandbox_view(info, None, None, 7700)
     assert view["managed"] is False
     assert view["hints"] == []
+
+
+def test_prefixed_sandbox_without_project_root_mount_is_unmanaged():
+    """The agents- prefix alone does not make a sandbox managed."""
+    facts = InspectFacts(ports=(), workspace=None, project_root_mounts=())
+    info = SandboxInfo(name="agents-test", status="Running", created_at=1.0)
+    view = build_sandbox_view(info, facts, None, 7700)
+    assert view["managed"] is False
+
+
+def test_prefixed_sandbox_with_ambiguous_project_root_mounts_is_unmanaged():
+    facts = InspectFacts(ports=(), workspace="/a", project_root_mounts=("/a", "/b"))
+    info = SandboxInfo(name="agents-test", status="Running", created_at=1.0)
+    view = build_sandbox_view(info, facts, None, 7700)
+    assert view["managed"] is False
+
+
+def test_prefixed_sandbox_with_single_project_root_mount_is_managed():
+    facts = InspectFacts(
+        ports=(), workspace="/home/u/src/foo", project_root_mounts=("/home/u/src/foo",)
+    )
+    info = SandboxInfo(name="agents-foo", status="Running", created_at=1.0)
+    view = build_sandbox_view(info, facts, None, 7700)
+    assert view["managed"] is True
+
+
+def test_invalid_project_name_behind_prefix_is_unmanaged():
+    facts = InspectFacts(ports=(), workspace="/w", project_root_mounts=("/w",))
+    info = SandboxInfo(name="agents-With-Caps", status="Running", created_at=1.0)
+    view = build_sandbox_view(info, facts, None, 7700)
+    assert view["managed"] is False
 
 
 # ---- msb metrics parsing ----------------------------------------------------
@@ -819,7 +854,17 @@ def test_collector_sorts_managed_running_first():
                 {"name": "agents-a", "status": "Running", "created_at": 3.0},
             ]
         ),
-        "inspect_json": json.dumps({"config": {}}),
+        "inspect_json": json.dumps(
+            {
+                "config": {
+                    "spec": {
+                        "mounts": [
+                            {"type": "Bind", "host": "/w", "guest": "/workspace"}
+                        ]
+                    }
+                }
+            }
+        ),
     }
     collector, _, _ = _collector()
     views, _, _, _ = asyncio.run(collector.sandboxes())

@@ -806,12 +806,20 @@ class ScriptedMsb:
 
 
 def make_sandbox_context(
-    tmp_path, monkeypatch, invoker, config_text="", status="Running", present=True
+    tmp_path,
+    monkeypatch,
+    invoker,
+    config_text="",
+    status="Running",
+    present=True,
+    workspace_mount=True,
 ):
     """Build a doctor context with a fake msb and a workspace sandbox.
 
     Isolates ``$HOME`` and the XDG data directory so host agent config
-    and skill lookups see an empty home.
+    and skill lookups see an empty home. The invoker's inspect output is
+    wrapped so the sandbox carries the workspace project-root mount of
+    *tmp_path* and passes the shared ownership classification.
 
     :param tmp_path: Workspace directory.
     :param monkeypatch: Pytest patch helper.
@@ -819,6 +827,9 @@ def make_sandbox_context(
     :param config_text: Optional project config TOML.
     :param status: Lifecycle status reported by ``msb list``.
     :param present: Whether the workspace sandbox exists.
+    :param workspace_mount: Whether the inspect output carries the
+        workspace project-root mount; ``False`` builds a sandbox that
+        fails the ownership classification.
     :returns: The populated DoctorContext.
     """
     from agent_circus.config import sandbox_name_for_workspace
@@ -831,21 +842,76 @@ def make_sandbox_context(
         config_dir = tmp_path / ".agent-circus"
         config_dir.mkdir(exist_ok=True)
         (config_dir / "config.toml").write_text(config_text)
-    entries = (
-        [{"name": sandbox_name_for_workspace(tmp_path), "status": status}]
-        if present
-        else []
-    )
+    try:
+        sandbox_name = sandbox_name_for_workspace(tmp_path)
+        entries = [{"name": sandbox_name, "status": status}] if present else []
+    except AgentCircusError:
+        # The workspace cannot yield a project name; doctor reports that.
+        entries = []
     invoker.list_output = _json.dumps(entries)
+
+    class WorkspaceInvoker:
+        """Serve the scripted answers, adding the project-root mount."""
+
+        def __init__(self, inner) -> None:
+            self._inner = inner
+
+        def run(self, args, **kwargs):
+            result = self._inner.run(args, **kwargs)
+            if args[:1] == ["inspect"] and present and workspace_mount:
+                result = _with_workspace_mount(result, tmp_path)
+            return result
+
     monkeypatch.setattr(doctor_module, "resolve_msb_binary", lambda _b: Path("/fake"))
-    monkeypatch.setattr(doctor_module, "MsbInvoker", lambda _b: invoker)
+    monkeypatch.setattr(
+        doctor_module, "MsbInvoker", lambda _b: WorkspaceInvoker(invoker)
+    )
     return doctor_module.build_context(tmp_path)
+
+
+def _with_workspace_mount(result, tmp_path):
+    """Add the tmp_path project-root bind to an inspect result.
+
+    Unparseable output is returned unchanged, so tests that script broken
+    inspect output keep testing the failure path.
+    """
+    try:
+        document = _json.loads(result.stdout)
+        config = document["config"]
+    except (ValueError, KeyError, AttributeError, TypeError):
+        return result
+    spec = config.setdefault("spec", {})
+    mounts = spec.setdefault("mounts", [])
+    if not any(
+        m.get("guest") == "/workspace" and m.get("type") == "Bind"
+        for m in mounts
+        if isinstance(m, dict)
+    ):
+        mounts.insert(0, {"type": "Bind", "host": str(tmp_path), "guest": "/workspace"})
+    return SimpleNamespace(
+        returncode=result.returncode,
+        stdout=_json.dumps(document),
+        stderr=result.stderr,
+    )
 
 
 RUNNING_INSPECT = inspect_document(
     ports=(("127.0.0.1", 8000, 8000, "tcp"),),
     root_disk={"kind": "managed", "size_mib": 4096},
 )
+
+
+def inspect_document_with_workspace(
+    tmp_path, *, binds=(), root_disk=None, owned=(), ports=(())
+):
+    """Build an inspect document whose workspace mount classifies."""
+    return inspect_document(
+        ports=ports,
+        binds=[(str(tmp_path), "/workspace"), *binds],
+        root_disk=root_disk,
+        owned=owned,
+    )
+
 
 MATCHING_CONFIG = "[[port_forwards]]\nguest_port = 8000\nhost_port = 8000\n"
 MIRROR_OFF_CONFIG = MATCHING_CONFIG + "[git]\nworktree_mirror = false\n"
@@ -872,6 +938,52 @@ def test_sandbox_group_warns_and_skips_without_sandbox(tmp_path, monkeypatch):
     assert "agent-circus up" in field(by_id["sandbox.exists"], "remedy")
     assert by_id["sandbox.state"].status is SKIP
     assert by_id["sandbox.exec"].status is SKIP
+
+
+def test_sandbox_group_reports_conflict_with_both_paths(tmp_path, monkeypatch):
+    """A same-named sandbox from another workspace fails sandbox.exists."""
+    invoker = ScriptedMsb(
+        inspect_json=inspect_document(
+            binds=(("/elsewhere/learning", "/workspace"),),
+            root_disk={"kind": "managed", "size_mib": 4096},
+        )
+    )
+    context = make_sandbox_context(tmp_path, monkeypatch, invoker)
+    results = doctor_module._collect_sandbox_results(context)
+    by_id = {r.check_id: r for r in results}
+    exists = by_id["sandbox.exists"]
+    assert exists.status is FAIL
+    assert "/elsewhere/learning" in exists.summary
+    assert str(tmp_path) in exists.summary
+    assert "[project]" in field(exists, "remedy")
+    # No sandbox-specific check runs against the foreign project.
+    assert by_id["sandbox.state"].status is SKIP
+    assert by_id["sandbox.exec"].status is SKIP
+    assert by_id["sandbox.docker"].status is SKIP
+
+
+def test_sandbox_group_fails_on_missing_project_root_mount(tmp_path, monkeypatch):
+    """A name-carrying sandbox without the mount is invalid, not owned."""
+    invoker = ScriptedMsb(inspect_json=inspect_document(root_disk=None))
+    context = make_sandbox_context(
+        tmp_path, monkeypatch, invoker, workspace_mount=False
+    )
+    results = doctor_module._collect_sandbox_results(context)
+    by_id = {r.check_id: r for r in results}
+    exists = by_id["sandbox.exists"]
+    assert exists.status is FAIL
+    assert "not a valid agent-circus project" in exists.summary
+    assert by_id["sandbox.state"].status is SKIP
+
+
+def test_sandbox_group_skips_when_project_name_invalid(tmp_path, monkeypatch):
+    """A workspace directory that cannot yield a project name skips."""
+    weird = tmp_path / "..."
+    weird.mkdir()
+    invoker = ScriptedMsb()
+    context = make_sandbox_context(weird, monkeypatch, invoker)
+    results = doctor_module._collect_sandbox_results(context)
+    assert all(r.status is SKIP for r in results)
 
 
 def test_sandbox_group_skips_after_failed_list(tmp_path, monkeypatch):

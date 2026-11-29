@@ -47,7 +47,6 @@ from .config import (
     resolve_agent_config_mounts,
     resolve_agent_skill_mounts,
     resolve_proxy_port,
-    sandbox_name_for_workspace,
 )
 from .daemons import build_status_script, parse_status_output
 from .drift import (
@@ -79,6 +78,14 @@ from .msb import (
     probe_version,
     remediation_hint,
     resolve_msb_binary,
+)
+from .projects import (
+    CANONICAL_GUEST_PROJECT_ROOT,
+    ProjectIdentity,
+    classify_project_sandbox,
+    project_root_mount_sources,
+    resolve_project_identity,
+    same_host_path,
 )
 from .sandbox import (
     build_inspect_args,
@@ -512,6 +519,13 @@ class DoctorContext:
     :ivar published_ports: The workspace sandbox's published port
         mappings as ``(host, host_port, guest_port, protocol)`` tuples,
         or ``None`` when unknown.
+    :ivar identity: Public and internal project name of this workspace,
+        or ``None`` when no canonical project name can be resolved.
+    :ivar project_invalid_reason: Why the existing sandbox is not a
+        valid agent-circus project (missing or ambiguous project-root
+        mount), or ``None``.
+    :ivar recorded_workspace: Host workspace recorded in the sandbox's
+        project-root mount, or ``None`` when unknown.
     """
 
     workspace: Path
@@ -527,6 +541,9 @@ class DoctorContext:
     inspect_output: str | None = None
     inspect_error: str | None = None
     published_ports: tuple[tuple[str, int, int, str], ...] | None = None
+    identity: ProjectIdentity | None = None
+    project_invalid_reason: str | None = None
+    recorded_workspace: Path | None = None
 
 
 def build_context(workspace: Path, *, verbose: bool = False) -> DoctorContext:
@@ -560,14 +577,23 @@ def build_context(workspace: Path, *, verbose: bool = False) -> DoctorContext:
             context.sandboxes = parse_sandbox_list_output(result.stdout)
         except AgentCircusError as e:
             context.list_error = safe_error_detail(e)
-    if context.config is not None and context.sandboxes is not None:
+    if context.sandboxes is not None:
         try:
-            name = sandbox_name_for_workspace(context.workspace)
+            context.identity = resolve_project_identity(
+                context.config, context.workspace
+            )
         except AgentCircusError as e:
-            logger.debug("No sandbox name for workspace %s: %s", context.workspace, e)
+            logger.debug(
+                "No project identity for workspace %s: %s", context.workspace, e
+            )
         else:
             context.sandbox = next(
-                (s for s in context.sandboxes if s.name == name), None
+                (
+                    s
+                    for s in context.sandboxes
+                    if s.name == context.identity.sandbox_name
+                ),
+                None,
             )
     if context.sandbox is not None and context.invoker is not None:
         try:
@@ -578,6 +604,25 @@ def build_context(workspace: Path, *, verbose: bool = False) -> DoctorContext:
             )
         except AgentCircusError as e:
             context.inspect_error = safe_error_detail(e)
+    if context.sandbox is not None and context.inspect_output is not None:
+        # Classify the sandbox with the shared ownership rule so doctor
+        # never treats a foreign or malformed VM as this workspace's
+        # project.
+        try:
+            binds = parse_inspect_bind_mounts(context.inspect_output)
+        except ConfigurationError as e:
+            context.project_invalid_reason = safe_error_detail(e)
+        else:
+            sources = project_root_mount_sources(binds)
+            if classify_project_sandbox(context.sandbox.name, binds) is None:
+                context.project_invalid_reason = (
+                    "the sandbox has no unique bind mount at "
+                    f"{CANONICAL_GUEST_PROJECT_ROOT}"
+                    if len(sources) != 1
+                    else "the sandbox name is not a valid agent-circus project name"
+                )
+            else:
+                context.recorded_workspace = Path(sources[0])
     return context
 
 
@@ -730,14 +775,12 @@ def _collect_sandbox_results(context: DoctorContext) -> list[DoctorResult]:
         )
         return [skip_result(check_id, reason) for check_id in _SANDBOX_CHECK_IDS]
     assert context.config is not None
-    try:
-        name = sandbox_name_for_workspace(context.workspace)
-    except AgentCircusError as e:
-        logger.debug("No sandbox name for workspace %s: %s", context.workspace, e)
+    if context.identity is None:
         return [
-            skip_result(check_id, "Skipped: the sandbox name is invalid.")
+            skip_result(check_id, "Skipped: the project name is invalid.")
             for check_id in _SANDBOX_CHECK_IDS
         ]
+    name = context.identity.sandbox_name
     sandbox = context.sandbox
     if sandbox is None:
         return [
@@ -748,6 +791,51 @@ def _collect_sandbox_results(context: DoctorContext) -> list[DoctorResult]:
             ),
         ]
     assert sandbox is not None and context.invoker is not None
+    if context.project_invalid_reason is not None:
+        # Fail closed: the sandbox carries the project's name but is not
+        # a valid agent-circus project, so none of its settings are
+        # meaningful for this workspace.
+        return [
+            DoctorResult(
+                "sandbox.exists",
+                DoctorStatus.FAIL,
+                f"Sandbox {name} is not a valid agent-circus project.",
+                detail=context.project_invalid_reason,
+                remedy="Re-create it with agent-circus: agent-circus rm -f "
+                "&& agent-circus up",
+            ),
+            *(
+                skip_result(
+                    check_id,
+                    "Skipped: the sandbox is not a valid agent-circus project.",
+                )
+                for check_id in _SANDBOX_CHECK_IDS[1:]
+            ),
+        ]
+    if not same_host_path(context.workspace, context.recorded_workspace):
+        recorded = (
+            str(context.recorded_workspace)
+            if context.recorded_workspace is not None
+            else "unknown"
+        )
+        return [
+            DoctorResult(
+                "sandbox.exists",
+                DoctorStatus.FAIL,
+                f"Project {context.identity.project_name!r} belongs to "
+                f"workspace {recorded}, not {context.workspace}.",
+                remedy="Run doctor from the recorded workspace, or give "
+                "this workspace its own project: [project] name = "
+                '"personal-learning" in .agent-circus/config.toml.',
+            ),
+            *(
+                skip_result(
+                    check_id,
+                    "Skipped: the sandbox belongs to another workspace.",
+                )
+                for check_id in _SANDBOX_CHECK_IDS[1:]
+            ),
+        ]
     running = _sandbox_is_running(sandbox)
     invoker = context.invoker
     return [

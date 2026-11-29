@@ -22,8 +22,6 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Literal
 
 from .config import (
-    DEFAULT_SANDBOX_NAME_PREFIX,
-    DEFAULT_WORKDIR,
     ROUTER_GUEST_PORT,
     ROUTER_STATUS_API,
     ROUTER_STATUS_HOST,
@@ -33,6 +31,7 @@ from .config import (
 from .daemons import parse_status_output
 from .dashboard_history import ResourceHistory
 from .exceptions import ConfigurationError, MsbCommandError
+from .projects import CANONICAL_GUEST_PROJECT_ROOT, project_name_from_sandbox_name
 from .sandbox import (
     DOCKER_DATA_GUEST_PATH,
     SandboxInfo,
@@ -207,17 +206,21 @@ class InspectFacts:
     :ivar ports: Published ports as ``(host, host_port, guest_port,
         protocol)`` tuples in msb's order.
     :ivar workspace: Host path of the workspace bind mount, or ``None``.
+    :ivar project_root_mounts: Host paths of every bind mount at the
+        canonical guest project root. A valid agent-circus project has
+        exactly one; more than one makes the sandbox unclassifiable.
     """
 
     ports: tuple[tuple[str, int, int, str], ...]
     workspace: str | None
+    project_root_mounts: tuple[str, ...] = ()
 
 
 def inspect_facts(output: str) -> InspectFacts:
     """Extract ports and the workspace host path from msb inspect JSON.
 
     The workspace is the host path of the bind mount whose guest path is
-    DEFAULT_WORKDIR (``/workspace``).
+    the canonical guest project root (``/workspace``).
 
     :param output: Raw stdout of ``msb inspect --format json``.
     :returns: The extracted facts.
@@ -225,11 +228,17 @@ def inspect_facts(output: str) -> InspectFacts:
     """
     ports = parse_inspect_ports_ordered(output)
     workspace: str | None = None
+    project_root_mounts: list[str] = []
     for host_path, guest_path in parse_inspect_bind_mounts(output):
-        if guest_path == DEFAULT_WORKDIR:
+        if guest_path.split(":", 1)[0].rstrip("/") == CANONICAL_GUEST_PROJECT_ROOT:
+            project_root_mounts.append(host_path)
             workspace = host_path
             break
-    return InspectFacts(ports=tuple(ports), workspace=workspace)
+    return InspectFacts(
+        ports=tuple(ports),
+        workspace=workspace,
+        project_root_mounts=tuple(project_root_mounts),
+    )
 
 
 def build_daemon_views(
@@ -456,7 +465,14 @@ def build_sandbox_view(
     :returns: The sandbox view dict with ``hints`` and ``resources`` keys.
     """
     running = (info.status or "").lower() == "running"
-    managed = info.name.startswith(f"{DEFAULT_SANDBOX_NAME_PREFIX}-")
+    # Managed means a valid agent-circus project: canonical name behind
+    # the reserved prefix plus exactly one project-root mount (the
+    # shared ownership rule; the prefix alone is not enough).
+    managed = (
+        facts is not None
+        and len(facts.project_root_mounts) == 1
+        and project_name_from_sandbox_name(info.name) is not None
+    )
     ports = list(facts.ports) if facts is not None else []
     if running:
         forward = router_forward(ports) if ports else None
