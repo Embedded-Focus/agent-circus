@@ -30,6 +30,12 @@ class FakeInvoker:
             running = self.behavior.get("running", True)
             payload = [{"name": name, "status": "Running"}] if running else []
             return SimpleNamespace(returncode=0, stdout=json.dumps(payload), stderr="")
+        if args[0] == "inspect":
+            return SimpleNamespace(
+                returncode=0,
+                stdout=self.behavior.get("inspect_json", ""),
+                stderr="",
+            )
         if args[0] == "exec" and "s6-svstat" in args[-1]:
             return SimpleNamespace(
                 returncode=0,
@@ -48,6 +54,17 @@ def fake_msb(tmp_path, monkeypatch):
     """Patch the CLI invoker; provide a workspace config with two daemons."""
     FakeInvoker.behavior = {}
     FakeInvoker.behavior["sandbox_name"] = sandbox_name_for_workspace(tmp_path)
+    FakeInvoker.behavior["inspect_json"] = json.dumps(
+        {
+            "config": {
+                "spec": {
+                    "mounts": [
+                        {"type": "Bind", "host": str(tmp_path), "guest": "/workspace"}
+                    ]
+                }
+            }
+        }
+    )
     config_dir = tmp_path / ".agent-circus"
     config_dir.mkdir()
     (config_dir / "config.toml").write_bytes(

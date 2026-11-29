@@ -54,7 +54,6 @@ from .config import (
     resolve_agent_workdir,
     resolve_mounts,
     resolve_proxy_port,
-    sandbox_name_for_workspace,
 )
 from .daemons import (
     EXIT_SVSCAN_NOT_READY,
@@ -2966,6 +2965,7 @@ def _ensure_sandbox_running(
     config: AgentCircusConfig,
     workspace: Path,
     *,
+    target: ProjectTarget | None = None,
     allow_build: bool = False,
     engine: str = "podman",
     sync_daemons: bool = False,
@@ -2981,6 +2981,10 @@ def _ensure_sandbox_running(
     :param invoker: Invoker bound to the resolved msb binary.
     :param config: Resolved agent-circus configuration.
     :param workspace: Workspace directory.
+    :param target: Pre-resolved project target from
+        :func:`resolve_workspace_project_target`; ``None`` resolves it
+        here (callers that already resolved pass it to avoid a second
+        discovery round).
     :param allow_build: Build and import the image when it is missing
         instead of failing.
     :param engine: Host engine used when building.
@@ -2996,13 +3000,14 @@ def _ensure_sandbox_running(
     # and the exec path that boots on demand. The linked-worktree guard
     # is a pure host check and stays first.
     _fail_on_linked_worktree(workspace)
-    try:
-        target = resolve_workspace_project_target(
-            invoker, config, workspace, allow_create=True
-        )
-    except AgentCircusError as e:
-        typer.echo(f"Error: {e}", err=True)
-        raise typer.Exit(code=1) from e
+    if target is None:
+        try:
+            target = resolve_workspace_project_target(
+                invoker, config, workspace, allow_create=True
+            )
+        except AgentCircusError as e:
+            typer.echo(f"Error: {e}", err=True)
+            raise typer.Exit(code=1) from e
     name = target.identity.sandbox_name
     _repair_guest_path_worktrees(config, workspace)
     _warn_on_missing_worktrees(workspace)
@@ -3344,7 +3349,14 @@ def logs(
         typer.echo(f"Error: {e}", err=True)
         raise typer.Exit(code=1) from e
     _config, invoker = _resolve_invoker(workspace)
-    name = sandbox_name_for_workspace(workspace)
+    try:
+        target = resolve_workspace_project_target(
+            invoker, _config, workspace, require_existing=True
+        )
+    except AgentCircusError as e:
+        typer.echo(f"Error: {e}", err=True)
+        raise typer.Exit(code=1) from e
+    name = target.identity.sandbox_name
     _require_running_sandbox(invoker, name)
     if follow:
         _logs_follow(invoker, name, selected, lines, labels, timestamps)
@@ -3775,7 +3787,19 @@ def exec_(
     if acp:
         _configure_acp_logging(ctx.obj)
     config, invoker = _resolve_invoker(workspace)
-    name = sandbox_name_for_workspace(workspace)
+    # The linked-worktree guard is a pure host check and stays first;
+    # then ownership is resolved and verified before the environment
+    # preparation below: a conflict must stop before anything is
+    # prepared.
+    _fail_on_linked_worktree(workspace)
+    try:
+        target = resolve_workspace_project_target(
+            invoker, config, workspace, allow_create=True
+        )
+    except AgentCircusError as e:
+        typer.echo(f"Error: {e}", err=True)
+        raise typer.Exit(code=1) from e
+    name = target.identity.sandbox_name
     cmd = list(command) if command else list(config.agent.command)
     guest_workdir = workdir or resolve_agent_workdir(config, workspace)
 
@@ -3789,7 +3813,7 @@ def exec_(
         typer.echo(f"Error: {e}", err=True)
         raise typer.Exit(code=1) from e
 
-    _ensure_sandbox_running(invoker, config, workspace, quiet=acp)
+    _ensure_sandbox_running(invoker, config, workspace, target=target, quiet=acp)
 
     tracing = replace(
         config.tracing,
@@ -4034,7 +4058,14 @@ def daemons_list(
 ) -> None:
     """List the configured daemons and their state in the workspace sandbox."""
     config, invoker = _resolve_invoker(workspace)
-    name = sandbox_name_for_workspace(workspace)
+    try:
+        target = resolve_workspace_project_target(
+            invoker, config, workspace, require_existing=True
+        )
+    except AgentCircusError as e:
+        typer.echo(f"Error: {e}", err=True)
+        raise typer.Exit(code=1) from e
+    name = target.identity.sandbox_name
     _require_running_sandbox(invoker, name)
     try:
         result = invoker.run(
@@ -4140,7 +4171,18 @@ def urls(
         )
         raise typer.Exit(code=1)
     config, invoker = _resolve_invoker(workspace)
-    name = sandbox_name_for_workspace(workspace)
+    # The sandbox may not exist yet (the notes below say so); a
+    # same-named sandbox from another workspace is still a conflict.
+    try:
+        target = resolve_workspace_project_target(
+            invoker, config, workspace, allow_create=True
+        )
+    except AgentCircusError as e:
+        typer.echo(f"Error: {e}", err=True)
+        raise typer.Exit(code=1) from e
+    # The proxy routes by internal sandbox name (subdomain), so the URLs
+    # keep the internal name; the project is the public identity.
+    name = target.identity.sandbox_name
     try:
         port = resolve_proxy_port(proxy_port)
     except ConfigurationError as e:
@@ -4240,8 +4282,11 @@ def dashboard(
         token = read_shell_token(shell_token_path())
         fragment = f"token={token}" if token else ""
         if here:
-            name = sandbox_name_for_workspace(workspace)
-            route = f"#/sandbox/{urllib.parse.quote(name, safe='')}"
+            # The dashboard routes by internal sandbox name; only the
+            # name resolution is project-aware, no VM operation runs.
+            config = load_config(workspace)
+            identity = resolve_project_identity(config, workspace)
+            route = f"#/sandbox/{urllib.parse.quote(identity.sandbox_name, safe='')}"
             url = f"http://localhost:{port}/{route}"
             if fragment:
                 url += f"&{fragment}"
@@ -4311,12 +4356,19 @@ def hooks_list(
 ) -> None:
     """List the configured hooks and their state in the workspace sandbox."""
     config, invoker = _resolve_invoker(workspace)
-    name = sandbox_name_for_workspace(workspace)
     if config.hooks.provision is None and config.hooks.startup is None:
         typer.echo(
             "No hooks configured. Add them under [hooks] in .agent-circus/config.toml."
         )
         return
+    try:
+        target = resolve_workspace_project_target(
+            invoker, config, workspace, require_existing=True
+        )
+    except AgentCircusError as e:
+        typer.echo(f"Error: {e}", err=True)
+        raise typer.Exit(code=1) from e
+    name = target.identity.sandbox_name
     _require_running_sandbox(invoker, name)
     try:
         result = invoker.run(
@@ -4383,7 +4435,14 @@ def daemon_start(
 ) -> None:
     """Start a configured daemon in the workspace sandbox."""
     config, invoker = _resolve_invoker(workspace)
-    name = sandbox_name_for_workspace(workspace)
+    try:
+        target = resolve_workspace_project_target(
+            invoker, config, workspace, require_existing=True
+        )
+    except AgentCircusError as e:
+        typer.echo(f"Error: {e}", err=True)
+        raise typer.Exit(code=1) from e
+    name = target.identity.sandbox_name
     daemon = _require_daemon(config, daemon_name)
     _require_running_sandbox(invoker, name)
     _run_daemon_script(invoker, name, daemon_name, build_start_script(daemon_name))
@@ -4408,7 +4467,14 @@ def daemon_stop(
 ) -> None:
     """Stop a configured daemon in the workspace sandbox."""
     config, invoker = _resolve_invoker(workspace)
-    name = sandbox_name_for_workspace(workspace)
+    try:
+        target = resolve_workspace_project_target(
+            invoker, config, workspace, require_existing=True
+        )
+    except AgentCircusError as e:
+        typer.echo(f"Error: {e}", err=True)
+        raise typer.Exit(code=1) from e
+    name = target.identity.sandbox_name
     _require_daemon(config, daemon_name)
     _require_running_sandbox(invoker, name)
     _run_daemon_script(invoker, name, daemon_name, build_stop_script(daemon_name))
@@ -4432,7 +4498,14 @@ def daemon_restart(
 ) -> None:
     """Restart a configured daemon in the workspace sandbox."""
     config, invoker = _resolve_invoker(workspace)
-    name = sandbox_name_for_workspace(workspace)
+    try:
+        target = resolve_workspace_project_target(
+            invoker, config, workspace, require_existing=True
+        )
+    except AgentCircusError as e:
+        typer.echo(f"Error: {e}", err=True)
+        raise typer.Exit(code=1) from e
+    name = target.identity.sandbox_name
     daemon = _require_daemon(config, daemon_name)
     _require_running_sandbox(invoker, name)
     _run_daemon_script(invoker, name, daemon_name, build_restart_script(daemon_name))
@@ -4465,7 +4538,14 @@ def daemon_logs(
 ) -> None:
     """Show the log output of a configured daemon."""
     config, invoker = _resolve_invoker(workspace)
-    name = sandbox_name_for_workspace(workspace)
+    try:
+        target = resolve_workspace_project_target(
+            invoker, config, workspace, require_existing=True
+        )
+    except AgentCircusError as e:
+        typer.echo(f"Error: {e}", err=True)
+        raise typer.Exit(code=1) from e
+    name = target.identity.sandbox_name
     _require_daemon(config, daemon_name)
     _require_running_sandbox(invoker, name)
     try:
@@ -4506,7 +4586,14 @@ def hook_run(
 ) -> None:
     """Run a project hook in the running workspace sandbox now."""
     config, invoker = _resolve_invoker(workspace)
-    name = sandbox_name_for_workspace(workspace)
+    try:
+        target = resolve_workspace_project_target(
+            invoker, config, workspace, require_existing=True
+        )
+    except AgentCircusError as e:
+        typer.echo(f"Error: {e}", err=True)
+        raise typer.Exit(code=1) from e
+    name = target.identity.sandbox_name
     hook = _require_hook(config, hook_name)
     _require_running_sandbox(invoker, name)
     try:
@@ -4554,7 +4641,14 @@ def hook_logs(
 ) -> None:
     """Show the log of the last run of a project hook."""
     config, invoker = _resolve_invoker(workspace)
-    name = sandbox_name_for_workspace(workspace)
+    try:
+        target = resolve_workspace_project_target(
+            invoker, config, workspace, require_existing=True
+        )
+    except AgentCircusError as e:
+        typer.echo(f"Error: {e}", err=True)
+        raise typer.Exit(code=1) from e
+    name = target.identity.sandbox_name
     _require_hook(config, hook_name)
     _require_running_sandbox(invoker, name)
     try:

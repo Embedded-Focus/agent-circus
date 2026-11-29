@@ -70,24 +70,32 @@ def fake_msb(tmp_path, monkeypatch):
     return FakeInvoker.behavior
 
 
-def test_urls_lists_exposed_daemons_only(tmp_path, fake_msb):
-    name = sandbox_name_for_workspace(tmp_path)
-    fake_msb["inspect_json"] = json.dumps(
+def urls_inspect(ports: list[dict]) -> str:
+    """Build a classifiable urls inspect payload with the given ports."""
+    return json.dumps(
         {
             "config": {
-                "network": {
-                    "ports": [
-                        {
-                            "guest_port": 7780,
-                            "host_bind": "127.0.0.1",
-                            "host_port": 51234,
-                            "protocol": "tcp",
-                        }
-                    ]
-                }
+                "spec": {
+                    "mounts": [{"type": "Bind", "host": "HOST", "guest": "/workspace"}]
+                },
+                "network": {"ports": ports},
             }
         }
     )
+
+
+def test_urls_lists_exposed_daemons_only(tmp_path, fake_msb):
+    name = sandbox_name_for_workspace(tmp_path)
+    fake_msb["inspect_json"] = urls_inspect(
+        [
+            {
+                "guest_port": 7780,
+                "host_bind": "127.0.0.1",
+                "host_port": 51234,
+                "protocol": "tcp",
+            }
+        ]
+    ).replace("HOST", str(tmp_path))
     result = runner.invoke(app, ["urls", "--workspace", str(tmp_path)])
     assert result.exit_code == 0
     assert "NAME" in result.output
@@ -103,22 +111,16 @@ def test_urls_lists_exposed_daemons_only(tmp_path, fake_msb):
 def test_urls_json_output_is_clean(tmp_path, fake_msb):
     """stdout parses as JSON; notes, when present, appear on stderr."""
     name = sandbox_name_for_workspace(tmp_path)
-    fake_msb["inspect_json"] = json.dumps(
-        {
-            "config": {
-                "network": {
-                    "ports": [
-                        {
-                            "guest_port": 7780,
-                            "host_bind": "127.0.0.1",
-                            "host_port": 51234,
-                            "protocol": "tcp",
-                        }
-                    ]
-                }
+    fake_msb["inspect_json"] = urls_inspect(
+        [
+            {
+                "guest_port": 7780,
+                "host_bind": "127.0.0.1",
+                "host_port": 51234,
+                "protocol": "tcp",
             }
-        }
-    )
+        ]
+    ).replace("HOST", str(tmp_path))
     # A listening port so the proxy probe succeeds and no note is emitted.
     listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     listener.bind(("127.0.0.1", 0))
@@ -183,22 +185,16 @@ def test_urls_json_output_is_clean(tmp_path, fake_msb):
 
 def test_urls_notes_missing_router_forward(tmp_path, fake_msb):
     name = sandbox_name_for_workspace(tmp_path)
-    fake_msb["inspect_json"] = json.dumps(
-        {
-            "config": {
-                "network": {
-                    "ports": [
-                        {
-                            "guest_port": 4096,
-                            "host_bind": "127.0.0.1",
-                            "host_port": 14096,
-                            "protocol": "tcp",
-                        }
-                    ]
-                }
+    fake_msb["inspect_json"] = urls_inspect(
+        [
+            {
+                "guest_port": 4096,
+                "host_bind": "127.0.0.1",
+                "host_port": 14096,
+                "protocol": "tcp",
             }
-        }
-    )
+        ]
+    ).replace("HOST", str(tmp_path))
     fake_msb["list_output"] = json.dumps([{"name": name, "status": "Running"}])
     result = runner.invoke(app, ["urls", "--workspace", str(tmp_path)])
     assert result.exit_code == 0
@@ -219,22 +215,16 @@ def test_urls_notes_proxy_not_running(tmp_path, fake_msb):
     blocker.bind(("127.0.0.1", 0))
     free_port = blocker.getsockname()[1]
     blocker.close()
-    fake_msb["inspect_json"] = json.dumps(
-        {
-            "config": {
-                "network": {
-                    "ports": [
-                        {
-                            "guest_port": 7780,
-                            "host_bind": "127.0.0.1",
-                            "host_port": 51234,
-                            "protocol": "tcp",
-                        }
-                    ]
-                }
+    fake_msb["inspect_json"] = urls_inspect(
+        [
+            {
+                "guest_port": 7780,
+                "host_bind": "127.0.0.1",
+                "host_port": 51234,
+                "protocol": "tcp",
             }
-        }
-    )
+        ]
+    ).replace("HOST", str(tmp_path))
     result = runner.invoke(
         app,
         ["urls", "--proxy-port", str(free_port), "--workspace", str(tmp_path)],

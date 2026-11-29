@@ -43,11 +43,23 @@ class FakeInvoker:
 
     def run(self, args, **kwargs):
         self.behavior.setdefault("calls", []).append((args, kwargs))
+        if args[0] == "inspect":
+            return SimpleNamespace(
+                returncode=0,
+                stdout=self.behavior.get("inspect_json", ""),
+                stderr="",
+            )
         if args[0] == "list":
             running = self.behavior.get("running", True)
+            running_only = "--running" in args
             payload = (
-                [{"name": self.behavior["sandbox_name"], "status": "Running"}]
-                if running
+                [
+                    {
+                        "name": self.behavior["sandbox_name"],
+                        "status": "Running" if running else "Stopped",
+                    }
+                ]
+                if running or not running_only
                 else []
             )
             return SimpleNamespace(returncode=0, stdout=json.dumps(payload), stderr="")
@@ -77,8 +89,29 @@ class FakeInvoker:
 
 @pytest.fixture
 def fake_msb(tmp_path, monkeypatch):
-    """Patch the CLI invoker; provide a workspace with an empty config."""
-    FakeInvoker.behavior = {"sandbox_name": sandbox_name_for_workspace(tmp_path)}
+    """Patch the CLI invoker; provide a workspace with an empty config.
+
+    The default ``inspect_json`` classifies as the workspace's own
+    project, so the listed sandbox passes the ownership check.
+    """
+    FakeInvoker.behavior = {
+        "sandbox_name": sandbox_name_for_workspace(tmp_path),
+        "inspect_json": json.dumps(
+            {
+                "config": {
+                    "spec": {
+                        "mounts": [
+                            {
+                                "type": "Bind",
+                                "host": str(tmp_path),
+                                "guest": "/workspace",
+                            }
+                        ]
+                    }
+                }
+            }
+        ),
+    }
     config_dir = tmp_path / ".agent-circus"
     config_dir.mkdir()
     (config_dir / "config.toml").write_bytes(b"")
