@@ -657,6 +657,24 @@ def test_check_ports_proxy_warns_when_not_running():
     assert "agent-circus proxy" in (result.remedy or "")
 
 
+def test_check_ports_proxy_skips_when_not_needed():
+    result = check_ports_proxy(7700, probe=lambda _port: "free", needed=False)
+    assert result.status is SKIP
+    assert result.summary == "Skipped: no daemon in this project needs the proxy."
+    assert result.remedy is None
+
+
+def test_check_ports_proxy_warns_on_foreign_listener_when_not_needed():
+    result = check_ports_proxy(7700, probe=lambda _port: "other", needed=False)
+    assert result.status is WARN
+    assert "another process" in result.summary
+
+
+def test_check_ports_proxy_passes_when_running_even_if_not_needed():
+    result = check_ports_proxy(7700, probe=lambda _port: "agent-circus", needed=False)
+    assert result.status is PASS
+
+
 def test_check_ports_forwarded_passes_when_free(tmp_path):
     config = parse_config(
         {"port_forwards": [{"guest_port": 8000, "host_port": pick_free_port()}]}
@@ -725,7 +743,9 @@ def test_collect_results_full_order_with_config_and_no_msb(tmp_path, monkeypatch
     assert by_id["workspace.worktrees"].status is PASS
     assert by_id["workspace.skill_links"].status is PASS
     assert by_id["ports.forwarded"].status is PASS
-    assert by_id["ports.proxy"].status is not SKIP
+    # No daemon in this project needs the proxy, so the check skips.
+    assert by_id["ports.proxy"].status is SKIP
+    assert "no daemon" in by_id["ports.proxy"].summary
 
 
 def test_collect_results_skips_config_dependent_checks_on_bad_config(

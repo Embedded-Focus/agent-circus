@@ -774,7 +774,11 @@ def collect_results(context: DoctorContext) -> tuple[DoctorResult, ...]:
                 )
             )
         else:
-            results.append(check_ports_proxy(proxy_port))
+            needed = any(
+                daemon.port is not None and daemon.expose
+                for daemon in context.config.daemons
+            )
+            results.append(check_ports_proxy(proxy_port, needed=needed))
     results.extend(_collect_sandbox_results(context))
     return _order_results(results)
 
@@ -1141,17 +1145,23 @@ def probe_proxy_port(port: int) -> str:
 
 
 def check_ports_proxy(
-    port: int, probe: Callable[[int], str] = probe_proxy_port
+    port: int,
+    probe: Callable[[int], str] = probe_proxy_port,
+    *,
+    needed: bool = True,
 ) -> DoctorResult:
     """Check the host port of the central agent-circus proxy.
 
     The agent-circus proxy passing the probe passes the check. Another
     process owning the port warns, because the proxy cannot start.
     A free port also warns, because exposed daemon URLs only work with
-    a running proxy. Doctor never starts the proxy.
+    a running proxy — unless *needed* is false, that is, no daemon in
+    the project exposes a port; the project then needs no proxy and the
+    check is skipped. Doctor never starts the proxy.
 
     :param port: Resolved proxy host port.
     :param probe: Port classifier; overridable for tests.
+    :param needed: Whether any daemon in the project needs the proxy.
     :returns: The ``ports.proxy`` result.
     """
     state = probe(port)
@@ -1169,6 +1179,12 @@ def check_ports_proxy(
             "proxy cannot start.",
             remedy="Stop the other process, or start the proxy on another "
             "port: agent-circus proxy --port <port>.",
+        )
+    if not needed:
+        return DoctorResult(
+            "ports.proxy",
+            DoctorStatus.SKIP,
+            "Skipped: no daemon in this project needs the proxy.",
         )
     return DoctorResult(
         "ports.proxy",
