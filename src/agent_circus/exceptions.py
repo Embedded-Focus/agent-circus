@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 
 class AgentCircusError(Exception):
     """Base class for all agent-circus errors."""
@@ -9,6 +11,43 @@ class AgentCircusError(Exception):
 
 class ConfigurationError(AgentCircusError):
     """Raised when configuration is missing, malformed, or contradictory."""
+
+
+class ProjectWorkspaceConflictError(AgentCircusError):
+    """Raised when a project sandbox belongs to a different workspace.
+
+    agent-circus never adopts a sandbox after its workspace moved: a
+    workspace-scoped command stops before its first side effect when
+    the recorded workspace of the sandbox differs from the current one.
+
+    :ivar project_name: Public name of the project that owns the
+        sandbox.
+    :ivar current_workspace: Workspace the command ran for, or ``None``
+        when unknown.
+    :ivar recorded_workspace: Host workspace recorded in the sandbox's
+        project-root mount, or ``None`` when unknown.
+    """
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        project_name: str,
+        current_workspace: Path | None,
+        recorded_workspace: Path | None,
+    ) -> None:
+        """Initialize the error.
+
+        :param message: Human-readable description with both paths and
+            the ``[project]`` name remedy.
+        :param project_name: Public project name.
+        :param current_workspace: Current workspace path, if known.
+        :param recorded_workspace: Recorded workspace path, if known.
+        """
+        super().__init__(message)
+        self.project_name = project_name
+        self.current_workspace = current_workspace
+        self.recorded_workspace = recorded_workspace
 
 
 class MsbNotFoundError(AgentCircusError):
