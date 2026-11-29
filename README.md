@@ -456,8 +456,8 @@ knows the harness command for every agent it supports (for example
 `'("opencode" "acp")` for OpenCode); these defaults name the harnesses
 that ship in the sandbox image, so the runner returns the exec prefix
 only. API keys do not go into this configuration; agent-circus reads them
-from `env_passthrough` on the host. If you change the mount in
-`[msb.mounts]`, change `rpo/agent-shell-circus-workspace-path` to match it.
+from `env_passthrough` on the host. The workspace guest path is fixed at
+`/workspace` and cannot be remounted elsewhere.
 The runner writes the agent-circus log to `/tmp/agent-circus.log`; see
 [Configuration](#configuration) for logging in ACP mode.
 
@@ -750,6 +750,13 @@ env_passthrough = ["OPENAI_API_KEY", "ANTHROPIC_API_KEY"]
 [msb]
 # binary = "/usr/local/bin/msb"        # default: the bundled msb binary
 
+[msb.mounts]
+"." = "/workspace"                      # required: the guest project root is
+                                        # fixed at /workspace, not a default
+                                        # you can replace; extra mounts get
+                                        # their own entries, for example
+                                        # "/data" = "/data:ro"
+
 [image]
 tag = "docker.io/library/msb-agents:26"
 # dockerfile = "Dockerfile.msb-agents" # default: the bundled Dockerfile
@@ -771,7 +778,9 @@ memory = "4G"
                                         # that survives rm/destroy
 
 [msb.mounts]
-"." = "/workspace"                     # default; more mounts: "/data" = "/data:ro"
+"." = "/workspace"                     # required: the guest project root is
+                                       # fixed at /workspace; more mounts:
+                                       # "/data" = "/data:ro"
 
 [msb.network]
 mode = "public,private"                # default; unrestricted network access

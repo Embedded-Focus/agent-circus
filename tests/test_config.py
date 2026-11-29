@@ -490,7 +490,9 @@ def test_effective_mounts_appends_additional_dirs(tmp_path):
 def test_effective_mounts_rejects_guest_target_collision(tmp_path):
     config = parse_config(
         {
-            "msb": {"mounts": {"/srv/data": "/workspaces/shared-libs"}},
+            "msb": {
+                "mounts": {".": "/workspace", "/srv/data": "/workspaces/shared-libs"}
+            },
             "additional_dirs": [{"path": "/home/user/shared-libs"}],
         }
     )
@@ -861,3 +863,60 @@ def test_merge_layers_does_not_change_inputs():
         "msb": {"binary": "/user/msb", "sandbox": {"memory": "4G", "cpus": 2}}
     }
     assert merged["msb"] is not base["msb"]
+
+
+def test_parse_config_default_workspace_mount_is_accepted():
+    """The default and the explicit canonical destination both parse."""
+    assert parse_config({}).mounts == {".": "/workspace"}
+    assert parse_config({"msb": {"mounts": {".": "/workspace"}}}).mounts == {
+        ".": "/workspace"
+    }
+
+
+@pytest.mark.parametrize(
+    "destination", ["/project", "/src", "/workspace2", "workspace"]
+)
+def test_parse_config_rejects_noncanonical_workspace_mount(destination):
+    with pytest.raises(ConfigurationError, match=r'"\." \(the workspace\) to') as e:
+        parse_config({"msb": {"mounts": {".": destination}}})
+    assert "[msb.mounts]" in str(e.value)
+    assert destination in str(e.value)
+    assert "/workspace" in str(e.value)
+
+
+def test_parse_config_keeps_workspace_mount_options():
+    """Mount options after the destination do not change the target."""
+    config = parse_config({"msb": {"mounts": {".": "/workspace:ro"}}})
+    assert config.mounts == {".": "/workspace:ro"}
+
+
+def test_parse_config_keeps_extra_mounts():
+    """Extra mounts are valid next to the canonical workspace mount."""
+    config = parse_config({"msb": {"mounts": {".": "/workspace", "/data": "/data:ro"}}})
+    assert config.mounts == {".": "/workspace", "/data": "/data:ro"}
+
+
+def test_parse_config_keeps_worktree_mirror_with_default_mount():
+    """The worktree mirror mounts the workspace twice and stays valid."""
+    config = parse_config({"git": {"worktree_mirror": True}})
+    assert config.mounts == {".": "/workspace"}
+    assert config.git_worktree_mirror is True
+
+
+def test_parse_config_rejects_workspace_mount_table_without_dot_entry():
+    """A mounts table without "." cannot create a mountless project root."""
+    with pytest.raises(ConfigurationError, match=r'"\." entry is missing'):
+        parse_config({"msb": {"mounts": {"/data": "/data"}}})
+
+
+def test_load_config_rejects_user_workspace_mount_override(tmp_path):
+    """The merged layers are validated: a user override cannot sneak in."""
+    user_dir = tmp_path / "userconfig"
+    (user_dir / "agent-circus").mkdir(parents=True)
+    (user_dir / "agent-circus" / "config.toml").write_bytes(
+        b'[msb.mounts]\n"." = "/project"\n'
+    )
+    project_dir = tmp_path / "project"
+    project_dir.mkdir()
+    with pytest.raises(ConfigurationError, match="/project"):
+        load_config(project_dir, {"XDG_CONFIG_HOME": str(user_dir)})

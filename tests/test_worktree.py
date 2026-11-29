@@ -90,7 +90,7 @@ def test_effective_mounts_without_mirror_is_unchanged(tmp_path):
 def test_effective_mounts_rejects_mirror_target_collision(tmp_path):
     config = parse_config(
         {
-            "msb": {"mounts": {"/srv/data": str(tmp_path)}},
+            "msb": {"mounts": {".": "/workspace", "/srv/data": str(tmp_path)}},
             "git": {"worktree_mirror": True},
         }
     )

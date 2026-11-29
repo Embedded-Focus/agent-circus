@@ -718,13 +718,23 @@ def volumes(
 def _resolve_invoker(workspace: Path) -> tuple[AgentCircusConfig, MsbInvoker]:
     """Load config for *workspace* and build an msb invoker.
 
+    Configuration errors are surfaced as a clean CLI error here, so
+    every command that loads the configuration reports a rejected
+    setting (for example a noncanonical workspace mount) the same way,
+    before any side effect.
+
     :param workspace: Workspace directory.
     :returns: Tuple of the parsed config and a bound invoker.
-    :raises AgentCircusError: If configuration or binary resolution fails.
+    :raises typer.Exit: With code 1 when configuration or binary
+        resolution fails.
     """
-    config = load_config(workspace)
-    binary = resolve_msb_binary(config.binary)
-    check_version(binary)
+    try:
+        config = load_config(workspace)
+        binary = resolve_msb_binary(config.binary)
+        check_version(binary)
+    except AgentCircusError as e:
+        typer.echo(f"Error: {e}", err=True)
+        raise typer.Exit(code=1) from e
     return config, MsbInvoker(binary)
 
 

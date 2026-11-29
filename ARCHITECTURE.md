@@ -91,7 +91,9 @@ flowchart LR
   sandbox belongs to agent-circus only when its name is valid and it
   has exactly one bind mount at `/workspace`; the mount's host side is
   the recorded workspace that every workspace-scoped command verifies
-  (`projects.py` owns this rule).
+  (`projects.py` owns this rule). Configuration parsing rejects any
+  `[msb.mounts]` `"."` destination other than `/workspace`, so an
+  unusable sandbox cannot be created.
 - **The guest runs as root.** Guest paths for user config are under
   `/root` (e.g. `/root/.claude`, `/root/.ssh`).
 - **msb is driven only through its CLI.** Every msb call goes through

@@ -1990,6 +1990,42 @@ def _reject_unknown_keys(
         raise ConfigurationError(f"{label} has unknown key(s): {', '.join(unknown)}")
 
 
+def _require_canonical_workspace_mount(mounts: dict[str, str]) -> None:
+    """Require the ``[msb.mounts]`` ``"."`` entry to target ``/workspace``.
+
+    The project identity mount is fixed: the ownership classifier
+    (:mod:`agent_circus.projects`) recognizes a project sandbox by its
+    bind mount at ``/workspace``, and the guest tooling expects the
+    workspace there. A custom destination would let ``up`` create a
+    sandbox that every later command rejects as foreign, so the invalid
+    state is rejected here, during configuration parsing, before any
+    sandbox is created or changed. Extra mounts (``"/data" = "/data"``)
+    and the git worktree mirror are unaffected: the mirror mounts the
+    workspace a second time and does not replace the canonical mount.
+
+    :param mounts: Parsed ``[msb.mounts]`` table.
+    :raises ConfigurationError: If no ``"."`` entry exists, or its
+        guest destination (before mount options) is not
+        :data:`DEFAULT_WORKDIR`.
+    """
+    guest = mounts.get(".")
+    if guest is None:
+        raise ConfigurationError(
+            '[msb.mounts] must map "." (the workspace) to '
+            f"{DEFAULT_WORKDIR}; the "
+            '"." entry is missing, so the project root would not be '
+            "mounted at the canonical guest path"
+        )
+    destination = guest.split(":", 1)[0]
+    if destination != DEFAULT_WORKDIR:
+        raise ConfigurationError(
+            f'[msb.mounts] must map "." (the workspace) to '
+            f"{DEFAULT_WORKDIR}, not {destination!r}. The guest project "
+            "root is fixed, not a default you can replace; mount extra "
+            "directories with their own entries instead"
+        )
+
+
 def _parse_string_dict(raw: Any, label: str) -> dict[str, str]:
     """Parse a ``KEY = "value"`` table into a plain string dict.
 
@@ -2105,6 +2141,10 @@ def parse_config(config: dict[str, Any]) -> AgentCircusConfig:
     binary = msb_raw.get("binary")
     if binary is not None and not isinstance(binary, str):
         raise ConfigurationError("msb.binary must be a string")
+    mounts = _parse_string_dict(msb_raw.get("mounts"), "msb.mounts") or dict(
+        DEFAULT_MOUNTS
+    )
+    _require_canonical_workspace_mount(mounts)
     level, log_file = _parse_logging(config.get("logging"))
     git = _parse_git(config.get("git"))
     return AgentCircusConfig(
@@ -2116,9 +2156,7 @@ def parse_config(config: dict[str, Any]) -> AgentCircusConfig:
         skills=_parse_skills(config.get("skills")),
         agent=_parse_agent(config.get("agent")),
         tracing=_parse_tracing(config.get("tracing")),
-        mounts=(
-            _parse_string_dict(msb_raw.get("mounts"), "msb.mounts") or DEFAULT_MOUNTS
-        ),
+        mounts=mounts,
         additional_dirs=_parse_additional_dirs(config.get("additional_dirs")),
         port_forwards=_parse_port_forwards(config.get("port_forwards")),
         daemons=_parse_daemons(config.get("daemons")),

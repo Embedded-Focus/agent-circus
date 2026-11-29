@@ -1004,7 +1004,8 @@ def test_up_reports_mount_collision_as_clean_error(tmp_path, fake_msb):
     config_dir = tmp_path / ".agent-circus"
     config_dir.mkdir()
     (config_dir / "config.toml").write_bytes(
-        b'[msb.mounts]\n"/srv/data" = "/workspaces/shared-libs"\n'
+        b'[msb.mounts]\n"." = "/workspace"\n'
+        b'"/srv/data" = "/workspaces/shared-libs"\n'
         b'[[additional_dirs]]\npath = "/home/user/shared-libs"\n'
     )
     result = runner.invoke(app, ["up", "--workspace", str(tmp_path)])
@@ -2240,3 +2241,41 @@ def test_router_install_failure_does_not_abort_up(tmp_path, fake_msb):
     assert [
         c for c in fake_msb["calls"] if c[0] == "exec" and "CIRCUS_DAEMON_ENV_" in c[-1]
     ]
+
+
+def test_up_rejects_noncanonical_workspace_mount_before_any_side_effect(
+    tmp_path, fake_msb
+):
+    """`"." = "/project"` fails at config load, before any VM operation."""
+    config_dir = tmp_path / ".agent-circus"
+    config_dir.mkdir()
+    (config_dir / "config.toml").write_bytes(b'[msb.mounts]\n"." = "/project"\n')
+    result = runner.invoke(app, ["up", "--workspace", str(tmp_path)])
+    assert result.exit_code == 1
+    assert "[msb.mounts]" in result.output
+    assert "/project" in result.output
+    assert "/workspace" in result.output
+    # No sandbox creation, state change, guest command, or file copy ran.
+    assert not [
+        c
+        for c in fake_msb.get("calls", [])
+        if c[0] in ("run", "start", "exec", "copy", "remove")
+    ]
+
+
+def test_up_accepts_extra_mounts_next_to_workspace_mount(tmp_path, fake_msb):
+    """An extra mount alongside the canonical workspace mount boots."""
+    config_dir = tmp_path / ".agent-circus"
+    config_dir.mkdir()
+    (config_dir / "config.toml").write_bytes(
+        b'[msb.mounts]\n"." = "/workspace"\n"/data" = "/data:ro"\n'
+    )
+    result = runner.invoke(app, ["up", "--workspace", str(tmp_path)])
+    assert result.exit_code == 0
+    run_calls = [c for c in fake_msb["calls"] if c[0] == "run"]
+    assert len(run_calls) == 1
+    volume_flags = [
+        run_calls[0][i + 1] for i, a in enumerate(run_calls[0]) if a == "--volume"
+    ]
+    assert f"{tmp_path}:/workspace" in volume_flags
+    assert "/data:/data:ro" in volume_flags
