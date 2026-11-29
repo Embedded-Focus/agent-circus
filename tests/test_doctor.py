@@ -51,6 +51,22 @@ FAIL = DoctorStatus.FAIL
 SKIP = DoctorStatus.SKIP
 
 
+@pytest.fixture(autouse=True)
+def free_proxy_port(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep doctor's proxy probe away from the host's real port 7700.
+
+    ``collect_results()`` probes the resolved proxy port for real. On a
+    host where the agent-circus proxy or another process uses 7700, the
+    result would flip and break the tests. ``resolve_proxy_port()``
+    reads ``AGENT_CIRCUS_PROXY_PORT``, so pointing it at a free port
+    makes the probe deterministic.
+
+    :param monkeypatch: Pytest environment patch helper.
+    :returns: None.
+    """
+    monkeypatch.setenv("AGENT_CIRCUS_PROXY_PORT", str(pick_free_port()))
+
+
 def field(result: DoctorResult, name: str) -> str:
     """Return a string field of a result, asserting that it is present.
 
@@ -765,6 +781,8 @@ def test_collect_results_skips_proxy_for_unexposed_daemon(tmp_path, monkeypatch)
     results = collect_results(context)
     by_id = {r.check_id: r for r in results}
     assert by_id["ports.proxy"].status is SKIP
+    # The skip reason tells this apart from an invalid configuration.
+    assert "no daemon" in by_id["ports.proxy"].summary
 
 
 def test_collect_results_warns_proxy_for_exposed_daemon(tmp_path, monkeypatch):
