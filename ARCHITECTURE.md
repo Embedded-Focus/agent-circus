@@ -84,9 +84,14 @@ flowchart LR
 
 ### 4.1 Concepts
 
-- **One sandbox per workspace**, named `agents-<sanitized project dir>`
-  (`config.sandbox_name_for_workspace`). All harnesses run in it; the
-  harness is chosen per `exec` (`[agent] command`, default `pi`).
+- **One project per workspace, one sandbox per project.** The project
+  name (`[project] name` or the sanitized workspace directory name) is
+  the public identifier; the internal sandbox name is
+  `agents-<project name>` (`projects.resolve_project_identity`). A
+  sandbox belongs to agent-circus only when its name is valid and it
+  has exactly one bind mount at `/workspace`; the mount's host side is
+  the recorded workspace that every workspace-scoped command verifies
+  (`projects.py` owns this rule).
 - **The guest runs as root.** Guest paths for user config are under
   `/root` (e.g. `/root/.claude`, `/root/.ssh`).
 - **msb is driven only through its CLI.** Every msb call goes through

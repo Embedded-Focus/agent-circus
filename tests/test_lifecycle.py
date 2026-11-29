@@ -1151,6 +1151,25 @@ def test_up_creates_sandbox_when_none_exists(tmp_path, fake_msb):
     assert [c[0] for c in fake_msb["calls"] if c[0] == "run"] == ["run"]
 
 
+def test_explicit_project_name_uses_named_sandbox(tmp_path, fake_msb):
+    """A second workspace with its own [project] name succeeds.
+
+    Two directories named alike conflict by default; setting
+    ``project.name = "personal-learning"`` points this workspace at its
+    own sandbox ``agents-personal-learning``.
+    """
+    config_dir = tmp_path / ".agent-circus"
+    config_dir.mkdir()
+    (config_dir / "config.toml").write_bytes(b'[project]\nname = "personal-learning"\n')
+    fake_msb["list_output"] = json.dumps(
+        [{"name": "agents-personal-learning", "status": "Running"}]
+    )
+    result = runner.invoke(app, ["up", "--workspace", str(tmp_path)])
+    assert result.exit_code == 0
+    # The running sandbox of the named project is reused, not re-created.
+    assert not [c for c in fake_msb["calls"] if c[0] == "run"]
+
+
 def test_up_boots_without_init_when_none(tmp_path, fake_msb):
     config_dir = tmp_path / ".agent-circus"
     config_dir.mkdir()

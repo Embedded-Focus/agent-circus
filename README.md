@@ -161,10 +161,30 @@ uvx agent-circus@2.0.0rc1 version
 
 ## How It Works
 
-agent-circus manages one sandbox per workspace. The sandbox name is
-`agents-<project>`, where `<project>` is the name of your project directory.
-All agent harnesses run in this one sandbox. You select the harness per
-command, not per sandbox.
+agent-circus manages one project per workspace, and one project maps to
+one sandbox. The project name is the public identifier: you type it in
+commands such as `agent-circus rm -f <project>`. By default the project
+name is the name of your workspace directory, sanitized to lowercase
+letters, digits, and hyphens. You can set an explicit name in the
+configuration:
+
+``` toml
+[project]
+name = "personal-learning"
+```
+
+An explicit name must already be canonical: lowercase letters, digits,
+and hyphens, no leading or trailing hyphen, at most 56 characters. It is
+not sanitized; an invalid name is rejected with an error.
+
+The internal sandbox name is `agents-<project>`. Microsandbox uses this
+name; you normally never type it. The `agents-` prefix is reserved for
+agent-circus, so a name like `agents-stempelwerk` is rejected as a
+project name. Two workspaces with the same directory name (for example
+two checkouts named `learning`) must set different `[project]` names;
+otherwise the second workspace cannot operate on the first workspace's
+sandbox. All agent harnesses run in the one sandbox of the project. You
+select the harness per command, not per sandbox.
 
 The lifecycle has three steps:
 
@@ -217,33 +237,39 @@ agent-circus import msb-agents.tar
 
 ## Lifecycle
 
-All commands work from your project directory and address the sandbox
-`agents-<project>` of that workspace. The commands are:
+All commands work from your project directory and address the project of
+that workspace. agent-circus verifies that the project sandbox was
+created for the current workspace before it changes anything: a moved
+workspace, or a second workspace with the same project name, is reported
+as a conflict instead of being adopted. The commands are:
 
 | Command | Effect |
 | --- | --- |
 | `agent-circus up` | Boot the sandbox, or reuse the running one. |
-| `agent-circus ps` | Show sandbox status for this workspace. |
+| `agent-circus ps` | Show project status for this workspace. |
 | `agent-circus volumes` | List Microsandbox volumes (persistent docker volumes included). |
 | `agent-circus exec ...` | Run a command or an ACP session in the sandbox. |
 | `agent-circus stop` | Stop the sandbox. Guest state persists. |
 | `agent-circus start` | Start the sandbox again and verify the Docker engine. |
-| `agent-circus rm -f` | Remove the sandbox and its guest state. |
-| `agent-circus destroy` | Remove the sandbox with a confirmation prompt. |
-| `agent-circus doctor` | Check the workspace, configuration, and sandbox health. Read-only. |
+| `agent-circus rm -f <project>` | Remove a project by name, host-wide, from any directory. |
+| `agent-circus rm -f` | Remove this workspace's project after an ownership check. |
+| `agent-circus destroy` | Remove this workspace's project with a confirmation prompt. |
+| `agent-circus doctor` | Check the workspace, configuration, and project health. Read-only. |
 
 `up` never replaces an existing sandbox. Guest state survives every `up`.
 Your workspace files come from the host and stay on the host, so `rm` and
 `destroy` do not touch them. To reclaim the space of cached images, run
 `msb image prune`.
 
-`ps` prints a `docker compose ps`-style table (`NAME`, `ID`, `CREATED`,
-`STATUS`, `PORTS`) with relative creation ages. The `PORTS` column shows
-the persisted port forwards in `podman ps` style (for example
+`ps` prints a `docker compose ps`-style table (`PROJECT`, `ID`,
+`CREATED`, `STATUS`, `PORTS`) with relative creation ages. The `PROJECT`
+column shows the public project name. The `PORTS` column shows the
+persisted port forwards in `podman ps` style (for example
 `127.0.0.1:8000->8000/tcp`), comma-joined, and stays empty when the
-sandbox publishes no ports. `ps --all` lists every sandbox
-that msb knows about, not only the sandbox of this workspace.
-`ps --running` lists only running sandboxes.
+sandbox publishes no ports. `ps --all` lists every valid agent-circus
+project on this host. Plain Microsandbox VMs, and prefixed VMs without a
+valid project-root mount, are never listed. `ps --running` lists only
+running projects.
 
 `agent-circus stop` shuts the sandbox down cleanly: it asks the s6 init
 inside the sandbox to stop all services in order, and waits up to
@@ -253,13 +279,16 @@ stopped. Only then does it force the stop. **Do not use `msb stop` or
 (status `draining`), because the init is PID 1 and msb does not reach
 it. If that happened to you, run
 `msb exec agents-<project> -- kill -TERM 1` or
-`msb stop --force agents-<project>`.
+`msb stop --force agents-<project>` (these are Microsandbox diagnostics
+with the internal sandbox name).
 
-For scripts, `ps --format json` prints a JSON array with `name`, `id`,
-`status`, `created_at`, `updated_at` and a typed `ports` array (objects
-of `host`, `host_port`, `guest_port`, `protocol`) per sandbox, and
-`ps --quiet` prints sandbox names only. Both stay silent when no
-sandbox matches.
+For scripts, `ps --format json` prints a JSON array per project with
+`project` (the public name), `sandbox_name` (the internal msb name),
+`workspace` (the recorded host workspace), `status`, `id`, `created_at`,
+`updated_at`, and a typed `ports` array (objects of `host`, `host_port`,
+`guest_port`, `protocol`). `ps --quiet` prints project names only, one
+per line; the output of `ps --all --quiet` feeds `rm -f` without name
+translation. Both stay silent when no project matches.
 
 ## Running Agents
 
@@ -500,10 +529,11 @@ project value wins; arrays (for example `[[daemons]]` or
 `env_passthrough`) are replaced as a whole by the project value.
 
 agent-circus applies its own `[msb]` table, plus the top-level tables
-`[image]`, `[agent]`, `[tracing]`, `[skills]`, `[[daemons]]`, `[hooks]`,
-`[env]`, `logging`, `env_passthrough`, `additional_dirs`, `git`, `ssh`,
-`hosts`, and `port_forwards`. Known 1.x keys log a warning; any other
-unknown key stops the command with an error.
+`[project]`, `[image]`, `[agent]`, `[tracing]`, `[skills]`,
+`[[daemons]]`, `[hooks]`, `[env]`, `logging`, `env_passthrough`,
+`additional_dirs`, `git`, `ssh`, `hosts`, and `port_forwards`. Known 1.x
+keys log a warning; any other unknown key stops the command with an
+error.
 
 agent-circus logs to stderr. Set the level and an optional log file either on
 the command line or in the config; the command line wins.
@@ -705,6 +735,13 @@ name = "other-project"
 
 ``` toml
 env_passthrough = ["OPENAI_API_KEY", "ANTHROPIC_API_KEY"]
+
+[project]
+# name = "personal-learning"           # default: the sanitized workspace
+                                        # directory name; must already be
+                                        # canonical (lowercase letters,
+                                        # digits, hyphens, at most 56
+                                        # characters); see "How It Works"
 
 [env]                                  # non-secret variables; see
                                        # "Environment Variables"
@@ -1385,7 +1422,8 @@ the browser back button returns to the list.
 
 The page shows, refreshed every few seconds:
 
-- every msb sandbox: state, age, workspace path and published ports;
+- every agent-circus project: state, age, workspace path and published
+  ports (plain Microsandbox VMs are not listed);
 - every daemon in every running sandbox: s6 state, uptime, port, whether
   the port answers, and a clickable proxy URL;
 - every connection through the proxy: active ones, recent ones (the
