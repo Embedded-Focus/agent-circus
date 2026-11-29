@@ -14,6 +14,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from .config import ROUTER_GUEST_PORT
+
 #: Seconds per minute/hour/day, kept as floats for duration arithmetic.
 _SECONDS_PER_HOUR = 3600.0
 _SECONDS_PER_DAY = 86400.0
@@ -110,19 +112,32 @@ def format_port_entry(host: str, host_port: int, guest_port: int, protocol: str)
     return f"{host}:{host_port}->{guest_port}/{protocol}"
 
 
+def is_internal_port(guest_port: int, protocol: str) -> bool:
+    """Report whether a port mapping is agent-circus internal plumbing.
+
+    The only internal mapping today is the TCP forward to the guest
+    router port that agent-circus adds for the proxy at sandbox
+    creation. It carries no user meaning, so the table hides it.
+
+    :param guest_port: Port inside the sandbox.
+    :param protocol: ``"tcp"`` or ``"udp"``.
+    :returns: ``True`` for an internal mapping.
+    """
+    return guest_port == ROUTER_GUEST_PORT and protocol == "tcp"
+
+
 def format_project_table(
     projects: list[ProjectStatus], *, now: float | None = None
 ) -> str:
     """Format project entries as a ``docker compose ps``-style table.
 
-    Columns are ``PROJECT``, ``ID``, ``CREATED``, ``STATUS``, ``PORTS``
-    (podman places ``PORTS`` right before ``NAMES``; this table already
-    leads with the public identity, so the slot after ``STATUS``
-    matches). The ID is truncated to 12 characters like ``docker ps``
-    does. Cells are padded to the column width and separated by two
-    spaces; trailing padding is trimmed. Port mappings render
-    podman-style and are comma-joined; a project without published
-    ports gets an empty cell.
+    Columns are ``PROJECT``, ``CREATED``, ``STATUS``, ``PORTS``. The
+    internal sandbox name and the msb sandbox ID (which msb 0.8.x does
+    not report) stay out of the table; JSON output carries them. Cells
+    are padded to the column width and separated by two spaces;
+    trailing padding is trimmed. Port mappings render podman-style and
+    are comma-joined, without the internal router forward; a project
+    without user-visible ports gets an empty cell.
 
     :param projects: Entries to format.
     :param now: Reference time for the relative ages; defaults to the
@@ -131,16 +146,19 @@ def format_project_table(
     """
     if now is None:
         now = time.time()
-    header = ("PROJECT", "ID", "CREATED", "STATUS", "PORTS")
-    rows: list[tuple[str, str, str, str, str]] = []
+    header = ("PROJECT", "CREATED", "STATUS", "PORTS")
+    rows: list[tuple[str, str, str, str]] = []
     for project in projects:
         rows.append(
             (
                 project.project_name,
-                project.id[:12] if project.id else _PLACEHOLDER,
                 format_created(project.created_at, now=now),
                 project.status or _PLACEHOLDER,
-                ", ".join(format_port_entry(*port) for port in project.ports),
+                ", ".join(
+                    format_port_entry(*port)
+                    for port in project.ports
+                    if not is_internal_port(port[2], port[3])
+                ),
             )
         )
     widths = [
@@ -163,7 +181,8 @@ def format_project_json(projects: list[ProjectStatus]) -> str:
     distinct keys, plus ``workspace``, ``status``, ``created_at``,
     ``updated_at`` and ``ports``, with ``null`` for values msb did not
     report and an empty ``ports`` array when no port mappings are
-    known.
+    known. Each port object carries ``internal``: ``true`` for the
+    internal router forward that the table hides, ``false`` otherwise.
 
     :param projects: Entries to format.
     :returns: JSON document (2-space indent) without a trailing newline.
@@ -185,6 +204,7 @@ def format_project_json(projects: list[ProjectStatus]) -> str:
                     "host_port": host_port,
                     "guest_port": guest_port,
                     "protocol": protocol,
+                    "internal": is_internal_port(guest_port, protocol),
                 }
                 for host, host_port, guest_port, protocol in project.ports
             ],

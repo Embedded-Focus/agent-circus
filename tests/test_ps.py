@@ -132,7 +132,8 @@ def test_ps_reports_workspace_project(tmp_path, fake_msb):
     assert result.output.startswith("PROJECT")
     assert name.removeprefix("agents-") in result.output
     assert "Running" in result.output
-    assert "deadbeef" in result.output
+    # The table has no ID column; the ID stays in the JSON output.
+    assert "deadbeef" not in result.output
     assert "agents-other-project" not in result.output
 
 
@@ -219,7 +220,7 @@ def test_ps_all_warns_and_excludes_on_inspection_failure(tmp_path, fake_msb):
     # Fail closed: a warning names the failed inspection and the table
     # keeps only the header row.
     assert "Warning: excluding sandbox agents-broken" in result.output
-    assert result.output.rstrip().endswith("PROJECT  ID  CREATED  STATUS  PORTS")
+    assert result.output.rstrip().endswith("PROJECT  CREATED  STATUS  PORTS")
 
 
 def test_ps_running_filter_passes_flag(tmp_path, fake_msb):
@@ -317,6 +318,53 @@ def make_status(**overrides: object) -> ProjectStatus:
     return ProjectStatus(**fields)
 
 
+def test_format_project_table_hides_router_port():
+    """The internal router forward (guest 7780/tcp) stays out of the table."""
+    from agent_circus.ps import format_project_table
+
+    table = format_project_table(
+        [
+            make_status(
+                ports=(
+                    ("127.0.0.1", 40177, 7780, "tcp"),
+                    ("127.0.0.1", 8000, 8000, "tcp"),
+                )
+            )
+        ],
+        now=100,
+    )
+    assert "127.0.0.1:8000->8000/tcp" in table
+    assert "7780" not in table
+
+
+def test_format_project_json_marks_router_port_internal():
+    """JSON keeps the router forward and marks it internal."""
+    from agent_circus.ps import format_project_json
+
+    entries = json.loads(
+        format_project_json(
+            [
+                make_status(
+                    ports=(
+                        ("127.0.0.1", 40177, 7780, "tcp"),
+                        ("127.0.0.1", 8000, 8000, "tcp"),
+                    )
+                )
+            ]
+        )
+    )
+    ports = {p["guest_port"]: p for p in entries[0]["ports"]}
+    assert ports[7780]["internal"] is True
+    assert ports[8000]["internal"] is False
+
+
+def test_format_project_table_has_no_id_column():
+    from agent_circus.ps import format_project_table
+
+    header = format_project_table([make_status()], now=100).splitlines()[0]
+    assert header.split() == ["PROJECT", "CREATED", "STATUS", "PORTS"]
+
+
 def test_format_project_table_renders_ports_podman_style():
     from agent_circus.ps import format_project_table
 
@@ -325,7 +373,7 @@ def test_format_project_table_renders_ports_podman_style():
         now=100,
     )
     lines = table.splitlines()
-    assert lines[0].split() == ["PROJECT", "ID", "CREATED", "STATUS", "PORTS"]
+    assert lines[0].split() == ["PROJECT", "CREATED", "STATUS", "PORTS"]
     # Multiple ports are comma-joined; the project without ports keeps
     # an empty cell (podman parity, not the '-' placeholder).
     assert "127.0.0.1:8000->8000/tcp, 0.0.0.0:5353->53/udp" in lines[1]
@@ -414,7 +462,13 @@ def test_ps_json_includes_typed_ports(tmp_path, fake_msb):
     assert result.exit_code == 0
     entries = json.loads(result.output)
     assert entries[0]["ports"] == [
-        {"host": "0.0.0.0", "host_port": 5353, "guest_port": 53, "protocol": "udp"}
+        {
+            "host": "0.0.0.0",
+            "host_port": 5353,
+            "guest_port": 53,
+            "protocol": "udp",
+            "internal": False,
+        }
     ]
 
 
@@ -483,13 +537,13 @@ def test_ps_empty_workspace_shows_header_only(tmp_path, fake_msb):
     result = runner.invoke(app, ["ps", "--workspace", str(tmp_path)])
     assert result.exit_code == 0
     assert result.output.startswith("PROJECT")
-    assert result.output.strip() == "PROJECT  ID  CREATED  STATUS  PORTS"
+    assert result.output.strip() == "PROJECT  CREATED  STATUS  PORTS"
 
 
 def test_ps_all_empty_shows_header_only(tmp_path, fake_msb):
     result = runner.invoke(app, ["ps", "--workspace", str(tmp_path), "--all"])
     assert result.exit_code == 0
-    assert result.output.strip() == "PROJECT  ID  CREATED  STATUS  PORTS"
+    assert result.output.strip() == "PROJECT  CREATED  STATUS  PORTS"
 
 
 def test_human_duration_wording_matches_docker():
@@ -528,10 +582,10 @@ def test_format_project_table_is_column_aligned():
         now=160,
     )
     lines = table.splitlines()
-    assert lines[0].split() == ["PROJECT", "ID", "CREATED", "STATUS", "PORTS"]
-    # Columns align across rows and the ID is truncated like docker ps does.
-    assert lines[2].startswith("much-longer-name  deadbeefdead")
-    assert lines[1].split() == ["a", "-", "-", "Running"]
+    assert lines[0].split() == ["PROJECT", "CREATED", "STATUS", "PORTS"]
+    # Columns align across rows; the ID is not shown in the table.
+    assert lines[1].split() == ["a", "-", "Running"]
+    assert "deadbeef" not in table
 
 
 def test_ps_fails_on_msb_error(tmp_path, monkeypatch):
