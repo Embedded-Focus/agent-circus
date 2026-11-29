@@ -116,8 +116,8 @@ _LOOPBACK_NAMES = {"localhost", "127.0.0.1", "[::1]", "::1"}
 _DAEMON_NAME = re.compile(r"^[a-z0-9][a-z0-9-]{0,39}$")
 
 #: Valid sandbox names for the ?sandbox= scope (agent-circus names are
-#: lower-case DNS-like labels; other msb sandboxes are rare and only
-#: get the overview).
+#: lower-case DNS-like labels; the collector only reports agent-circus
+#: projects).
 _SANDBOX_NAME = re.compile(r"^[a-z0-9][a-z0-9_.-]{0,127}$")
 
 

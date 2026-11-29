@@ -170,7 +170,7 @@
     return !!(data && data.proxy && data.proxy.shell && data.proxy.shell.enabled);
   }
 
-  /** Shell link for a running managed sandbox (or a disabled button). */
+  /** Shell link for a running project sandbox (or a disabled button). */
   function shellButton(sandboxName, data) {
     if (!shellEnabled(data)) return null;
     if (!hasShellToken()) {
@@ -231,12 +231,10 @@
       state.tab = localStorage.getItem(STORAGE_PREFIX + "tab") || state.tab;
       state.theme = localStorage.getItem(STORAGE_PREFIX + "theme") || state.theme;
       var stopped = localStorage.getItem(STORAGE_PREFIX + "show-stopped");
-      var other = localStorage.getItem(STORAGE_PREFIX + "show-other");
       var filter = localStorage.getItem(STORAGE_PREFIX + "filter");
       var paused = localStorage.getItem(STORAGE_PREFIX + "paused");
       var layout = localStorage.getItem(STORAGE_PREFIX + "layout");
       if (stopped !== null) el("show-stopped").checked = stopped === "1";
-      if (other !== null) el("show-other").checked = other === "1";
       if (filter !== null) el("filter").value = filter;
       if (paused !== null) state.paused = paused === "1";
       if (layout === "cards" || layout === "list") state.layout = layout;
@@ -582,19 +580,17 @@
   }
 
   function renderKpis(data) {
+    // The collector only sends valid agent-circus projects.
     var sandboxes = data.sandboxes || [];
-    var managed = sandboxes.filter(function (s) {
-      return s.managed;
-    });
-    var running = managed.filter(function (s) {
+    var running = sandboxes.filter(function (s) {
       return s.running;
     });
-    var stopped = managed.length - running.length;
+    var stopped = sandboxes.length - running.length;
 
     var ks = el("kpi-sandboxes");
     ks.replaceChildren(
       make("div", "kpi-label", "Sandboxes"),
-      make("div", "kpi-value", running.length + " / " + managed.length),
+      make("div", "kpi-value", running.length + " / " + sandboxes.length),
       make(
         "div",
         "kpi-sub",
@@ -1031,13 +1027,13 @@
   function renderSandboxes(data, now) {
     var filter = el("filter").value.trim();
     var showStopped = el("show-stopped").checked;
-    var showOther = el("show-other").checked;
     var activeByRoute = {};
     ((data.traffic || {}).routes || []).forEach(function (r) {
       activeByRoute[r.sandbox + "/" + r.daemon] = r.active;
     });
+    // The collector already filters to valid agent-circus projects;
+    // only the stopped and text filters remain here.
     var visible = (data.sandboxes || []).filter(function (s) {
-      if (!showOther && !s.managed) return false;
       if (!s.running && !showStopped) return false;
       return matchesFilter(s, filter);
     });
@@ -1425,12 +1421,6 @@
       );
     }
     pairs.push(...metaPair("Router", routerCell));
-    pairs.push(
-      ...metaPair(
-        "Kind",
-        make("span", null, sandbox.managed ? "agent-circus sandbox" : "other msb sandbox")
-      )
-    );
     if (shellEnabled(data)) {
       var sessions = ((data.proxy || {}).shell || {}).sessions || [];
       var mine = sessions.filter(function (s) {
@@ -1454,7 +1444,7 @@
         )
       );
       pairs.push(...metaPair("Shells", shellCell));
-    } else if (sandbox.managed && sandbox.running) {
+    } else if (sandbox.running) {
       var off = make("span");
       off.append(
         make("span", null, "Browser shell is off. Restart the proxy with: ")
@@ -1775,11 +1765,6 @@
     store("show-stopped", el("show-stopped").checked ? "1" : "0");
     if (state.data) renderSandboxes(state.data, Date.now() / 1000);
   });
-  el("show-other").addEventListener("change", function () {
-    store("show-other", el("show-other").checked ? "1" : "0");
-    if (state.data) renderSandboxes(state.data, Date.now() / 1000);
-  });
-
   // ---- layout switch --------------------------------------------------------
 
   function renderLayoutSwitch() {

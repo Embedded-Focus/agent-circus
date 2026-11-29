@@ -36,7 +36,6 @@ REQUIRED_IDS = [
     "kpi-traffic",
     "filter",
     "show-stopped",
-    "show-other",
     "sandboxes",
     "conn-tabs",
     "connections",
@@ -180,6 +179,24 @@ def test_index_contains_required_ids():
     index = _index()
     for required in REQUIRED_IDS:
         assert f'id="{required}"' in index, f"missing #{required}"
+
+
+def test_index_has_no_foreign_vm_control():
+    """The foreign-VM checkbox and its label are removed everywhere."""
+    index = _index()
+    assert "show-other" not in index
+    assert "other msb sandbox" not in index.lower()
+
+
+def test_dashboard_js_has_no_foreign_vm_filter_or_label():
+    """No filter branch or detail label can reveal foreign VMs."""
+    js = _js()
+    assert "show-other" not in js
+    assert "showOther" not in js
+    assert "other msb sandbox" not in js.lower()
+    # The collector is the only gate; the browser never re-filters by a
+    # managed flag.
+    assert ".managed" not in js
 
 
 def test_dashboard_js_routes_by_hash():

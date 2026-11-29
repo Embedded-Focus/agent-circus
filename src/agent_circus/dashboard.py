@@ -31,7 +31,7 @@ from .config import (
 from .daemons import parse_status_output
 from .dashboard_history import ResourceHistory
 from .exceptions import ConfigurationError, MsbCommandError
-from .projects import CANONICAL_GUEST_PROJECT_ROOT, project_name_from_sandbox_name
+from .projects import classify_project_sandbox, project_root_mount_sources
 from .sandbox import (
     DOCKER_DATA_GUEST_PATH,
     SandboxInfo,
@@ -206,14 +206,13 @@ class InspectFacts:
     :ivar ports: Published ports as ``(host, host_port, guest_port,
         protocol)`` tuples in msb's order.
     :ivar workspace: Host path of the workspace bind mount, or ``None``.
-    :ivar project_root_mounts: Host paths of every bind mount at the
-        canonical guest project root. A valid agent-circus project has
-        exactly one; more than one makes the sandbox unclassifiable.
+    :ivar binds: All ``(host path, guest path)`` bind mounts, the input
+        of the shared project classifier.
     """
 
     ports: tuple[tuple[str, int, int, str], ...]
     workspace: str | None
-    project_root_mounts: tuple[str, ...] = ()
+    binds: tuple[tuple[str, str], ...] = ()
 
 
 def inspect_facts(output: str) -> InspectFacts:
@@ -227,18 +226,12 @@ def inspect_facts(output: str) -> InspectFacts:
     :raises ConfigurationError: If the output cannot be parsed.
     """
     ports = parse_inspect_ports_ordered(output)
-    workspace: str | None = None
-    project_root_mounts: list[str] = []
-    for host_path, guest_path in parse_inspect_bind_mounts(output):
-        if guest_path.split(":", 1)[0].rstrip("/") == CANONICAL_GUEST_PROJECT_ROOT:
-            project_root_mounts.append(host_path)
-            workspace = host_path
-            break
-    return InspectFacts(
-        ports=tuple(ports),
-        workspace=workspace,
-        project_root_mounts=tuple(project_root_mounts),
-    )
+    binds = parse_inspect_bind_mounts(output)
+    # The shared helper owns the canonical-root comparison; its first
+    # source is the recorded workspace of the sandbox.
+    sources = project_root_mount_sources(binds)
+    workspace = sources[0] if sources else None
+    return InspectFacts(ports=tuple(ports), workspace=workspace, binds=tuple(binds))
 
 
 def build_daemon_views(
@@ -465,13 +458,11 @@ def build_sandbox_view(
     :returns: The sandbox view dict with ``hints`` and ``resources`` keys.
     """
     running = (info.status or "").lower() == "running"
-    # Managed means a valid agent-circus project: canonical name behind
-    # the reserved prefix plus exactly one project-root mount (the
-    # shared ownership rule; the prefix alone is not enough).
-    managed = (
-        facts is not None
-        and len(facts.project_root_mounts) == 1
-        and project_name_from_sandbox_name(info.name) is not None
+    # Managed means a valid agent-circus project by the shared ownership
+    # rule (canonical name plus exactly one project-root mount); the
+    # classifier decides, the dashboard never guesses from the prefix.
+    managed = facts is not None and (
+        classify_project_sandbox(info.name, list(facts.binds)) is not None
     )
     ports = list(facts.ports) if facts is not None else []
     if running:
@@ -681,9 +672,12 @@ class DashboardCollector:
             )
             for info, router in zip(infos, routers)
         ]
+        # Foreign VMs never reach the response, the resource history,
+        # or the traffic presentation: the shared classifier decided
+        # per sandbox, so a plain or malformed VM is absent everywhere.
+        views = [view for view in views if view["managed"]]
         views.sort(
             key=lambda v: (
-                not v["managed"],
                 not v["running"],
                 v["name"],
             )

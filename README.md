@@ -1415,17 +1415,18 @@ agent-circus dashboard --no-browser  # only print the URL
 agent-circus dashboard --here        # open this workspace's sandbox detail view
 ```
 
-The overview shows the sandboxes as a **list** (one row per sandbox:
+The overview shows the projects as a **list** (one row per project:
 state, daemon counts, problem icons, active connections, a small
 traffic sparkline and the age). A click anywhere on a row opens the
-sandbox's detail view. A **List | Cards** switch brings back the card
-layout; the choice is remembered. The filter input and the two
-checkboxes (`show stopped`, `show other msb sandboxes`) work in both
-layouts.
+project's detail view. A **List | Cards** switch brings back the card
+layout; the choice is remembered. The filter input and the
+`show stopped` checkbox work in both layouts. The dashboard shows
+agent-circus projects only; plain Microsandbox VMs are not collected
+and cannot be revealed.
 
 The **detail view** (`#/sandbox/<name>`) shows everything about one
-sandbox: state, age, workspace, router state, fix hints, a full daemon
-table with proxy links and log buttons, this sandbox's own traffic and
+project: state, age, workspace, router state, fix hints, a full daemon
+table with proxy links and log buttons, this project's own traffic and
 connections, and the published ports. The address can be bookmarked;
 the browser back button returns to the list.
 

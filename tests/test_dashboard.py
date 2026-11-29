@@ -394,7 +394,7 @@ def test_build_hints_quotes_workspace_with_spaces():
     facts = InspectFacts(
         ports=(),
         workspace="/home/u/My Stuff",
-        project_root_mounts=("/home/u/My Stuff",),
+        binds=(("/home/u/My Stuff", "/workspace"),),
     )
     info = SandboxInfo(name="agents-foo", status="Stopped", created_at=1.0)
     view = build_sandbox_view(info, facts, None, 7700)
@@ -410,14 +410,18 @@ def test_build_hints_none_for_unmanaged_sandbox():
 
 def test_prefixed_sandbox_without_project_root_mount_is_unmanaged():
     """The agents- prefix alone does not make a sandbox managed."""
-    facts = InspectFacts(ports=(), workspace=None, project_root_mounts=())
+    facts = InspectFacts(ports=(), workspace=None, binds=())
     info = SandboxInfo(name="agents-test", status="Running", created_at=1.0)
     view = build_sandbox_view(info, facts, None, 7700)
     assert view["managed"] is False
 
 
 def test_prefixed_sandbox_with_ambiguous_project_root_mounts_is_unmanaged():
-    facts = InspectFacts(ports=(), workspace="/a", project_root_mounts=("/a", "/b"))
+    facts = InspectFacts(
+        ports=(),
+        workspace="/a",
+        binds=(("/a", "/workspace"), ("/b", "/workspace")),
+    )
     info = SandboxInfo(name="agents-test", status="Running", created_at=1.0)
     view = build_sandbox_view(info, facts, None, 7700)
     assert view["managed"] is False
@@ -425,7 +429,9 @@ def test_prefixed_sandbox_with_ambiguous_project_root_mounts_is_unmanaged():
 
 def test_prefixed_sandbox_with_single_project_root_mount_is_managed():
     facts = InspectFacts(
-        ports=(), workspace="/home/u/src/foo", project_root_mounts=("/home/u/src/foo",)
+        ports=(),
+        workspace="/home/u/src/foo",
+        binds=(("/home/u/src/foo", "/workspace"),),
     )
     info = SandboxInfo(name="agents-foo", status="Running", created_at=1.0)
     view = build_sandbox_view(info, facts, None, 7700)
@@ -433,7 +439,7 @@ def test_prefixed_sandbox_with_single_project_root_mount_is_managed():
 
 
 def test_invalid_project_name_behind_prefix_is_unmanaged():
-    facts = InspectFacts(ports=(), workspace="/w", project_root_mounts=("/w",))
+    facts = InspectFacts(ports=(), workspace="/w", binds=(("/w", "/workspace"),))
     info = SandboxInfo(name="agents-With-Caps", status="Running", created_at=1.0)
     view = build_sandbox_view(info, facts, None, 7700)
     assert view["managed"] is False
@@ -740,11 +746,13 @@ class FakeInvoker:
                 stderr=self.behavior.get("list_stderr", ""),
             )
         if args[0] == "inspect":
-            return SimpleNamespace(
-                returncode=0,
-                stdout=self.behavior.get("inspect_json", INSPECT_JSON),
-                stderr="",
+            outputs = self.behavior.get("inspect_outputs")
+            stdout = (
+                outputs.get(args[1], "")
+                if outputs is not None
+                else self.behavior.get("inspect_json", INSPECT_JSON)
             )
+            return SimpleNamespace(returncode=0, stdout=stdout, stderr="")
         if args[0] == "metrics":
             return SimpleNamespace(
                 returncode=self.behavior.get("metrics_rc", 0),
@@ -845,6 +853,102 @@ def test_collector_keeps_old_views_and_reports_list_error():
     assert second[2] == "msb list failed: boom"
 
 
+def test_collector_omits_foreign_vms_from_response():
+    """Plain, malformed, and mount-less prefixed VMs never reach the data."""
+    FakeInvoker.behavior = {
+        "list_output": json.dumps(
+            [
+                {"name": "agents-good", "status": "Running", "created_at": 1.0},
+                {"name": "database-test", "status": "Running", "created_at": 2.0},
+                {"name": "agents-", "status": "Running", "created_at": 3.0},
+                {"name": "agents-bare", "status": "Running", "created_at": 4.0},
+                {"name": "agents-With-Caps", "status": "Running", "created_at": 5.0},
+            ]
+        ),
+        "inspect_outputs": {
+            "agents-good": json.dumps(
+                {
+                    "config": {
+                        "spec": {
+                            "mounts": [
+                                {"type": "Bind", "host": "/w", "guest": "/workspace"}
+                            ]
+                        }
+                    }
+                }
+            ),
+            # The foreign VMs get inspect answers that classify as
+            # invalid: the plain name fails the name rule, the bare and
+            # malformed names fail extraction, and the capitalized one
+            # is not a canonical project name.
+            "database-test": json.dumps({"config": {}}),
+            "agents-": json.dumps({"config": {}}),
+            "agents-bare": json.dumps({"config": {}}),
+            "agents-With-Caps": json.dumps(
+                {
+                    "config": {
+                        "spec": {
+                            "mounts": [
+                                {"type": "Bind", "host": "/w", "guest": "/workspace"}
+                            ]
+                        }
+                    }
+                }
+            ),
+        },
+    }
+    FakeInvoker.behavior["metrics_output"] = json.dumps(
+        [
+            _metrics_entry("agents-good"),
+            _metrics_entry("database-test"),
+            _metrics_entry("agents-bare"),
+        ]
+    )
+    collector, _, _invoker = _collector()
+    views, _, _, _ = asyncio.run(collector.sandboxes())
+    assert [v["name"] for v in views] == ["agents-good"]
+    # The resource history records projects only, too.
+    assert list(collector.history_snapshot()) == ["agents-good"]
+
+
+def test_collector_omits_prefixed_vm_without_workspace_mount():
+    """A prefixed VM whose inspect has no /workspace bind is absent."""
+    FakeInvoker.behavior = {
+        "list_output": json.dumps(
+            [
+                {"name": "agents-good", "status": "Running", "created_at": 1.0},
+                {"name": "agents-orphan", "status": "Running", "created_at": 2.0},
+            ]
+        ),
+        "inspect_outputs": {
+            "agents-good": json.dumps(
+                {
+                    "config": {
+                        "spec": {
+                            "mounts": [
+                                {"type": "Bind", "host": "/w", "guest": "/workspace"}
+                            ]
+                        }
+                    }
+                }
+            ),
+            # The orphan has mounts, but none at the canonical root.
+            "agents-orphan": json.dumps(
+                {
+                    "config": {
+                        "spec": {
+                            "mounts": [{"type": "Bind", "host": "/x", "guest": "/data"}]
+                        }
+                    }
+                }
+            ),
+        },
+    }
+    collector, _, _ = _collector()
+    views, _, _, _ = asyncio.run(collector.sandboxes())
+    assert [v["name"] for v in views] == ["agents-good"]
+
+
 def test_collector_sorts_managed_running_first():
     FakeInvoker.behavior = {
         "list_output": json.dumps(
@@ -868,7 +972,8 @@ def test_collector_sorts_managed_running_first():
     }
     collector, _, _ = _collector()
     views, _, _, _ = asyncio.run(collector.sandboxes())
-    assert [v["name"] for v in views] == ["agents-a", "agents-b", "other-x"]
+    # The plain VM "other-x" is filtered out before the response.
+    assert [v["name"] for v in views] == ["agents-a", "agents-b"]
 
 
 _METRICS_REPORT = {
@@ -902,7 +1007,17 @@ def test_collector_runs_one_bulk_metrics_command_for_all_sandboxes():
                 {"name": "agents-b", "status": "Running", "created_at": 2.0},
             ]
         ),
-        "inspect_json": json.dumps({"config": {}}),
+        "inspect_json": json.dumps(
+            {
+                "config": {
+                    "spec": {
+                        "mounts": [
+                            {"type": "Bind", "host": "/w", "guest": "/workspace"}
+                        ]
+                    }
+                }
+            }
+        ),
         "metrics_output": json.dumps(
             [
                 _metrics_entry("agents-a"),
@@ -930,7 +1045,17 @@ def test_collector_stopped_sandbox_has_no_resources():
                 {"name": "agents-b", "status": "Stopped", "created_at": 2.0},
             ]
         ),
-        "inspect_json": json.dumps({"config": {}}),
+        "inspect_json": json.dumps(
+            {
+                "config": {
+                    "spec": {
+                        "mounts": [
+                            {"type": "Bind", "host": "/w", "guest": "/workspace"}
+                        ]
+                    }
+                }
+            }
+        ),
         "metrics_output": json.dumps(
             [
                 _metrics_entry("agents-a"),
@@ -1070,7 +1195,17 @@ def _history_behavior(sandbox: str = "agents-foo") -> dict:
         "list_output": json.dumps(
             [{"name": sandbox, "status": "Running", "created_at": 1.0}]
         ),
-        "inspect_json": json.dumps({"config": {}}),
+        "inspect_json": json.dumps(
+            {
+                "config": {
+                    "spec": {
+                        "mounts": [
+                            {"type": "Bind", "host": "/w", "guest": "/workspace"}
+                        ]
+                    }
+                }
+            }
+        ),
         "metrics_output": json.dumps([_metrics_entry(sandbox)]),
     }
 
@@ -1142,7 +1277,17 @@ def test_collector_history_scope_and_limit_pass_through():
                 {"name": "agents-b", "status": "Running", "created_at": 2.0},
             ]
         ),
-        "inspect_json": json.dumps({"config": {}}),
+        "inspect_json": json.dumps(
+            {
+                "config": {
+                    "spec": {
+                        "mounts": [
+                            {"type": "Bind", "host": "/w", "guest": "/workspace"}
+                        ]
+                    }
+                }
+            }
+        ),
         "metrics_output": json.dumps(
             [_metrics_entry("agents-a"), _metrics_entry("agents-b")]
         ),
@@ -1405,7 +1550,7 @@ def test_running_managed_view_returns_view_with_workspace():
     assert view["workspace"] == "/home/u/src/foo"
 
 
-def test_running_managed_view_none_for_stopped_or_unmanaged():
+def test_running_managed_view_none_for_stopped_or_foreign():
     FakeInvoker.behavior = {
         "list_output": json.dumps(
             [
@@ -1413,17 +1558,27 @@ def test_running_managed_view_none_for_stopped_or_unmanaged():
                 {"name": "other-x", "status": "Running", "created_at": 2.0},
             ]
         ),
-        "inspect_json": json.dumps({"config": {}}),
+        "inspect_json": json.dumps(
+            {
+                "config": {
+                    "spec": {
+                        "mounts": [
+                            {"type": "Bind", "host": "/w", "guest": "/workspace"}
+                        ]
+                    }
+                }
+            }
+        ),
     }
     collector, _clock, _invoker = _collector()
 
     async def scenario():
         stopped = await collector.running_managed_view("agents-stop")
-        unmanaged = await collector.running_managed_view("other-x")
+        foreign = await collector.running_managed_view("other-x")
         missing = await collector.running_managed_view("agents-nope")
-        return stopped, unmanaged, missing
+        return stopped, foreign, missing
 
-    stopped, unmanaged, missing = asyncio.run(scenario())
+    stopped, foreign, missing = asyncio.run(scenario())
     assert stopped is None
-    assert unmanaged is None
+    assert foreign is None
     assert missing is None
