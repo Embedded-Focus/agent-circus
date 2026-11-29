@@ -71,10 +71,13 @@ from .gitworktree import (
 )
 from .hostports import find_occupied_ports
 from .msb import (
+    KVM_ENABLE_REMEDY,
+    KVM_GROUP_REMEDY,
     MsbCommandError,
     MsbInvoker,
     expected_msb_version,
     is_bundled_msb,
+    kvm_access_problem,
     probe_version,
     remediation_hint,
     resolve_msb_binary,
@@ -364,6 +367,28 @@ def check_host_git(runner: Callable[[], str | None] = _run_git_version) -> Docto
     return DoctorResult("host.git", DoctorStatus.PASS, version_output)
 
 
+def check_host_kvm(
+    problem: Callable[[], str | None] = kvm_access_problem,
+) -> DoctorResult:
+    """Check that the current user can read and write ``/dev/kvm``.
+
+    A sandbox cannot boot without KVM, so this is a failure, not a
+    warning. The check only applies on Linux; on other platforms
+    :func:`kvm_access_problem` reports no problem.
+
+    :param problem: Returns the KVM problem text, or ``None`` when KVM
+        is usable. Overridable for tests.
+    :returns: The ``host.kvm`` result.
+    """
+    text = problem()
+    if text is None:
+        return DoctorResult(
+            "host.kvm", DoctorStatus.PASS, "The current user can use /dev/kvm."
+        )
+    remedy = KVM_GROUP_REMEDY if "kvm group" in text else KVM_ENABLE_REMEDY
+    return DoctorResult("host.kvm", DoctorStatus.FAIL, text, remedy=remedy)
+
+
 def check_config_parse(
     config: AgentCircusConfig | None, config_error: str | None
 ) -> DoctorResult:
@@ -631,6 +656,7 @@ def build_context(workspace: Path, *, verbose: bool = False) -> DoctorContext:
 CHECK_ORDER: tuple[str, ...] = (
     "host.platform",
     "host.git",
+    "host.kvm",
     "config.parse",
     "config.paths",
     "workspace.worktree",
@@ -669,6 +695,7 @@ def collect_results(context: DoctorContext) -> tuple[DoctorResult, ...]:
     results = [
         check_host_platform(),
         check_host_git(),
+        check_host_kvm(),
         check_config_parse(context.config, context.config_error),
     ]
     if context.config is None:

@@ -7,6 +7,8 @@ from typing import Any
 import pytest
 
 import agent_circus.cli as cli_module
+import agent_circus.doctor as doctor_module
+from agent_circus.doctor import DoctorResult, DoctorStatus
 
 
 @pytest.fixture
@@ -46,6 +48,29 @@ def fake_msb(monkeypatch):
 
     setup("[]")
     return calls
+
+
+@pytest.fixture(autouse=True)
+def usable_kvm(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Assume a usable /dev/kvm in CLI tests.
+
+    Test hosts (and containers) often have no KVM device; the boot path
+    checks it before msb runs, which would fail every up/exec/start
+    test, and doctor would always exit non-zero. Tests that need the
+    failure patch ``agent_circus.cli.kvm_access_problem`` again inside
+    the test.
+
+    :param monkeypatch: Pytest environment patch helper.
+    :returns: None.
+    """
+    monkeypatch.setattr(cli_module, "kvm_access_problem", lambda *a, **k: None)
+    monkeypatch.setattr(
+        doctor_module,
+        "check_host_kvm",
+        lambda *a, **k: DoctorResult(
+            "host.kvm", DoctorStatus.PASS, "The current user can use /dev/kvm."
+        ),
+    )
 
 
 @pytest.fixture(autouse=True)

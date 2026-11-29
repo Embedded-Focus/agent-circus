@@ -160,7 +160,13 @@ from .logs import (
     parse_log_files_output,
     resolve_log_sources,
 )
-from .msb import MsbInvoker, check_version, probe_version, resolve_msb_binary
+from .msb import (
+    MsbInvoker,
+    check_version,
+    kvm_access_problem,
+    probe_version,
+    resolve_msb_binary,
+)
 from .projects import (
     ProjectIdentity,
     ProjectTarget,
@@ -898,6 +904,20 @@ def _describe_project_target(target: ProjectTarget) -> str:
 
 
 app.command(name="rm", hidden=True)(remove)
+
+
+def _fail_on_missing_kvm_access() -> None:
+    """Stop when the current user cannot read and write /dev/kvm.
+
+    msb stops with SIGABRT and without a cause in that case, so the
+    check runs before every boot or start of a sandbox.
+
+    :raises typer.Exit: With code 1 when KVM is unusable.
+    """
+    problem = kvm_access_problem()
+    if problem is not None:
+        typer.echo(f"Error: {problem}", err=True)
+        raise typer.Exit(code=1)
 
 
 def _run_host(args: list[str]) -> None:
@@ -3140,6 +3160,7 @@ def _ensure_sandbox_running(
 
     if existing is not None:
         logger.info("Starting existing sandbox %s...", name)
+        _fail_on_missing_kvm_access()
         _fail_on_occupied_ports(config)
         _warn_on_occupied_router_port(invoker, name)
         invoker.run(build_start_args(name))
@@ -3159,6 +3180,7 @@ def _ensure_sandbox_running(
         _warn_on_mount_drift(invoker, config, name, workspace)
         _warn_on_trust_host_cas_drift(invoker, config, name)
     else:
+        _fail_on_missing_kvm_access()
         _log_unused_host_agent_skills()
         logger.info("Booting sandbox %s from %s...", name, image_tag)
         docker_volume = (
@@ -3636,6 +3658,7 @@ def start(
     except (MsbCommandError, ConfigurationError):
         running = set()
     if name not in running:
+        _fail_on_missing_kvm_access()
         _fail_on_occupied_ports(config)
         _warn_on_occupied_router_port(invoker, name)
     _prepare_ssh_agent(config)

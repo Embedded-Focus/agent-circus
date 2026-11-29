@@ -225,6 +225,22 @@ def test_up_errors_when_image_missing_without_build(tmp_path, fake_msb):
     assert "agent-circus build" in result.output
 
 
+def test_up_stops_before_boot_without_kvm_access(tmp_path, fake_msb, monkeypatch):
+    monkeypatch.setattr(
+        cli_module,
+        "kvm_access_problem",
+        lambda *a, **k: (
+            "You cannot use KVM: you have no read and write access to "
+            "/dev/kvm. Add your account to the kvm group with: "
+            "sudo usermod -aG kvm $USER. Then log out and log in again."
+        ),
+    )
+    result = runner.invoke(app, ["up", "--workspace", str(tmp_path)])
+    assert result.exit_code == 1
+    assert "kvm group" in result.output
+    assert not [c for c in fake_msb["calls"] if c[0] == "run"]
+
+
 def test_up_boots_fresh_sandbox_with_documented_workflow(tmp_path, fake_msb):
     name = sandbox_name_for_workspace(tmp_path)
     _enable_docker(tmp_path)

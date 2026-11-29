@@ -11,9 +11,11 @@ Resolution order (first match wins):
 from __future__ import annotations
 
 import logging
+import os
 import re
 import shutil
 import subprocess
+import sys
 from importlib.metadata import PackageNotFoundError
 from importlib.metadata import version as _dist_version
 from pathlib import Path
@@ -21,6 +23,53 @@ from pathlib import Path
 from .exceptions import MsbCommandError, MsbNotFoundError
 
 logger = logging.getLogger(__name__)
+
+#: The KVM device a sandbox needs on the host.
+KVM_DEVICE = Path("/dev/kvm")
+
+#: Remedy for a host whose KVM device does not exist.
+KVM_ENABLE_REMEDY = (
+    "Enable virtualization in the firmware settings of the host, then "
+    "load the kvm kernel module."
+)
+
+#: Remedy for a user who cannot read and write the KVM device. systemd-logind
+#: grants access only on local console sessions, so SSH sessions need the group.
+KVM_GROUP_REMEDY = (
+    "Add your account to the kvm group with: sudo usermod -aG kvm $USER. "
+    "Then log out and log in again."
+)
+
+
+def kvm_access_problem(
+    device: Path = KVM_DEVICE, *, platform: str | None = None
+) -> str | None:
+    """Check that the current user can read and write the KVM device.
+
+    Without this access a sandbox boot stops with SIGABRT, and neither
+    msb nor its log name the cause, so agent-circus checks the device
+    before it boots.
+
+    :param device: Path of the KVM device to check.
+    :param platform: Platform identifier to gate the check; defaults to
+        :data:`sys.platform`. The check only applies on Linux and always
+        passes elsewhere.
+    :returns: A user-facing problem description, or ``None`` when the
+        device is usable (or the check does not apply).
+    """
+    if platform is None:
+        platform = sys.platform
+    if not platform.startswith("linux"):
+        return None
+    if not device.exists():
+        return f"KVM is not available: {device} does not exist. {KVM_ENABLE_REMEDY}"
+    if not os.access(device, os.R_OK | os.W_OK):
+        return (
+            f"You cannot use KVM: you have no read and write access to "
+            f"{device}. {KVM_GROUP_REMEDY}"
+        )
+    return None
+
 
 _VERSION_PATTERN = re.compile(r"\d+\.\d+\.\d+(?:[+-][\w.]+)?")
 

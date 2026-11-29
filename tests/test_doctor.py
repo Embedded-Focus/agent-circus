@@ -21,6 +21,7 @@ from agent_circus.doctor import (
     check_config_parse,
     check_config_paths,
     check_host_git,
+    check_host_kvm,
     check_host_platform,
     check_msb_binary,
     check_msb_storage,
@@ -270,6 +271,27 @@ def test_check_host_git_warns_when_missing():
     result = check_host_git(runner=lambda: None)
     assert result.status is WARN
     assert result.remedy is not None
+
+
+def test_check_host_kvm_passes_with_access():
+    result = check_host_kvm(problem=lambda: None)
+    assert result.status is PASS
+    assert result.check_id == "host.kvm"
+    assert "/dev/kvm" in result.summary
+
+
+def test_check_host_kvm_fails_without_access():
+    result = check_host_kvm(
+        problem=lambda: (
+            "You cannot use KVM: you have no read and write access to "
+            "/dev/kvm. Add your account to the kvm group with: "
+            "sudo usermod -aG kvm $USER. Then log out and log in again."
+        )
+    )
+    assert result.status is FAIL
+    assert "kvm group" in result.summary
+    assert result.remedy is not None
+    assert "usermod -aG kvm" in result.remedy
 
 
 def test_check_config_parse_passes_and_fails():

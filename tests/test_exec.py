@@ -24,6 +24,7 @@ from agent_circus.config import sandbox_name_for_workspace
 from agent_circus.envs import parse_env_assignments
 from agent_circus.exceptions import ConfigurationError
 from agent_circus.exec_ import run_acp_stream
+from agent_circus.msb import kvm_access_problem
 
 runner = CliRunner()
 
@@ -680,6 +681,10 @@ exit 0
 """
 
 
+@pytest.mark.skipif(
+    kvm_access_problem() is not None,
+    reason="the spawned agent-circus process needs a usable /dev/kvm",
+)
 def test_exec_acp_survives_stdin_consuming_probes(tmp_path):
     """The ACP stream must survive helper execs that read host stdin.
 
