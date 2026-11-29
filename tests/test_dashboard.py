@@ -1148,6 +1148,12 @@ class RoundGate:
         self.rounds += 1
         async with self._cond:
             self._cond.notify_all()
+        if self.rounds >= self.max_rounds:
+            # The last round is complete: park inside this sleep so the
+            # loop cannot start another refresh before the test cancels
+            # the task.
+            await self._park.wait()
+            return
         await asyncio.sleep(0)  # let the test observe the round
 
     async def wait_for_round(self, number: int, timeout: float = 2.0) -> None:
