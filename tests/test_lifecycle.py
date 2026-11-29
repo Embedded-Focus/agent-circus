@@ -105,12 +105,6 @@ class FakeInvoker:
                 stdout=self.behavior.get("inspect_json", "{}"),
                 stderr="",
             )
-        if args[0] == "list":
-            return SimpleNamespace(
-                returncode=0,
-                stdout=self.behavior.get("list_output", json.dumps([])),
-                stderr="",
-            )
         if args[0] == "exec" and args[-2:] == ["cat", "/proc/1/comm"]:
             return SimpleNamespace(
                 returncode=0,
@@ -180,8 +174,14 @@ class FakeInvoker:
 
 
 @pytest.fixture
-def fake_msb(monkeypatch):
-    """Patch the CLI invoker, config loading, and host subprocess calls."""
+def fake_msb(monkeypatch, tmp_path):
+    """Patch the CLI invoker, config loading, and host subprocess calls.
+
+    The default ``inspect_json`` classifies as the workspace's own
+    project (a bind mount recording *tmp_path*), so tests that list an
+    existing sandbox pass the ownership check unless they override the
+    inspect output.
+    """
     FakeInvoker.behavior = {}
     host_calls: list[list[str]] = []
 
@@ -200,6 +200,21 @@ def fake_msb(monkeypatch):
     monkeypatch.setattr(cli_module, "STOP_POLL_INTERVAL", 0)
     FakeInvoker.behavior["host_calls"] = host_calls
     FakeInvoker.behavior["inspect_rc"] = 0  # image cached by default
+    FakeInvoker.behavior["inspect_json"] = json.dumps(
+        {
+            "config": {
+                "spec": {
+                    "mounts": [
+                        {
+                            "type": "Bind",
+                            "host": str(tmp_path),
+                            "guest": "/workspace",
+                        }
+                    ]
+                }
+            }
+        }
+    )
     return FakeInvoker.behavior
 
 
@@ -409,6 +424,7 @@ def test_up_ignores_trust_host_cas_probe_without_answer(tmp_path, fake_msb):
 
 
 def test_start_warns_on_trust_host_cas_drift(tmp_path, fake_msb):
+    existing_workspace_project(fake_msb, tmp_path, status="Running")
     name = sandbox_name_for_workspace(tmp_path)
     fake_msb["host_cas_stdout"] = "present\n"
     result = runner.invoke(app, ["start", "--workspace", str(tmp_path)])
@@ -549,6 +565,7 @@ def test_up_continues_when_gitconfig_script_fails(tmp_path, fake_msb, monkeypatc
 
 
 def test_start_refreshes_git_config(tmp_path, fake_msb, monkeypatch):
+    existing_workspace_project(fake_msb, tmp_path, status="Running")
     home = _enable_git(tmp_path)
     monkeypatch.setenv("HOME", home)
     host_gitconfig = Path(home) / ".gitconfig"
@@ -576,6 +593,7 @@ def test_start_refreshes_git_config(tmp_path, fake_msb, monkeypatch):
 def test_start_reapplies_claude_trust_after_config_copy(
     tmp_path, fake_msb, monkeypatch
 ):
+    existing_workspace_project(fake_msb, tmp_path, status="Running")
     """The start command merges trust after copying ~/.claude.json."""
     home = tmp_path / "home"
     home.mkdir()
@@ -682,6 +700,7 @@ def test_up_skips_port_check_when_reusing_running_sandbox(tmp_path, fake_msb):
 
 
 def test_up_warns_on_port_drift_for_existing_sandbox(tmp_path, fake_msb):
+    existing_workspace_project(fake_msb, tmp_path, status="Running")
     name = sandbox_name_for_workspace(tmp_path)
     config_dir = tmp_path / ".agent-circus"
     config_dir.mkdir()
@@ -690,21 +709,18 @@ def test_up_warns_on_port_drift_for_existing_sandbox(tmp_path, fake_msb):
     )
     fake_msb["list_output"] = json.dumps([{"name": name, "status": "Running"}])
     # The sandbox was created with a different mapping than configured now.
-    fake_msb["inspect_json"] = json.dumps(
-        {
-            "config": {
-                "network": {
-                    "ports": [
-                        {
-                            "guest_port": 9000,
-                            "host_bind": "127.0.0.1",
-                            "host_port": 9000,
-                            "protocol": "tcp",
-                        }
-                    ]
+    fake_msb["inspect_json"] = project_inspect(
+        tmp_path,
+        network={
+            "ports": [
+                {
+                    "guest_port": 9000,
+                    "host_bind": "127.0.0.1",
+                    "host_port": 9000,
+                    "protocol": "tcp",
                 }
-            }
-        }
+            ]
+        },
     )
     result = runner.invoke(app, ["up", "--workspace", str(tmp_path)])
     assert result.exit_code == 0
@@ -714,6 +730,7 @@ def test_up_warns_on_port_drift_for_existing_sandbox(tmp_path, fake_msb):
 
 
 def test_up_does_not_warn_when_port_forwards_match(tmp_path, fake_msb):
+    existing_workspace_project(fake_msb, tmp_path, status="Running")
     name = sandbox_name_for_workspace(tmp_path)
     config_dir = tmp_path / ".agent-circus"
     config_dir.mkdir()
@@ -721,53 +738,58 @@ def test_up_does_not_warn_when_port_forwards_match(tmp_path, fake_msb):
         b"[[port_forwards]]\ncontainer_port = 8000\n"
     )
     fake_msb["list_output"] = json.dumps([{"name": name, "status": "Running"}])
-    fake_msb["inspect_json"] = json.dumps(
-        {
-            "config": {
-                "network": {
-                    "ports": [
-                        {
-                            "guest_port": 8000,
-                            "host_bind": "127.0.0.1",
-                            "host_port": 8000,
-                            "protocol": "tcp",
-                        }
-                    ]
+    fake_msb["inspect_json"] = project_inspect(
+        tmp_path,
+        network={
+            "ports": [
+                {
+                    "guest_port": 8000,
+                    "host_bind": "127.0.0.1",
+                    "host_port": 8000,
+                    "protocol": "tcp",
                 }
-            }
-        }
+            ]
+        },
     )
     result = runner.invoke(app, ["up", "--workspace", str(tmp_path)])
     assert result.exit_code == 0
     assert "differ" not in result.output
 
 
-DISK_INSPECT_MATCHING = json.dumps(
-    {
-        "config": {
-            "spec": {
-                "root_disk": {"kind": "managed", "size_mib": 4096},
-                "mounts": [
-                    {
-                        "type": "Owned",
-                        "guest": "/var/lib/docker",
-                        "storage": {"kind": "disk", "capacity_mib": 10240},
-                        "options": {"readonly": False, "noexec": False},
-                    }
-                ],
+def disk_inspect(tmp_path: Path) -> str:
+    """A classifiable project inspect payload with a 10G docker disk."""
+    return json.dumps(
+        {
+            "config": {
+                "spec": {
+                    "root_disk": {"kind": "managed", "size_mib": 4096},
+                    "mounts": [
+                        {
+                            "type": "Bind",
+                            "host": str(tmp_path),
+                            "guest": "/workspace",
+                        },
+                        {
+                            "type": "Owned",
+                            "guest": "/var/lib/docker",
+                            "storage": {"kind": "disk", "capacity_mib": 10240},
+                            "options": {"readonly": False, "noexec": False},
+                        },
+                    ],
+                }
             }
         }
-    }
-)
+    )
 
 
 def test_up_warns_on_disk_drift_for_existing_sandbox(tmp_path, fake_msb):
+    existing_workspace_project(fake_msb, tmp_path, status="Running")
     name = sandbox_name_for_workspace(tmp_path)
     _enable_docker(tmp_path, size="20G")
     fake_msb["list_output"] = json.dumps([{"name": name, "status": "Running"}])
     # The sandbox was created with a 10G docker disk; the config now asks
     # for 20G. Disks are creation-time only, so this must warn.
-    fake_msb["inspect_json"] = DISK_INSPECT_MATCHING
+    fake_msb["inspect_json"] = disk_inspect(tmp_path)
     result = runner.invoke(app, ["up", "--workspace", str(tmp_path)])
     assert result.exit_code == 0
     assert "Disk settings" in result.output
@@ -776,24 +798,30 @@ def test_up_warns_on_disk_drift_for_existing_sandbox(tmp_path, fake_msb):
 
 
 def test_up_does_not_warn_when_disk_settings_match(tmp_path, fake_msb):
+    existing_workspace_project(fake_msb, tmp_path, status="Running")
     name = sandbox_name_for_workspace(tmp_path)
     _enable_docker(tmp_path)
     fake_msb["list_output"] = json.dumps([{"name": name, "status": "Running"}])
-    fake_msb["inspect_json"] = DISK_INSPECT_MATCHING
+    fake_msb["inspect_json"] = disk_inspect(tmp_path)
     result = runner.invoke(app, ["up", "--workspace", str(tmp_path)])
     assert result.exit_code == 0
     assert "differ" not in result.output
 
 
-def test_up_does_not_warn_when_disk_schema_is_unrecognized(tmp_path, fake_msb):
-    """An unreadable inspect output must not produce a false warning."""
+def test_up_warns_when_docker_disk_is_absent(tmp_path, fake_msb):
+    """A classifiable sandbox without the configured docker disk warns.
+
+    Ownership classification guarantees recognized bind mounts, so the
+    disk check can no longer mistake a missing docker disk for an
+    unreadable inspect output: the absence is real drift.
+    """
     name = sandbox_name_for_workspace(tmp_path)
     _enable_docker(tmp_path)
     fake_msb["list_output"] = json.dumps([{"name": name, "status": "Running"}])
-    fake_msb["inspect_json"] = json.dumps({"config": {"unrelated": 1}})
+    fake_msb["inspect_json"] = project_inspect(tmp_path, unrelated=1)
     result = runner.invoke(app, ["up", "--workspace", str(tmp_path)])
     assert result.exit_code == 0
-    assert "differ" not in result.output
+    assert "differ" in result.output
 
 
 def test_up_builds_when_requested(tmp_path, fake_msb):
@@ -881,14 +909,16 @@ def test_up_keeps_explicit_workdir_with_mirror(tmp_path, fake_msb, monkeypatch):
 
 
 def test_up_warns_on_mount_drift_for_existing_sandbox(tmp_path, fake_msb):
+    existing_workspace_project(fake_msb, tmp_path, status="Running")
     """Flag enabled after creation: the mount is missing and must warn."""
     name = sandbox_name_for_workspace(tmp_path)
     config_dir = tmp_path / ".agent-circus"
     config_dir.mkdir()
     (config_dir / "config.toml").write_bytes(b"[git]\nworktree_mirror = true\n")
     fake_msb["list_output"] = json.dumps([{"name": name, "status": "Running"}])
-    # Persisted config has no bind mount at the host path.
-    fake_msb["inspect_json"] = json.dumps({"config": {"unrelated": 1}})
+    # Persisted config has the workspace mount but no mirror bind mount
+    # at the host path.
+    fake_msb["inspect_json"] = project_inspect(tmp_path)
     result = runner.invoke(app, ["up", "--workspace", str(tmp_path)])
     assert result.exit_code == 0
     assert "worktree_mirror" in result.output
@@ -897,6 +927,7 @@ def test_up_warns_on_mount_drift_for_existing_sandbox(tmp_path, fake_msb):
 
 
 def test_up_does_not_warn_on_mount_drift_when_mirror_mounted(tmp_path, fake_msb):
+    existing_workspace_project(fake_msb, tmp_path, status="Running")
     name = sandbox_name_for_workspace(tmp_path)
     config_dir = tmp_path / ".agent-circus"
     config_dir.mkdir()
@@ -909,8 +940,13 @@ def test_up_does_not_warn_on_mount_drift_when_mirror_mounted(tmp_path, fake_msb)
                     {
                         "type": "Bind",
                         "host": str(tmp_path),
+                        "guest": "/workspace",
+                    },
+                    {
+                        "type": "Bind",
+                        "host": str(tmp_path),
                         "guest": str(tmp_path),
-                    }
+                    },
                 ]
             }
         }
@@ -1024,11 +1060,95 @@ def test_dockerd_probe_uses_plain_exec_without_no_tty(tmp_path, fake_msb):
 
 
 def test_stop_and_start_use_workspace_sandbox(tmp_path, fake_msb):
+    existing_workspace_project(fake_msb, tmp_path, status="Stopped")
     name = sandbox_name_for_workspace(tmp_path)
     assert runner.invoke(app, ["stop", "--workspace", str(tmp_path)]).exit_code == 0
     assert ["stop", name] in fake_msb["calls"]
     assert runner.invoke(app, ["start", "--workspace", str(tmp_path)]).exit_code == 0
     assert ["start", name] in fake_msb["calls"]
+
+
+def foreign_workspace_inspect() -> str:
+    """Inspect payload recording a sandbox from another workspace."""
+    return json.dumps(
+        {
+            "config": {
+                "spec": {
+                    "mounts": [
+                        {
+                            "type": "Bind",
+                            "host": "/elsewhere/learning",
+                            "guest": "/workspace",
+                        }
+                    ]
+                }
+            }
+        }
+    )
+
+
+MUTATING_MSB_COMMANDS = frozenset({"run", "start", "stop", "remove", "exec", "copy"})
+
+
+def mutating_calls(behavior: dict) -> list:
+    """Return every recorded fake-invoker call that changes VM state."""
+    return [c for c in behavior.get("calls", []) if c and c[0] in MUTATING_MSB_COMMANDS]
+
+
+def test_up_stops_on_workspace_conflict(tmp_path, fake_msb):
+    """A conflict runs no environment, port, image, or setup steps."""
+    name = sandbox_name_for_workspace(tmp_path)
+    fake_msb["list_output"] = json.dumps([{"name": name, "status": "Running"}])
+    fake_msb["inspect_json"] = foreign_workspace_inspect()
+    result = runner.invoke(app, ["up", "--workspace", str(tmp_path)])
+    assert result.exit_code == 1
+    assert "belongs to workspace" in result.output
+    # Only the read-only discovery calls ran; nothing mutated the VM or
+    # prepared the guest.
+    assert [c[0] for c in fake_msb["calls"] if c[0] != "list"] == ["inspect"] or [
+        c[0] for c in fake_msb["calls"]
+    ] == ["list", "inspect"]
+    assert not mutating_calls(fake_msb)
+    assert not fake_msb["host_calls"]
+
+
+def test_start_stops_on_workspace_conflict(tmp_path, fake_msb):
+    name = sandbox_name_for_workspace(tmp_path)
+    fake_msb["list_output"] = json.dumps([{"name": name, "status": "Stopped"}])
+    fake_msb["inspect_json"] = foreign_workspace_inspect()
+    result = runner.invoke(app, ["start", "--workspace", str(tmp_path)])
+    assert result.exit_code == 1
+    assert "belongs to workspace" in result.output
+    assert not mutating_calls(fake_msb)
+
+
+def test_stop_stops_on_workspace_conflict(tmp_path, fake_msb):
+    name = sandbox_name_for_workspace(tmp_path)
+    fake_msb["list_output"] = json.dumps([{"name": name, "status": "Running"}])
+    fake_msb["inspect_json"] = foreign_workspace_inspect()
+    result = runner.invoke(app, ["stop", "--workspace", str(tmp_path)])
+    assert result.exit_code == 1
+    assert "belongs to workspace" in result.output
+    assert not mutating_calls(fake_msb)
+
+
+def test_lifecycle_missing_sandbox_error_is_distinct_from_conflict(tmp_path, fake_msb):
+    """Without a sandbox, start and stop report the missing-sandbox error."""
+    fake_msb["list_output"] = json.dumps([])
+    for command in ("start", "stop"):
+        result = runner.invoke(app, [command, "--workspace", str(tmp_path)])
+        assert result.exit_code == 1
+        assert "has no sandbox" in result.output
+        assert "belongs to workspace" not in result.output
+        assert not mutating_calls(fake_msb)
+
+
+def test_up_creates_sandbox_when_none_exists(tmp_path, fake_msb):
+    """Creation stays allowed: a missing sandbox is not a conflict."""
+    fake_msb["list_output"] = json.dumps([])
+    result = runner.invoke(app, ["up", "--workspace", str(tmp_path)])
+    assert result.exit_code == 0
+    assert [c[0] for c in fake_msb["calls"] if c[0] == "run"] == ["run"]
 
 
 def test_up_boots_without_init_when_none(tmp_path, fake_msb):
@@ -1055,6 +1175,7 @@ def test_up_passes_docker_stop_timeout_env(tmp_path, fake_msb):
 
 
 def test_stop_shuts_down_s6_sandbox_via_init(tmp_path, fake_msb):
+    existing_workspace_project(fake_msb, tmp_path, status="Running")
     name = sandbox_name_for_workspace(tmp_path)
     fake_msb["pid1"] = "s6-svscan\n"
     fake_msb["list_outputs"] = [
@@ -1063,7 +1184,7 @@ def test_stop_shuts_down_s6_sandbox_via_init(tmp_path, fake_msb):
     ]
     result = runner.invoke(app, ["stop", "--workspace", str(tmp_path)])
     assert result.exit_code == 0
-    assert f"✓ Stopped {name}" in result.output
+    assert f"✓ Stopped project {name.removeprefix('agents-')}" in result.output
     assert [c for c in fake_msb["calls"] if c[-3:] == ["sh", "-c", "kill -TERM 1"]]
     assert not [c for c in fake_msb["calls"] if c[0] == "stop"]
 
@@ -1091,6 +1212,7 @@ def test_stop_forces_when_s6_shutdown_times_out(tmp_path, fake_msb, monkeypatch)
 
 
 def test_stop_uses_plain_msb_stop_without_s6(tmp_path, fake_msb):
+    existing_workspace_project(fake_msb, tmp_path, status="Running")
     name = sandbox_name_for_workspace(tmp_path)
     result = runner.invoke(app, ["stop", "--workspace", str(tmp_path)])
     assert result.exit_code == 0
@@ -1099,6 +1221,7 @@ def test_stop_uses_plain_msb_stop_without_s6(tmp_path, fake_msb):
 
 
 def test_stop_skips_probe_when_init_none(tmp_path, fake_msb):
+    existing_workspace_project(fake_msb, tmp_path, status="Running")
     name = sandbox_name_for_workspace(tmp_path)
     config_dir = tmp_path / ".agent-circus"
     config_dir.mkdir()
@@ -1107,6 +1230,17 @@ def test_stop_skips_probe_when_init_none(tmp_path, fake_msb):
     assert result.exit_code == 0
     assert ["stop", name] in fake_msb["calls"]
     assert not [c for c in fake_msb["calls"] if c[-2:] == ["cat", "/proc/1/comm"]]
+
+
+def project_inspect(tmp_path: Path, **config: object) -> str:
+    """Build a classifiable project inspect payload with extra config keys."""
+    base: dict = {
+        "spec": {
+            "mounts": [{"type": "Bind", "host": str(tmp_path), "guest": "/workspace"}]
+        }
+    }
+    base.update(config)
+    return json.dumps({"config": base})
 
 
 def existing_workspace_project(
@@ -1523,6 +1657,7 @@ def test_up_with_hosts_warns_on_write_failure(tmp_path, fake_msb):
 
 
 def test_start_refreshes_host_entries(tmp_path, fake_msb):
+    existing_workspace_project(fake_msb, tmp_path, status="Running")
     name = sandbox_name_for_workspace(tmp_path)
     _enable_hosts(tmp_path, HOSTS_TEXT)
     result = runner.invoke(app, ["start", "--workspace", str(tmp_path)])
@@ -1603,6 +1738,7 @@ def test_up_installs_git_wrapper(tmp_path, fake_msb):
 
 
 def test_start_installs_git_wrapper(tmp_path, fake_msb):
+    existing_workspace_project(fake_msb, tmp_path, status="Running")
     name = sandbox_name_for_workspace(tmp_path)
     result = runner.invoke(app, ["start", "--workspace", str(tmp_path)])
     assert result.exit_code == 0
@@ -1736,14 +1872,15 @@ NAMED_DOCKER_MOUNT = {
 }
 
 
-def _inspect_with_named_docker_volume(vol: str) -> str:
+def _inspect_with_named_docker_volume(vol: str, tmp_path: Path | None = None) -> str:
+    mounts: list = [{**NAMED_DOCKER_MOUNT, "name": vol}]
+    if tmp_path is not None:
+        mounts.append({"type": "Bind", "host": str(tmp_path), "guest": "/workspace"})
     return json.dumps(
         {
             "config": {
                 "spec": {
-                    "mounts": [
-                        {**NAMED_DOCKER_MOUNT, "name": vol},
-                    ]
+                    "mounts": mounts,
                 }
             }
         }
@@ -1751,10 +1888,11 @@ def _inspect_with_named_docker_volume(vol: str) -> str:
 
 
 def test_up_warns_when_persist_enabled_but_sandbox_has_private_disk(tmp_path, fake_msb):
+    existing_workspace_project(fake_msb, tmp_path, status="Running")
     name = sandbox_name_for_workspace(tmp_path)
     _enable_persistent_docker(tmp_path)
     fake_msb["list_output"] = json.dumps([{"name": name, "status": "Running"}])
-    fake_msb["inspect_json"] = DISK_INSPECT_MATCHING
+    fake_msb["inspect_json"] = disk_inspect(tmp_path)
     result = runner.invoke(app, ["up", "--workspace", str(tmp_path)])
     assert result.exit_code == 0
     assert "differ" in result.output
@@ -1762,22 +1900,24 @@ def test_up_warns_when_persist_enabled_but_sandbox_has_private_disk(tmp_path, fa
 
 
 def test_up_warns_when_sandbox_has_volume_but_persist_disabled(tmp_path, fake_msb):
+    existing_workspace_project(fake_msb, tmp_path, status="Running")
     name = sandbox_name_for_workspace(tmp_path)
     vol = name + "-docker"
     _enable_docker(tmp_path)
     fake_msb["list_output"] = json.dumps([{"name": name, "status": "Running"}])
-    fake_msb["inspect_json"] = _inspect_with_named_docker_volume(vol)
+    fake_msb["inspect_json"] = _inspect_with_named_docker_volume(vol, tmp_path)
     result = runner.invoke(app, ["up", "--workspace", str(tmp_path)])
     assert result.exit_code == 0
     assert "docker_disk_persist is not set" in result.output
 
 
 def test_up_does_not_warn_when_docker_volume_matches(tmp_path, fake_msb):
+    existing_workspace_project(fake_msb, tmp_path, status="Running")
     name = sandbox_name_for_workspace(tmp_path)
     vol = name + "-docker"
     _enable_persistent_docker(tmp_path)
     fake_msb["list_output"] = json.dumps([{"name": name, "status": "Running"}])
-    fake_msb["inspect_json"] = _inspect_with_named_docker_volume(vol)
+    fake_msb["inspect_json"] = _inspect_with_named_docker_volume(vol, tmp_path)
     result = runner.invoke(app, ["up", "--workspace", str(tmp_path)])
     assert result.exit_code == 0
     assert "differ" not in result.output
@@ -1863,6 +2003,7 @@ def test_exec_does_not_register_daemons(tmp_path, fake_msb):
 
 
 def test_stop_stops_daemons_before_init_shutdown(tmp_path, fake_msb):
+    existing_workspace_project(fake_msb, tmp_path, status="Running")
     _enable_daemons(tmp_path)
     name = sandbox_name_for_workspace(tmp_path)
     fake_msb["pid1"] = "s6-svscan\n"
@@ -1970,6 +2111,7 @@ def test_up_boot_without_init_has_no_router_forward(tmp_path, fake_msb):
 
 
 def test_port_drift_ignores_router_forward(tmp_path, fake_msb):
+    existing_workspace_project(fake_msb, tmp_path, status="Running")
     name = sandbox_name_for_workspace(tmp_path)
     config_dir = tmp_path / ".agent-circus"
     config_dir.mkdir()
@@ -1977,27 +2119,24 @@ def test_port_drift_ignores_router_forward(tmp_path, fake_msb):
         b"[[port_forwards]]\ncontainer_port = 8000\n"
     )
     fake_msb["list_output"] = json.dumps([{"name": name, "status": "Running"}])
-    fake_msb["inspect_json"] = json.dumps(
-        {
-            "config": {
-                "network": {
-                    "ports": [
-                        {
-                            "guest_port": 8000,
-                            "host_bind": "127.0.0.1",
-                            "host_port": 8000,
-                            "protocol": "tcp",
-                        },
-                        {
-                            "guest_port": 7780,
-                            "host_bind": "127.0.0.1",
-                            "host_port": 51234,
-                            "protocol": "tcp",
-                        },
-                    ]
-                }
-            }
-        }
+    fake_msb["inspect_json"] = project_inspect(
+        tmp_path,
+        network={
+            "ports": [
+                {
+                    "guest_port": 8000,
+                    "host_bind": "127.0.0.1",
+                    "host_port": 8000,
+                    "protocol": "tcp",
+                },
+                {
+                    "guest_port": 7780,
+                    "host_bind": "127.0.0.1",
+                    "host_port": 51234,
+                    "protocol": "tcp",
+                },
+            ]
+        },
     )
     result = runner.invoke(app, ["up", "--workspace", str(tmp_path)])
     assert result.exit_code == 0
@@ -2005,29 +2144,34 @@ def test_port_drift_ignores_router_forward(tmp_path, fake_msb):
 
 
 def test_start_warns_when_router_port_is_taken(tmp_path, fake_msb):
-    # The running-only probe (fake ignores --running) sees no sandbox, so
-    # the start path treats it as stopped and checks the router port.
-    fake_msb["list_output"] = json.dumps([])
+    existing_workspace_project(fake_msb, tmp_path, status="Stopped")
+    # The ownership list sees the sandbox; the running-only probe (the
+    # fake replays a queued empty list) sees none, so the start path
+    # treats it as stopped and checks the router port.
+    fake_msb["list_outputs"] = [
+        json.dumps(
+            [{"name": sandbox_name_for_workspace(tmp_path), "status": "Stopped"}]
+        ),
+        json.dumps([]),
+        json.dumps([]),
+    ]
     blocker = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     blocker.bind(("127.0.0.1", 0))
     blocker.listen(1)
     try:
         host_port = blocker.getsockname()[1]
-        fake_msb["inspect_json"] = json.dumps(
-            {
-                "config": {
-                    "network": {
-                        "ports": [
-                            {
-                                "guest_port": 7780,
-                                "host_bind": "127.0.0.1",
-                                "host_port": host_port,
-                                "protocol": "tcp",
-                            }
-                        ]
+        fake_msb["inspect_json"] = project_inspect(
+            tmp_path,
+            network={
+                "ports": [
+                    {
+                        "guest_port": 7780,
+                        "host_bind": "127.0.0.1",
+                        "host_port": host_port,
+                        "protocol": "tcp",
                     }
-                }
-            }
+                ]
+            },
         )
         result = runner.invoke(app, ["start", "--workspace", str(tmp_path)])
         assert result.exit_code == 0

@@ -145,8 +145,14 @@ class FakeInvoker:
 
 
 @pytest.fixture
-def fake_msb(monkeypatch):
-    """Patch the CLI invoker, config loading, and host subprocess calls."""
+def fake_msb(monkeypatch, tmp_path):
+    """Patch the CLI invoker, config loading, and host subprocess calls.
+
+    The default ``inspect_json`` classifies as the workspace's own
+    project (a bind mount recording *tmp_path*), so tests that list an
+    existing sandbox pass the ownership check unless they override the
+    inspect output.
+    """
     FakeInvoker.behavior = {}
     host_calls: list[list[str]] = []
 
@@ -165,6 +171,21 @@ def fake_msb(monkeypatch):
     monkeypatch.setattr(cli_module, "STOP_POLL_INTERVAL", 0)
     FakeInvoker.behavior["host_calls"] = host_calls
     FakeInvoker.behavior["inspect_rc"] = 0  # image cached by default
+    FakeInvoker.behavior["inspect_json"] = json.dumps(
+        {
+            "config": {
+                "spec": {
+                    "mounts": [
+                        {
+                            "type": "Bind",
+                            "host": str(tmp_path),
+                            "guest": "/workspace",
+                        }
+                    ]
+                }
+            }
+        }
+    )
     return FakeInvoker.behavior
 
 

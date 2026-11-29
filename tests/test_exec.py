@@ -70,6 +70,12 @@ class FakeInvoker:
                 stdout="",
                 stderr="",
             )
+        if args[0] == "inspect":
+            return SimpleNamespace(
+                returncode=0,
+                stdout=self.behavior.get("inspect_json", ""),
+                stderr="",
+            )
         if args[0] == "list":
             return SimpleNamespace(
                 returncode=0,
@@ -80,11 +86,30 @@ class FakeInvoker:
 
 
 @pytest.fixture
-def fake_msb(monkeypatch):
-    """Patch the CLI invoker (no host subprocess, no ACP pump)."""
+def fake_msb(monkeypatch, tmp_path):
+    """Patch the CLI invoker (no host subprocess, no ACP pump).
+
+    The default ``inspect_json`` classifies as the workspace's own
+    project, so listed existing sandboxes pass the ownership check.
+    """
     FakeInvoker.behavior = {}
     FakeInvoker.behavior["inspect_rc"] = 0
     FakeInvoker.behavior["list_output"] = "[]"
+    FakeInvoker.behavior["inspect_json"] = json.dumps(
+        {
+            "config": {
+                "spec": {
+                    "mounts": [
+                        {
+                            "type": "Bind",
+                            "host": str(tmp_path),
+                            "guest": "/workspace",
+                        }
+                    ]
+                }
+            }
+        }
+    )
     recorded: dict = {}
 
     def fake_run_acp_stream(argv, **kwargs):

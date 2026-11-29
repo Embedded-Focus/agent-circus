@@ -2991,12 +2991,23 @@ def _ensure_sandbox_running(
         or the workspace is in a linked Git worktree, or a required hook
         fails. Hooks run after the dockerd check and before daemons.
     """
+    # Ownership first: every step below has side effects, so a project
+    # whose recorded workspace differs must stop here. This covers `up`
+    # and the exec path that boots on demand. The linked-worktree guard
+    # is a pure host check and stays first.
     _fail_on_linked_worktree(workspace)
+    try:
+        target = resolve_workspace_project_target(
+            invoker, config, workspace, allow_create=True
+        )
+    except AgentCircusError as e:
+        typer.echo(f"Error: {e}", err=True)
+        raise typer.Exit(code=1) from e
+    name = target.identity.sandbox_name
     _repair_guest_path_worktrees(config, workspace)
     _warn_on_missing_worktrees(workspace)
     _warn_on_broken_skill_links(config, workspace)
     _prepare_sandbox_worktrees(config, workspace)
-    name = sandbox_name_for_workspace(workspace)
     image_tag = config.image.tag
     try:
         effective_mounts(config, workspace)
@@ -3246,11 +3257,18 @@ def stop(
         ),
     ] = Path("."),
 ) -> None:
-    """Stop the workspace sandbox."""
+    """Stop the workspace project sandbox."""
     config, invoker = _resolve_invoker(workspace)
-    name = sandbox_name_for_workspace(workspace)
+    try:
+        target = resolve_workspace_project_target(
+            invoker, config, workspace, require_existing=True
+        )
+    except AgentCircusError as e:
+        typer.echo(f"Error: {e}", err=True)
+        raise typer.Exit(code=1) from e
+    name = target.identity.sandbox_name
     _stop_sandbox(invoker, config, name)
-    typer.echo(f"✓ Stopped {name}")
+    typer.echo(f"✓ Stopped project {target.identity.project_name}")
 
 
 @app.command(name="logs")
@@ -3528,14 +3546,23 @@ def start(
         ),
     ] = Path("."),
 ) -> None:
-    """Start the workspace sandbox and verify dockerd readiness."""
+    """Start the workspace project sandbox and verify dockerd readiness."""
     _fail_on_linked_worktree(workspace)
     config, invoker = _resolve_invoker(workspace)
+    # Ownership before mount repair and port checks: both have effects
+    # a foreign-workspace conflict must not trigger.
+    try:
+        target = resolve_workspace_project_target(
+            invoker, config, workspace, require_existing=True
+        )
+    except AgentCircusError as e:
+        typer.echo(f"Error: {e}", err=True)
+        raise typer.Exit(code=1) from e
+    name = target.identity.sandbox_name
     _repair_guest_path_worktrees(config, workspace)
     _warn_on_missing_worktrees(workspace)
     _warn_on_broken_skill_links(config, workspace)
     _prepare_sandbox_worktrees(config, workspace)
-    name = sandbox_name_for_workspace(workspace)
     # A running sandbox holds its own forwarded ports; only probe before a
     # real start. If the status probe fails, still run the check.
     try:
