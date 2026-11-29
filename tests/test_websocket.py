@@ -282,6 +282,12 @@ def test_new_browser_against_old_proxy_never_sends_hello():
                 received_messages.append(frame)
         except ConnectionError:
             pass
+        finally:
+            # EOF alone never fires connection_lost, so the server keeps
+            # the transport attached and wait_closed() hangs on Python
+            # 3.12 unless the writer is closed here.
+            if not writer.is_closing():
+                writer.close()
 
     async def scenario():
         server = await asyncio.start_server(handler, "127.0.0.1", 0)
