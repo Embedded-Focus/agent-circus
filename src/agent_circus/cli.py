@@ -17,7 +17,7 @@ import webbrowser
 from collections.abc import Callable, Mapping
 from dataclasses import replace
 from pathlib import Path
-from typing import Annotated
+from typing import Annotated, NoReturn
 
 import typer
 
@@ -3163,7 +3163,10 @@ def _ensure_sandbox_running(
         _fail_on_missing_kvm_access()
         _fail_on_occupied_ports(config)
         _warn_on_occupied_router_port(invoker, name)
-        invoker.run(build_start_args(name))
+        try:
+            invoker.run(build_start_args(name))
+        except MsbCommandError as e:
+            _exit_on_boot_error(e)
         _ensure_pi_trust(invoker, config, name, workspace)
         _ensure_agent_config_copies(invoker, name)
         _ensure_host_entries(invoker, config, name)
@@ -3242,7 +3245,7 @@ def _ensure_sandbox_running(
                     err=True,
                 )
                 raise typer.Exit(code=1) from e
-            raise
+            _exit_on_boot_error(e)
         _ensure_pi_trust(invoker, config, name, workspace)
         _ensure_agent_config_copies(invoker, name)
         _ensure_host_entries(invoker, config, name)
@@ -3260,6 +3263,20 @@ def _ensure_sandbox_running(
         _exit_on_hook_failure()
     _ensure_router(invoker, config, name)
     _ensure_daemons(invoker, config, name, workspace)
+
+
+def _exit_on_boot_error(error: MsbCommandError) -> NoReturn:
+    """Report a failed ``msb run`` or ``msb start`` and stop.
+
+    The traceback goes to the debug log only; the user sees the msb
+    message and its remedy hint as one error line.
+
+    :param error: The failure raised by the boot command.
+    :raises typer.Exit: Always, with code 1.
+    """
+    logger.debug("Sandbox boot failed", exc_info=error)
+    typer.echo(f"Error: {error}", err=True)
+    raise typer.Exit(code=1) from error
 
 
 def _stop_sandbox(invoker: MsbInvoker, config: AgentCircusConfig, name: str) -> None:
@@ -3662,7 +3679,10 @@ def start(
         _fail_on_occupied_ports(config)
         _warn_on_occupied_router_port(invoker, name)
     _prepare_ssh_agent(config)
-    invoker.run(build_start_args(name))
+    try:
+        invoker.run(build_start_args(name))
+    except MsbCommandError as e:
+        _exit_on_boot_error(e)
     _ensure_agent_config_copies(invoker, name)
     _ensure_claude_trust(invoker, config, name, workspace)
     _ensure_host_entries(invoker, config, name)

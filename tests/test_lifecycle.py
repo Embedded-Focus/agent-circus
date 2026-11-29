@@ -93,6 +93,10 @@ class FakeInvoker:
             raise MsbCommandError(
                 "msb run failed", returncode=1, stderr=self.behavior["run_stderr"]
             )
+        if args[0] == "run" and self.behavior.get("run_error"):
+            raise MsbCommandError(self.behavior["run_error"], returncode=1)
+        if args[0] == "start" and self.behavior.get("start_error"):
+            raise MsbCommandError(self.behavior["start_error"], returncode=1)
         if args[:2] == ["image", "inspect"]:
             return SimpleNamespace(
                 returncode=self.behavior.get("inspect_rc", 1),
@@ -239,6 +243,28 @@ def test_up_stops_before_boot_without_kvm_access(tmp_path, fake_msb, monkeypatch
     assert result.exit_code == 1
     assert "kvm group" in result.output
     assert not [c for c in fake_msb["calls"] if c[0] == "run"]
+
+
+def test_up_prints_msb_run_failure_without_traceback(tmp_path, fake_msb):
+    fake_msb["run_error"] = (
+        "msb run --name failed with exit code 1: error: failed to start"
+    )
+    result = runner.invoke(app, ["up", "--workspace", str(tmp_path)])
+    assert result.exit_code == 1
+    assert "Error: msb run --name failed" in result.output
+    assert "Traceback" not in result.output
+
+
+def test_start_prints_msb_start_failure_without_traceback(tmp_path, fake_msb):
+    name = sandbox_name_for_workspace(tmp_path)
+    fake_msb["list_output"] = json.dumps([{"name": name, "status": "Stopped"}])
+    fake_msb["start_error"] = (
+        f"msb start --name {name} failed with exit code 1: error: failed to start"
+    )
+    result = runner.invoke(app, ["start", "--workspace", str(tmp_path)])
+    assert result.exit_code == 1
+    assert "Error: msb start --name" in result.output
+    assert "Traceback" not in result.output
 
 
 def test_up_boots_fresh_sandbox_with_documented_workflow(tmp_path, fake_msb):
