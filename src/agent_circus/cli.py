@@ -365,18 +365,70 @@ def version(
             resolve_path=True,
         ),
     ] = Path("."),
+    msb_path: Annotated[
+        bool,
+        typer.Option(
+            "--msb-path",
+            help="Print only the resolved msb binary path (for scripts).",
+        ),
+    ] = False,
 ) -> None:
     """Show agent-circus and msb versions, and verify they match."""
-    print(f"agent-circus {__version__}")
     config = load_config(workspace)
     try:
         binary = resolve_msb_binary(config.binary)
     except AgentCircusError as e:
         print(f"msb binary: not found ({e})")
         raise typer.Exit(code=1) from e
+    if msb_path:
+        print(binary)
+        return
+    print(f"agent-circus {__version__}")
     print(f"msb binary: {binary}")
     actual = check_version(binary)
     print(f"msb version: {actual or 'unknown'}")
+
+
+@app.command(
+    name="msb",
+    context_settings={
+        "allow_extra_args": True,
+        "ignore_unknown_options": True,
+        "help_option_names": [],
+    },
+)
+def msb_(
+    ctx: typer.Context,
+    workspace: Annotated[
+        Path,
+        typer.Option(
+            "--workspace",
+            "-w",
+            help=(
+                "Workspace directory path. Read only when it comes before "
+                "the msb arguments; everything after 'msb' belongs to msb."
+            ),
+            exists=True,
+            file_okay=False,
+            resolve_path=True,
+        ),
+    ] = Path("."),
+) -> None:
+    """Run the resolved msb binary with the given arguments.
+
+    Everything after 'msb' goes to msb unchanged, including --help; msb
+    commands use the internal sandbox name agents-<project>. The binary
+    is the same one all other commands use: [msb] binary from the
+    configuration, then the bundled binary. The exit code is msb's.
+    """
+    config = load_config(workspace)
+    try:
+        binary = resolve_msb_binary(config.binary)
+    except AgentCircusError as e:
+        typer.echo(f"Error: {e}", err=True)
+        raise typer.Exit(code=1) from e
+    result = subprocess.run([str(binary), *ctx.args], check=False)
+    raise typer.Exit(code=result.returncode)
 
 
 @app.command()
