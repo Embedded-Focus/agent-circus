@@ -48,6 +48,7 @@ from .config import (
     exposed_routes,
     load_config,
     load_hook_script,
+    missing_harness_config_dir,
     proxy_url,
     resolve_agent_config_mounts,
     resolve_agent_skill_mounts,
@@ -3918,6 +3919,19 @@ def exec_(
         raise typer.Exit(code=1) from e
     name = target.identity.sandbox_name
     cmd = list(command) if command else list(config.agent.command)
+    # Only a harness that starts here cares about its missing folder; a
+    # missing ~/.claude or ~/.codex is not a problem for other harnesses.
+    missing = missing_harness_config_dir(cmd)
+    if missing is not None:
+        harness, host_dir = missing
+        logger.warning(
+            "Host config directory %s for %s not found; the harness starts "
+            "without host config and credentials. Log in inside the guest or "
+            "create the directory, then re-create the sandbox: agent-circus "
+            "rm -f && agent-circus up.",
+            host_dir,
+            harness,
+        )
     guest_workdir = workdir or resolve_agent_workdir(config, workspace)
 
     try:

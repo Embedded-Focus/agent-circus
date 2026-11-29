@@ -26,6 +26,7 @@ from agent_circus.cli import (
 from agent_circus.config import (
     AdditionalDir,
     AgentCircusConfig,
+    missing_harness_config_dir,
     resolve_agent_config_mounts,
 )
 from agent_circus.exceptions import MsbCommandError
@@ -78,14 +79,40 @@ def test_build_copy_args_targets_guest_by_name():
     assert args == ["copy", "-q", "/host/file.json", "agents-demo:/root/file.json"]
 
 
-def test_resolve_agent_config_mounts_skips_missing_dir_with_warning(
-    isolated_home, caplog
-):
-    with caplog.at_level(logging.WARNING):
+def test_resolve_agent_config_mounts_skips_missing_dir_silently(isolated_home, caplog):
+    with caplog.at_level(logging.DEBUG):
         mounts = resolve_agent_config_mounts()
     assert mounts == []
     assert "skipping" in caplog.text
     assert "claude-code" in caplog.text
+    assert not [r for r in caplog.records if r.levelno == logging.WARNING]
+
+
+def test_missing_harness_config_dir_reports_claude_without_folder(isolated_home):
+    result = missing_harness_config_dir(["claude"])
+    assert result is not None
+    harness, host_dir = result
+    assert harness == "claude-code"
+    assert host_dir == isolated_home / ".claude"
+
+
+def test_missing_harness_config_dir_ignores_existing_folder(isolated_home):
+    (isolated_home / ".claude").mkdir()
+    assert missing_harness_config_dir(["claude"]) is None
+
+
+def test_missing_harness_config_dir_ignores_other_commands(isolated_home):
+    assert missing_harness_config_dir(["pi"]) is None
+    assert missing_harness_config_dir(["bash"]) is None
+    assert missing_harness_config_dir([]) is None
+
+
+def test_missing_harness_config_dir_uses_command_basename(isolated_home):
+    result = missing_harness_config_dir(["/usr/local/bin/codex-acp"])
+    assert result is not None
+    harness, host_dir = result
+    assert harness == "codex"
+    assert host_dir == isolated_home / ".codex"
 
 
 def test_resolve_agent_config_mounts_includes_existing_dirs_only(isolated_home, caplog):

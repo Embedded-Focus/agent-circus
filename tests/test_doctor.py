@@ -517,15 +517,16 @@ def test_check_config_paths_fails_on_non_directory_source(tmp_path):
     assert "not a directory" in (result.detail or "")
 
 
-def test_check_config_paths_warns_on_missing_agent_config_dir(tmp_path, monkeypatch):
+def test_check_config_paths_passes_with_missing_agent_config_dir(tmp_path, monkeypatch):
     home = tmp_path / "home"
     home.mkdir()
     monkeypatch.setenv("HOME", str(home))
     config = parse_config({"msb": {"mounts": {".": "/workspace"}}})
     result = check_config_paths(config, tmp_path)
-    assert result.status is WARN
-    assert result.remedy is not None
-    assert "rm -f" in result.remedy
+    assert result.status is PASS
+    assert result.summary == "All required host paths exist."
+    assert str(home / ".claude") in (result.detail or "")
+    assert result.remedy is None
 
 
 def test_check_workspace_worktree_passes_in_main_checkout(tmp_path):

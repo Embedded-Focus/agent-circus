@@ -291,6 +291,19 @@ def test_parse_env_assignments():
         parse_env_assignments(["=value"])
 
 
+def test_exec_warns_when_harness_folder_is_missing(tmp_path, fake_msb, monkeypatch):
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))  # no ~/.claude in the fake home
+    result = runner.invoke(app, ["exec", "--workspace", str(tmp_path), "--", "claude"])
+    assert result.exit_code == 0
+    # The warning goes through logging (stderr), not typer.echo, so ACP
+    # mode never writes it to stdout; CliRunner captures stderr too.
+    assert "Host config directory" in result.output
+    assert ".claude" in result.output
+    assert "claude-code" in result.output
+
+
 def test_exec_defaults_to_configured_agent_command(tmp_path, fake_msb):
     result = runner.invoke(app, ["exec", "--workspace", str(tmp_path)])
     assert result.exit_code == 0

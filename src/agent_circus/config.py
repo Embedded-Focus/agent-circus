@@ -203,11 +203,22 @@ ROUTER_STATUS_API = 1
 #: the guest paths live under ``/root``. The mount carries the harness's
 #: credentials file (``.credentials.json`` / ``auth.json``) so token
 #: refreshes persist to the host, and is applied at sandbox creation when
-#: the host directory exists (missing directories are skipped with a
-#: warning). msb fixes mounts at creation, so changes require a re-create.
+#: the host directory exists (missing directories are skipped silently at
+#: creation; ``exec`` warns when it starts that harness). msb fixes mounts
+#: at creation, so changes require a re-create.
 AGENT_CONFIG_DIR_MOUNTS: dict[str, tuple[str, str]] = {
     "claude-code": (".claude", "/root/.claude"),
     "codex": (".codex", "/root/.codex"),
+}
+
+#: Maps the first word of an ``exec`` command to the harness whose config
+#: directory matters to it. ``exec`` warns when it starts one of these
+#: harnesses and the harness's host config directory is missing.
+HARNESS_COMMANDS: dict[str, str] = {
+    "claude": "claude-code",
+    "claude-agent-acp": "claude-code",
+    "codex": "codex",
+    "codex-acp": "codex",
 }
 
 #: Host agent harness config files copied into the guest (one-way) after
@@ -1039,13 +1050,15 @@ def resolve_agent_config_mounts(
     """Return bind mounts for existing agent harness config directories.
 
     Iterates :data:`AGENT_CONFIG_DIR_MOUNTS`, keeps every entry whose host
-    directory (``$HOME/<dir>``) exists, and logs a warning for each missing
-    one so silent skips stay visible. Guest paths assume the agent-circus
+    directory (``$HOME/<dir>``) exists, and logs each missing one at debug
+    level. Most users work with one harness only, so a missing folder of
+    another harness is not a problem; ``exec`` warns when it starts a
+    harness whose folder is missing. Guest paths assume the agent-circus
     image's root user.
 
     :param environ: Environment mapping for the ``$HOME`` lookup, defaults
         to :data:`os.environ`.
-    :param warn_missing: Log a warning for each missing directory; callers
+    :param warn_missing: Log missing directories at debug level; callers
         that only need the mount list pass ``False``.
     :returns: ``(host directory, guest path)`` pairs in declaration order.
     """
@@ -1056,7 +1069,7 @@ def resolve_agent_config_mounts(
         host_dir = home / below_home
         if not host_dir.is_dir():
             if warn_missing:
-                logger.warning(
+                logger.debug(
                     "Host config directory %s for %s not found; skipping its "
                     "sandbox mount (the harness starts without host config and "
                     "credentials). Log in inside the guest or create the "
@@ -1068,6 +1081,36 @@ def resolve_agent_config_mounts(
             continue
         mounts.append((str(host_dir), guest))
     return mounts
+
+
+def missing_harness_config_dir(
+    command: list[str], environ: Mapping[str, str] | None = None
+) -> tuple[str, Path] | None:
+    """Check whether a command starts a harness with a missing config dir.
+
+    Looks at the base name of the command's first word, resolves the
+    harness through :data:`HARNESS_COMMANDS`, and checks the harness's
+    host config directory from :data:`AGENT_CONFIG_DIR_MOUNTS`.
+
+    :param command: The command argv that ``exec`` will run.
+    :param environ: Environment mapping for the ``$HOME`` lookup,
+        defaults to :data:`os.environ`.
+    :returns: ``(harness, host directory)`` when the command starts a
+        harness whose folder below ``$HOME`` does not exist, else
+        ``None``.
+    """
+    if not command:
+        return None
+    harness = HARNESS_COMMANDS.get(Path(command[0]).name)
+    if harness is None:
+        return None
+    env = os.environ if environ is None else environ
+    home = Path(env.get("HOME", str(Path.home())))
+    below_home, _guest = AGENT_CONFIG_DIR_MOUNTS[harness]
+    host_dir = home / below_home
+    if host_dir.is_dir():
+        return None
+    return harness, host_dir
 
 
 def resolve_agent_skill_mounts(

@@ -923,8 +923,9 @@ def check_config_paths(config: AgentCircusConfig, workspace: Path) -> DoctorResu
 
     Required mount sources (the workspace mount, ``additional_dirs``)
     must exist and be directories; startup would fail without them, so
-    a missing one fails. Optional agent harness config directories stay
-    a warning, because normal startup already skips them.
+    a missing one fails. Optional agent harness config directories are
+    listed as detail of a passing check, because most users work with
+    one harness only and normal startup already skips them.
 
     :param config: Resolved agent-circus configuration.
     :param workspace: Workspace directory.
@@ -973,15 +974,12 @@ def check_config_paths(config: AgentCircusConfig, workspace: Path) -> DoctorResu
     if warnings:
         return DoctorResult(
             "config.paths",
-            DoctorStatus.WARN,
-            f"{len(warnings)} optional agent config directory(ies) are missing.",
+            DoctorStatus.PASS,
+            "All required host paths exist.",
             detail="\n".join(warnings),
-            remedy="Create the directory or log in inside the guest, then "
-            "re-create the sandbox to mount it: agent-circus rm -f && "
-            "agent-circus up.",
         )
     return DoctorResult(
-        "config.paths", DoctorStatus.PASS, "All configured host paths exist."
+        "config.paths", DoctorStatus.PASS, "All required host paths exist."
     )
 
 
