@@ -916,7 +916,7 @@ def _fail_on_missing_kvm_access() -> None:
     """
     problem = kvm_access_problem()
     if problem is not None:
-        typer.echo(f"Error: {problem}", err=True)
+        typer.echo(f"Error: {problem.summary} {problem.remedy}", err=True)
         raise typer.Exit(code=1)
 
 
@@ -3118,6 +3118,8 @@ def _ensure_sandbox_running(
                 err=True,
             )
             raise typer.Exit(code=1)
+        # Check before the multi-minute image build, not after it.
+        _fail_on_missing_kvm_access()
         _build_and_import_image(
             invoker,
             engine=engine,
@@ -3159,8 +3161,8 @@ def _ensure_sandbox_running(
         return
 
     if existing is not None:
-        logger.info("Starting existing sandbox %s...", name)
         _fail_on_missing_kvm_access()
+        logger.info("Starting existing sandbox %s...", name)
         _fail_on_occupied_ports(config)
         _warn_on_occupied_router_port(invoker, name)
         try:

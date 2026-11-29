@@ -71,8 +71,7 @@ from .gitworktree import (
 )
 from .hostports import find_occupied_ports
 from .msb import (
-    KVM_ENABLE_REMEDY,
-    KVM_GROUP_REMEDY,
+    KvmProblem,
     MsbCommandError,
     MsbInvoker,
     expected_msb_version,
@@ -368,7 +367,7 @@ def check_host_git(runner: Callable[[], str | None] = _run_git_version) -> Docto
 
 
 def check_host_kvm(
-    problem: Callable[[], str | None] = kvm_access_problem,
+    problem: Callable[[], KvmProblem | None] = kvm_access_problem,
 ) -> DoctorResult:
     """Check that the current user can read and write ``/dev/kvm``.
 
@@ -376,17 +375,16 @@ def check_host_kvm(
     warning. The check only applies on Linux; on other platforms
     :func:`kvm_access_problem` reports no problem.
 
-    :param problem: Returns the KVM problem text, or ``None`` when KVM
-        is usable. Overridable for tests.
+    :param problem: Returns the KVM problem, or ``None`` when KVM is
+        usable. Overridable for tests.
     :returns: The ``host.kvm`` result.
     """
-    text = problem()
-    if text is None:
+    kvm = problem()
+    if kvm is None:
         return DoctorResult(
             "host.kvm", DoctorStatus.PASS, "The current user can use /dev/kvm."
         )
-    remedy = KVM_GROUP_REMEDY if "kvm group" in text else KVM_ENABLE_REMEDY
-    return DoctorResult("host.kvm", DoctorStatus.FAIL, text, remedy=remedy)
+    return DoctorResult("host.kvm", DoctorStatus.FAIL, kvm.summary, remedy=kvm.remedy)
 
 
 def check_config_parse(

@@ -43,7 +43,7 @@ from agent_circus.exceptions import (
     MsbNotFoundError,
 )
 from agent_circus.hostports import pick_free_port
-from agent_circus.msb import MsbCommandError
+from agent_circus.msb import KvmProblem, MsbCommandError
 
 PASS = DoctorStatus.PASS
 WARN = DoctorStatus.WARN
@@ -282,14 +282,20 @@ def test_check_host_kvm_passes_with_access():
 
 def test_check_host_kvm_fails_without_access():
     result = check_host_kvm(
-        problem=lambda: (
-            "You cannot use KVM: you have no read and write access to "
-            "/dev/kvm. Add your account to the kvm group with: "
-            "sudo usermod -aG kvm $USER. Then log out and log in again."
+        problem=lambda: KvmProblem(
+            summary=(
+                "You cannot use KVM: you have no read and write access to /dev/kvm."
+            ),
+            remedy=(
+                "Add your account to the kvm group with: "
+                "sudo usermod -aG kvm $USER. Then log out and log in again."
+            ),
         )
     )
     assert result.status is FAIL
-    assert "kvm group" in result.summary
+    assert "read and write access" in result.summary
+    # The remedy appears once, in its own field, not in the summary.
+    assert "usermod" not in result.summary
     assert result.remedy is not None
     assert "usermod -aG kvm" in result.remedy
 

@@ -28,6 +28,7 @@ from agent_circus.gitconfig import (
     GIT_GUEST_SIGNING_KEY,
 )
 from agent_circus.gitworktree import GIT_WRAPPER_GUEST_PATH
+from agent_circus.msb import KvmProblem
 from agent_circus.ssh_agent import agent_link_path
 from agent_circus.volumes import format_capacity
 
@@ -60,6 +61,20 @@ def capture_cli_debug_records():
     finally:
         cli_logger.removeHandler(handler)
         cli_logger.setLevel(old_level)
+
+
+def kvm_group_problem() -> KvmProblem:
+    """Return the KVM problem for an account outside the ``kvm`` group.
+
+    :returns: The no-access problem with its remedy.
+    """
+    return KvmProblem(
+        summary=("You cannot use KVM: you have no read and write access to /dev/kvm."),
+        remedy=(
+            "Add your account to the kvm group with: "
+            "sudo usermod -aG kvm $USER. Then log out and log in again."
+        ),
+    )
 
 
 def debug_messages(records: list[logging.LogRecord]) -> list[str]:
@@ -230,18 +245,23 @@ def test_up_errors_when_image_missing_without_build(tmp_path, fake_msb):
 
 
 def test_up_stops_before_boot_without_kvm_access(tmp_path, fake_msb, monkeypatch):
-    monkeypatch.setattr(
-        cli_module,
-        "kvm_access_problem",
-        lambda *a, **k: (
-            "You cannot use KVM: you have no read and write access to "
-            "/dev/kvm. Add your account to the kvm group with: "
-            "sudo usermod -aG kvm $USER. Then log out and log in again."
-        ),
-    )
+    monkeypatch.setattr(cli_module, "kvm_access_problem", kvm_group_problem)
     result = runner.invoke(app, ["up", "--workspace", str(tmp_path)])
     assert result.exit_code == 1
     assert "kvm group" in result.output
+    assert not [c for c in fake_msb["calls"] if c[0] == "run"]
+
+
+def test_up_build_stops_before_image_build_without_kvm_access(
+    tmp_path, fake_msb, monkeypatch
+):
+    fake_msb["inspect_rc"] = 1  # no cached image, so up --build would build
+    monkeypatch.setattr(cli_module, "kvm_access_problem", kvm_group_problem)
+    result = runner.invoke(app, ["up", "--build", "--workspace", str(tmp_path)])
+    assert result.exit_code == 1
+    assert "kvm group" in result.output
+    # No host build/save command ran: the check fires before the build.
+    assert fake_msb["host_calls"] == []
     assert not [c for c in fake_msb["calls"] if c[0] == "run"]
 
 

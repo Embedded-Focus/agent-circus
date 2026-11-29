@@ -16,6 +16,7 @@ import re
 import shutil
 import subprocess
 import sys
+from dataclasses import dataclass
 from importlib.metadata import PackageNotFoundError
 from importlib.metadata import version as _dist_version
 from pathlib import Path
@@ -41,9 +42,24 @@ KVM_GROUP_REMEDY = (
 )
 
 
+@dataclass(frozen=True)
+class KvmProblem:
+    """A KVM problem on the host, with its user-facing remedy.
+
+    Summary and remedy are separate fields so that the CLI can print
+    them together while the doctor report shows the remedy only once,
+    in its own column.
+    """
+
+    #: One short sentence that names the problem.
+    summary: str
+    #: The command or action that fixes the problem.
+    remedy: str
+
+
 def kvm_access_problem(
     device: Path = KVM_DEVICE, *, platform: str | None = None
-) -> str | None:
+) -> KvmProblem | None:
     """Check that the current user can read and write the KVM device.
 
     Without this access a sandbox boot stops with SIGABRT, and neither
@@ -54,19 +70,24 @@ def kvm_access_problem(
     :param platform: Platform identifier to gate the check; defaults to
         :data:`sys.platform`. The check only applies on Linux and always
         passes elsewhere.
-    :returns: A user-facing problem description, or ``None`` when the
-        device is usable (or the check does not apply).
+    :returns: The problem and its remedy, or ``None`` when the device
+        is usable (or the check does not apply).
     """
     if platform is None:
         platform = sys.platform
     if not platform.startswith("linux"):
         return None
     if not device.exists():
-        return f"KVM is not available: {device} does not exist. {KVM_ENABLE_REMEDY}"
+        return KvmProblem(
+            summary=f"KVM is not available: {device} does not exist.",
+            remedy=KVM_ENABLE_REMEDY,
+        )
     if not os.access(device, os.R_OK | os.W_OK):
-        return (
-            f"You cannot use KVM: you have no read and write access to "
-            f"{device}. {KVM_GROUP_REMEDY}"
+        return KvmProblem(
+            summary=(
+                f"You cannot use KVM: you have no read and write access to {device}."
+            ),
+            remedy=KVM_GROUP_REMEDY,
         )
     return None
 
