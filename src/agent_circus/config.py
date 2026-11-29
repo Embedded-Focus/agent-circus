@@ -4,9 +4,9 @@ agent-circus reads the project ``.agent-circus/config.toml`` file, plus a
 user-global config. The ``[msb]`` table holds the settings that map
 directly to the msb binary: ``msb.binary``, ``[msb.sandbox]``,
 ``[msb.network]``, and ``[msb.mounts]``. All other agent-circus settings
-live in top-level tables (``[image]``, ``[agent]``, ``[tracing]``,
-``[skills]``, ``[[daemons]``, ``[hooks]``, ``[env]``). Unknown or
-misplaced config keys stop the command with a
+live in top-level tables (``[project]``, ``[image]``, ``[agent]``,
+``[tracing]``, ``[skills]``, ``[[daemons]``, ``[hooks]``, ``[env]``).
+Unknown or misplaced config keys stop the command with a
 :class:`ConfigurationError`.
 """
 
@@ -43,6 +43,7 @@ USER_CONFIG_DIR_ENV_VAR = "XDG_CONFIG_HOME"
 SUPPORTED_TOP_LEVEL_KEYS: frozenset[str] = frozenset(
     {
         "msb",
+        "project",
         "logging",
         "env",
         "env_passthrough",
@@ -108,10 +109,33 @@ DEFAULT_DOCKER_STOP_TIMEOUT = 20
 
 DEFAULT_NETWORK_MODE = "public,private"
 DEFAULT_AGENT_COMMAND: tuple[str, ...] = ("pi",)
+
+#: Internal prefix of every agent-circus sandbox name. The prefix is
+#: reserved for agent-circus: project names must not start with it, so
+#: ``agents-<project name>`` stays unambiguous in both directions (see
+#: :func:`project_name_from_sandbox_name`).
+DEFAULT_SANDBOX_NAME_PREFIX = "agents"
+
+#: Largest accepted project name. The derived sandbox name
+#: ``agents-<project>`` is used as a URL subdomain, so the pair must fit
+#: one DNS label of 63 characters.
+MAX_PROJECT_NAME_LENGTH = 63 - len(DEFAULT_SANDBOX_NAME_PREFIX) - 1
+
+#: Canonical project-name grammar: lowercase letters, digits, and
+#: hyphens, starting and ending with a letter or digit, no reserved
+#: ``agents-`` prefix. Explicit ``[project] name`` values must already
+#: match; only the default name is sanitized (see
+#: :func:`sanitize_project_name`).
+PROJECT_NAME_PATTERN = re.compile(
+    r"^[a-z0-9](?:[a-z0-9-]{0," + str(MAX_PROJECT_NAME_LENGTH - 2) + r"}[a-z0-9])?$"
+)
+
+#: Sandbox-name prefix that project names may not start with, with the
+#: trailing hyphen that separates it from the project name.
+_RESERVED_PROJECT_PREFIX = f"{DEFAULT_SANDBOX_NAME_PREFIX}-"
 DEFAULT_WORKDIR = "/workspace"
 #: Default host bind address for published ports (msb's own default too).
 DEFAULT_PORT_HOST = "127.0.0.1"
-DEFAULT_SANDBOX_NAME_PREFIX = "agents"
 DEFAULT_MOUNTS: dict[str, str] = {".": "/workspace"}
 ADDITIONAL_DIRS_GUEST_BASE = "/workspaces"
 
@@ -289,6 +313,20 @@ def docker_enabled(config: AgentCircusConfig) -> bool:
         return True
     root_disk = config.sandbox.root_disk
     return root_disk is not None and root_disk.startswith("flat:")
+
+
+@dataclass(frozen=True)
+class ProjectConfig:
+    """Public project identity settings (``[project]``).
+
+    :ivar name: Explicit canonical project name, or ``None`` to derive
+        the name from the workspace directory name (see
+        :func:`resolve_project_name`). Unlike the derived default, an
+        explicit name is used verbatim and must already be canonical;
+        parsing rejects invalid values instead of sanitizing them.
+    """
+
+    name: str | None = None
 
 
 @dataclass(frozen=True)
@@ -546,6 +584,7 @@ class AgentCircusConfig:
     """Resolved agent-circus configuration.
 
     :ivar binary: Optional explicit path to the ``msb`` binary.
+    :ivar project: Public project identity settings (``[project]``).
     :ivar image: Image build/import settings.
     :ivar sandbox: Sandbox resource settings.
     :ivar network: Network profile settings.
@@ -584,6 +623,7 @@ class AgentCircusConfig:
     """
 
     binary: str | None = None
+    project: ProjectConfig = field(default_factory=ProjectConfig)
     image: ImageConfig = field(default_factory=ImageConfig)
     sandbox: SandboxConfig = field(default_factory=SandboxConfig)
     network: NetworkConfig = field(default_factory=NetworkConfig)
@@ -739,13 +779,115 @@ def warn_legacy_deploy_mode(workspace: Path) -> None:
         _DEPLOY_MODE_WARNED = True
 
 
+def validate_project_name(name: str) -> str:
+    """Validate a project name against the canonical grammar.
+
+    Used for explicit ``[project] name`` values and for names the CLI
+    accepts as public identifiers. Such names are used verbatim, so they
+    must already be canonical; they are never sanitized here.
+
+    :param name: Candidate project name.
+    :returns: The validated name, unchanged.
+    :raises ConfigurationError: If the name is not a non-empty string,
+        violates :data:`PROJECT_NAME_PATTERN`, or starts with the
+        reserved ``agents-`` prefix.
+    """
+    if not isinstance(name, str) or not name:
+        raise ConfigurationError("A project name must be a non-empty string")
+    if name.startswith(_RESERVED_PROJECT_PREFIX):
+        raise ConfigurationError(
+            f"Project name {name!r} uses the reserved "
+            f"{_RESERVED_PROJECT_PREFIX!r} prefix, which agent-circus uses "
+            "for internal sandbox names"
+        )
+    if not PROJECT_NAME_PATTERN.fullmatch(name):
+        raise ConfigurationError(
+            f"Project name {name!r} is not a canonical project name "
+            "(lowercase letters, digits and hyphens, no leading or trailing "
+            f"hyphen, at most {MAX_PROJECT_NAME_LENGTH} characters)"
+        )
+    return name
+
+
+def resolve_project_name(config: AgentCircusConfig | None, workspace: Path) -> str:
+    """Return the public project name for a workspace.
+
+    An explicit ``[project] name`` wins; it is validated again here so
+    programmatically built configurations cannot bypass the grammar.
+    Without one, the workspace directory name is sanitized into a
+    candidate (see :func:`sanitize_project_name`). The sanitized default
+    is validated too: a directory whose name cannot become a canonical
+    project name fails instead of producing an unclassifiable sandbox.
+
+    :param config: Resolved configuration, or ``None`` to ignore any
+        configured name and use the sanitized workspace directory name.
+    :param workspace: Workspace directory.
+    :returns: The canonical project name.
+    :raises ConfigurationError: If no canonical project name can be
+        resolved; the message names the ``[project]`` escape hatch.
+    """
+    explicit = config.project.name if config is not None else None
+    if explicit is not None:
+        return validate_project_name(explicit)
+    candidate = sanitize_project_name(workspace.name)
+    if not candidate:
+        raise ConfigurationError(
+            f"Cannot derive a sandbox name from workspace {str(workspace)!r}: "
+            "the directory name is not a valid project name. Set "
+            '[project] name = "my-project" in .agent-circus/config.toml.'
+        )
+    try:
+        return validate_project_name(candidate)
+    except ConfigurationError as e:
+        raise ConfigurationError(
+            f"Cannot derive a sandbox name from workspace {str(workspace)!r}: {e} "
+            'Set [project] name = "my-project" in .agent-circus/config.toml.'
+        ) from e
+
+
+def sandbox_name_for_project(project_name: str) -> str:
+    """Derive the internal sandbox name of a project.
+
+    :param project_name: Canonical project name (see
+        :func:`validate_project_name`).
+    :returns: ``agents-<project name>``.
+    """
+    return f"{DEFAULT_SANDBOX_NAME_PREFIX}-{project_name}"
+
+
+def project_name_from_sandbox_name(sandbox_name: str) -> str | None:
+    """Extract the project name from an internal sandbox name.
+
+    The inverse of :func:`sandbox_name_for_project`. Because project
+    names may not start with the reserved prefix, the mapping is
+    unambiguous in both directions.
+
+    :param sandbox_name: Candidate sandbox name.
+    :returns: The canonical project name, or ``None`` when the name is
+        outside the ``agents-`` namespace (a plain msb sandbox) or its
+        remainder is not a canonical project name (including the bare
+        ``agents-`` name).
+    """
+    if not sandbox_name.startswith(_RESERVED_PROJECT_PREFIX):
+        return None
+    candidate = sandbox_name[len(_RESERVED_PROJECT_PREFIX) :]
+    try:
+        return validate_project_name(candidate)
+    except ConfigurationError:
+        return None
+
+
 def sanitize_project_name(name: str) -> str:
-    """Sanitize a project name for use in sandbox names.
+    """Sanitize a raw directory name into a default project name.
 
     Lowercases, replaces runs of non-alphanumeric characters with a single
-    hyphen, and strips leading/trailing hyphens.
+    hyphen, and strips leading/trailing hyphens. This sanitization is for
+    the *derived default* only: an explicit ``[project] name`` is not
+    sanitized, it must already be canonical (see
+    :func:`validate_project_name`). The result is a candidate, not a
+    guarantee: :func:`resolve_project_name` validates it.
 
-    :param name: Raw project name (usually the workspace directory name).
+    :param name: Raw name (usually the workspace directory name).
     :returns: Sanitized name; empty string if nothing remains.
     """
     sanitized = re.sub(r"[^a-z0-9]+", "-", name.lower()).strip("-")
@@ -959,29 +1101,71 @@ def resolve_agent_skill_mounts(
     return mounts
 
 
-def sandbox_name_for_workspace(workspace: Path) -> str:
-    """Derive the sandbox name for a workspace.
+def sandbox_name_for_workspace(
+    workspace: Path, config: AgentCircusConfig | None = None
+) -> str:
+    """Derive the internal sandbox name for a workspace.
+
+    This is the project-identity rule in one place: the public project
+    name (see :func:`resolve_project_name`) becomes the internal
+    ``agents-<project name>`` sandbox name.
 
     :param workspace: Workspace directory.
-    :returns: ``agents-<sanitized project name>``.
-    :raises ConfigurationError: If the sanitized name is empty.
+    :param config: Resolved configuration; ``None`` ignores an explicit
+        ``[project] name`` and uses the sanitized workspace directory
+        name.
+    :returns: ``agents-<project name>``.
+    :raises ConfigurationError: If no canonical project name can be
+        resolved.
     """
-    project = sanitize_project_name(workspace.name)
-    if not project:
-        raise ConfigurationError(
-            f"Cannot derive a sandbox name from workspace {str(workspace)!r}"
-        )
-    return f"{DEFAULT_SANDBOX_NAME_PREFIX}-{project}"
+    return sandbox_name_for_project(resolve_project_name(config, workspace))
 
 
-def docker_volume_name_for_workspace(workspace: Path) -> str:
+def docker_volume_name_for_sandbox(sandbox_name: str) -> str:
+    """Derive the persistent docker volume name of a sandbox.
+
+    :param sandbox_name: Internal sandbox name (``agents-<project>``).
+    :returns: ``<sandbox name>-docker``.
+    """
+    return f"{sandbox_name}{DOCKER_VOLUME_SUFFIX}"
+
+
+def docker_volume_name_for_workspace(
+    workspace: Path, config: AgentCircusConfig | None = None
+) -> str:
     """Derive the persistent docker volume name for a workspace.
 
     :param workspace: Workspace directory.
-    :returns: ``agents-<sanitized project name>-docker``.
-    :raises ConfigurationError: If the sanitized name is empty.
+    :param config: Resolved configuration; ``None`` ignores an explicit
+        ``[project] name`` (see :func:`sandbox_name_for_workspace`).
+    :returns: ``agents-<project name>-docker``.
+    :raises ConfigurationError: If no canonical project name can be
+        resolved.
     """
-    return f"{sandbox_name_for_workspace(workspace)}{DOCKER_VOLUME_SUFFIX}"
+    return docker_volume_name_for_sandbox(sandbox_name_for_workspace(workspace, config))
+
+
+def _parse_project(raw: Any) -> ProjectConfig:
+    """Parse the ``[project]`` table.
+
+    An explicit ``name`` must already be canonical: it is validated with
+    :func:`validate_project_name` and never sanitized, so a typo fails
+    the command instead of silently renaming the project.
+
+    :param raw: Raw table value or ``None``.
+    :returns: Parsed project identity settings.
+    :raises ConfigurationError: If the table is malformed or the name is
+        not canonical.
+    """
+    if raw is None:
+        return ProjectConfig()
+    if not isinstance(raw, dict):
+        raise ConfigurationError("project must be a table")
+    _reject_unknown_keys(raw, "project", ("name",))
+    name = raw.get("name")
+    if name is not None:
+        name = validate_project_name(name)
+    return ProjectConfig(name=name)
 
 
 def _parse_image(raw: Any) -> ImageConfig:
@@ -1925,6 +2109,7 @@ def parse_config(config: dict[str, Any]) -> AgentCircusConfig:
     git = _parse_git(config.get("git"))
     return AgentCircusConfig(
         binary=binary,
+        project=_parse_project(config.get("project")),
         image=_parse_image(config.get("image")),
         sandbox=_parse_sandbox(msb_raw.get("sandbox")),
         network=_parse_network(msb_raw.get("network")),

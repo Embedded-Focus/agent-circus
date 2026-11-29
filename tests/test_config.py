@@ -2,19 +2,28 @@
 
 import logging
 import re
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
 
 from agent_circus.config import (
     _WARNED_KEYS,
+    MAX_PROJECT_NAME_LENGTH,
+    PROJECT_NAME_PATTERN,
+    ProjectConfig,
     SshConfig,
+    docker_volume_name_for_sandbox,
     effective_mounts,
     get_user_config_path,
     load_config,
     parse_config,
+    project_name_from_sandbox_name,
+    resolve_project_name,
+    sandbox_name_for_project,
     sandbox_name_for_workspace,
     sanitize_project_name,
+    validate_project_name,
 )
 from agent_circus.exceptions import ConfigurationError
 
@@ -284,6 +293,120 @@ def test_sandbox_name_for_workspace(tmp_path):
 def test_sandbox_name_for_workspace_rejects_empty_project(tmp_path):
     with pytest.raises(ConfigurationError, match="Cannot derive a sandbox name"):
         sandbox_name_for_workspace(tmp_path / "...")
+
+
+def test_sandbox_name_for_workspace_rejects_reserved_prefix_derivation(tmp_path):
+    """A directory sanitizing into the reserved prefix fails with the [project] hint."""
+    with pytest.raises(ConfigurationError, match=r"\[project\] name"):
+        sandbox_name_for_workspace(tmp_path / "Agents_Foo")
+
+
+def test_parse_config_project_table_defaults_to_none():
+    assert parse_config({}).project.name is None
+    assert parse_config({"project": {}}).project.name is None
+
+
+def test_parse_config_reads_project_name():
+    config = parse_config({"project": {"name": "personal-learning"}})
+    assert config.project.name == "personal-learning"
+
+
+def test_load_config_merges_project_name_from_project_layer(tmp_path):
+    """[project] merges like other tables: the project file wins."""
+    user_dir = tmp_path / "userconfig"
+    (user_dir / "agent-circus").mkdir(parents=True)
+    (user_dir / "agent-circus" / "config.toml").write_bytes(
+        b'[project]\nname = "user-name"\n'
+    )
+    project_dir = tmp_path / "project"
+    (project_dir / ".agent-circus").mkdir(parents=True)
+    (project_dir / ".agent-circus" / "config.toml").write_bytes(
+        b'[project]\nname = "personal-learning"\n'
+    )
+    config = load_config(project_dir, {"XDG_CONFIG_HOME": str(user_dir)})
+    assert config.project.name == "personal-learning"
+
+
+@pytest.mark.parametrize(
+    ("raw", "message"),
+    [
+        ({"project": "x"}, "project must be a table"),
+        ({"project": {"name": ""}}, "non-empty string"),
+        ({"project": {"name": 1}}, "non-empty string"),
+        ({"project": {"name": "My Project"}}, "not a canonical project name"),
+        ({"project": {"name": "-lead"}}, "not a canonical project name"),
+        ({"project": {"name": "trail-"}}, "not a canonical project name"),
+        ({"project": {"name": "under_score"}}, "not a canonical project name"),
+        ({"project": {"name": "a" * 57}}, "not a canonical project name"),
+        (
+            {"project": {"name": "agents-stempelwerk"}},
+            "reserved",
+        ),
+        ({"project": {"bogus": 1}}, "project has unknown key"),
+    ],
+)
+def test_parse_config_rejects_malformed_project_values(raw, message):
+    with pytest.raises(ConfigurationError, match=message):
+        parse_config(raw)
+
+
+def test_parse_config_accepts_longest_and_single_character_project_names():
+    assert parse_config({"project": {"name": "a" * MAX_PROJECT_NAME_LENGTH}})
+    assert parse_config({"project": {"name": "a"}})
+
+
+def test_project_name_pattern_fits_dns_label_with_prefix():
+    """agents-<max project name> stays within one 63-character DNS label."""
+    longest = "a" * MAX_PROJECT_NAME_LENGTH
+    assert len(sandbox_name_for_project(longest)) <= 63
+    assert len(PROJECT_NAME_PATTERN.pattern) > 0
+
+
+def test_validate_project_name_rejects_non_string():
+    with pytest.raises(ConfigurationError, match="non-empty string"):
+        validate_project_name(42)  # ty: ignore[invalid-argument-type]
+
+
+def test_resolve_project_name_prefers_explicit_name(tmp_path):
+    config = parse_config({"project": {"name": "personal-learning"}})
+    assert resolve_project_name(config, tmp_path / "learning") == "personal-learning"
+
+
+def test_resolve_project_name_defaults_to_sanitized_basename(tmp_path):
+    assert resolve_project_name(None, tmp_path / "My Repo") == "my-repo"
+
+
+def test_resolve_project_name_validates_explicit_name_again(tmp_path):
+    """A hand-built config cannot bypass the grammar."""
+    config = parse_config({"project": {"name": "ok-name"}})
+    broken = replace(config, project=ProjectConfig(name="Not_Canonical"))
+    with pytest.raises(ConfigurationError, match="not a canonical project name"):
+        resolve_project_name(broken, tmp_path)
+
+
+def test_sandbox_name_for_project_and_extraction_roundtrip():
+    sandbox = sandbox_name_for_project("stempelwerk")
+    assert sandbox == "agents-stempelwerk"
+    assert project_name_from_sandbox_name(sandbox) == "stempelwerk"
+
+
+@pytest.mark.parametrize(
+    "sandbox_name",
+    [
+        "agents-",
+        "database-test",
+        "agents-With-Caps",
+        "agents--double",
+        "agents-agents-x",
+        "agents-" + "a" * (MAX_PROJECT_NAME_LENGTH + 1),
+    ],
+)
+def test_project_name_from_sandbox_name_rejects_invalid(sandbox_name):
+    assert project_name_from_sandbox_name(sandbox_name) is None
+
+
+def test_docker_volume_name_for_sandbox_extends_internal_name():
+    assert docker_volume_name_for_sandbox("agents-x") == "agents-x-docker"
 
 
 def test_parse_additional_dirs_with_defaults_and_explicit_fields():

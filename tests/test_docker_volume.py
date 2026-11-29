@@ -58,6 +58,15 @@ def test_docker_volume_name_for_workspace_extends_sandbox_name():
     )
 
 
+def test_docker_volume_name_for_workspace_follows_explicit_project_name():
+    """The volume derives from the project identity, not the directory name."""
+    workspace = Path("/tmp/My Project")
+    config = parse_config({"project": {"name": "personal-learning"}})
+    assert docker_volume_name_for_workspace(workspace, config) == (
+        "agents-personal-learning-docker"
+    )
+
+
 def test_build_run_args_sends_docker_volume_as_mount_named():
     args = build_run_args(
         name="agents-x",
