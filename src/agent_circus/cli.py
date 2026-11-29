@@ -216,7 +216,7 @@ from .system_skills import (
     system_skills_store,
 )
 from .tracing import TraceSession
-from .utils import setup_logging
+from .utils import image_tar_dir, setup_logging
 from .volumes import format_capacity, format_volume_json, format_volume_table
 from .webshell import (
     ShellManager,
@@ -1000,6 +1000,16 @@ def build(
             ),
         ),
     ] = None,
+    tar_dir: Annotated[
+        Path | None,
+        typer.Option(
+            "--tar-dir",
+            help=(
+                "Directory for the temporary image archive. Defaults to "
+                "TMPDIR, then ~/.cache/agent-circus."
+            ),
+        ),
+    ] = None,
 ) -> None:
     """Build the agent image and import it into the msb image cache.
 
@@ -1037,6 +1047,7 @@ def build(
         image_tag=image_tag,
         build_context=build_context,
         keep_tar=keep_tar,
+        tar_dir=tar_dir,
     )
 
 
@@ -1049,6 +1060,7 @@ def _build_and_import_image(
     image_tag: str,
     build_context: str,
     keep_tar: Path | None,
+    tar_dir: Path | None = None,
 ) -> None:
     """Build an image on the host and import it into the msb cache.
 
@@ -1060,6 +1072,9 @@ def _build_and_import_image(
     :param build_context: Build context directory.
     :param keep_tar: Optional tar output path to keep; a temporary file
         (removed on success) is used when ``None``.
+    :param tar_dir: Directory for the temporary archive; see
+        :func:`image_tar_dir` for the resolution order. Ignored when
+        *keep_tar* is set.
     :raises AgentCircusError: If the msb import fails.
     :raises typer.Exit: If a host build/save step fails.
     """
@@ -1078,12 +1093,26 @@ def _build_and_import_image(
         tar_path = keep_tar
         tar_path.parent.mkdir(parents=True, exist_ok=True)
     else:
-        fd, tar_name = tempfile.mkstemp(prefix="agent-circus-", suffix=".tar")
+        # Write to disk instead of the default /tmp: on several
+        # distributions /tmp is a small tmpfs that cannot hold the
+        # multi-gigabyte archive.
+        tar_directory = image_tar_dir(tar_dir)
+        tar_directory.mkdir(parents=True, exist_ok=True)
+        fd, tar_name = tempfile.mkstemp(
+            prefix="agent-circus-", suffix=".tar", dir=tar_directory
+        )
         os.close(fd)
         tar_path = Path(tar_name)
 
     typer.echo(f"Saving image archive to {tar_path}...")
-    _run_host(build_podman_save_args(image_tag, str(tar_path), engine=engine))
+    try:
+        _run_host(build_podman_save_args(image_tag, str(tar_path), engine=engine))
+    except BaseException:
+        # A failed or interrupted save leaves a partial archive behind;
+        # delete it so it does not fill the disk.
+        if keep_tar is None:
+            tar_path.unlink(missing_ok=True)
+        raise
 
     typer.echo("Importing into the msb image cache (this can take a while)...")
     try:
@@ -1306,6 +1335,16 @@ def up(
             help="Host container engine used with --build: podman or docker.",
         ),
     ] = "podman",
+    tar_dir: Annotated[
+        Path | None,
+        typer.Option(
+            "--tar-dir",
+            help=(
+                "Directory for the temporary image archive. Defaults to "
+                "TMPDIR, then ~/.cache/agent-circus."
+            ),
+        ),
+    ] = None,
 ) -> None:
     """Ensure the workspace sandbox exists and is running (boot-only).
 
@@ -1323,6 +1362,7 @@ def up(
         allow_build=build,
         engine=engine,
         sync_daemons=True,
+        tar_dir=tar_dir,
     )
 
 
@@ -2980,6 +3020,7 @@ def _ensure_sandbox_running(
     engine: str = "podman",
     sync_daemons: bool = False,
     quiet: bool = False,
+    tar_dir: Path | None = None,
 ) -> None:
     """Ensure the workspace sandbox exists and is running.
 
@@ -3001,6 +3042,8 @@ def _ensure_sandbox_running(
     :param sync_daemons: Also register daemons in an already-running
         sandbox, to apply config changes.
     :param quiet: Capture hook output (ACP mode).
+    :param tar_dir: Directory for the temporary image archive when the
+        image must be built; see :func:`image_tar_dir`.
     :raises typer.Exit: If the image is missing and building is not allowed,
         or the workspace is in a linked Git worktree, or a required hook
         fails. Hooks run after the dockerd check and before daemons.
@@ -3063,6 +3106,7 @@ def _ensure_sandbox_running(
             image_tag=image_tag,
             build_context=str(workspace),
             keep_tar=None,
+            tar_dir=tar_dir,
         )
 
     sandboxes = _list_sandboxes(invoker, running_only=False)

@@ -1,8 +1,13 @@
 """Utility functions for agent-circus."""
 
 import logging
+import os
 import sys
+from collections.abc import Mapping
 from pathlib import Path
+
+# Name of the agent-circus directory inside the XDG cache home.
+_CACHE_APP_DIR = "agent-circus"
 
 
 def setup_logging(
@@ -45,3 +50,39 @@ def setup_logging(
         # options would have no effect.
         force=True,
     )
+
+
+def image_tar_dir(
+    configured: Path | None, environ: Mapping[str, str] | None = None
+) -> Path:
+    """Resolve the directory for the temporary image archive tar.
+
+    Precedence: the ``--tar-dir`` option, then ``TMPDIR`` (when set and
+    not empty), then ``$XDG_CACHE_HOME/agent-circus`` (only when
+    ``XDG_CACHE_HOME`` is absolute; the XDG spec says to ignore relative
+    values), then ``$HOME/.cache/agent-circus``.
+
+    The default avoids ``/tmp``: on several distributions it is a tmpfs
+    sized at half of the RAM, which is too small for the multi-gigabyte
+    image archive.
+
+    :param configured: Directory from the ``--tar-dir`` option, or
+        ``None`` for the environment-based default.
+    :param environ: Environment mapping read for ``TMPDIR``,
+        ``XDG_CACHE_HOME``, and ``HOME``; defaults to :data:`os.environ`
+        so tests can pass a dict.
+    :returns: Resolved directory (not created).
+    """
+    if configured is not None:
+        return configured
+    env = os.environ if environ is None else environ
+    tmpdir = env.get("TMPDIR")
+    if tmpdir:
+        return Path(tmpdir)
+    cache_home = env.get("XDG_CACHE_HOME")
+    # The XDG Base Directory spec says to ignore relative values.
+    if cache_home and Path(cache_home).is_absolute():
+        base = Path(cache_home)
+    else:
+        base = Path(env.get("HOME", str(Path.home()))) / ".cache"
+    return base / _CACHE_APP_DIR

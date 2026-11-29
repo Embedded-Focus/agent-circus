@@ -49,6 +49,7 @@ def fake_msb(monkeypatch):
         host_calls.append(list(args))
         if "--output" in args:  # model podman save writing the tar
             Path(args[args.index("--output") + 1]).touch()
+            return SimpleNamespace(returncode=FakeInvoker.behavior.get("save_rc", 0))
         return SimpleNamespace(returncode=0)
 
     monkeypatch.setattr(cli_module, "resolve_msb_binary", lambda b: Path("/fake"))
@@ -105,6 +106,40 @@ def test_build_keeps_tar_when_load_fails(tmp_path, fake_msb):
     save_call = fake_msb["host_calls"][1]
     tar_path = Path(save_call[save_call.index("--output") + 1])
     assert tar_path.exists()
+
+
+def test_build_writes_temp_tar_to_tar_dir_option(tmp_path, fake_msb):
+    tar_dir = tmp_path / "tars"
+    result = runner.invoke(
+        app,
+        ["build", "--workspace", str(tmp_path), "--tar-dir", str(tar_dir)],
+    )
+    assert result.exit_code == 0
+    save_call = fake_msb["host_calls"][1]
+    tar_path = Path(save_call[save_call.index("--output") + 1])
+    assert tar_path.parent == tar_dir
+
+
+def test_build_writes_temp_tar_to_cache_dir_by_default(tmp_path, fake_msb, monkeypatch):
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.delenv("TMPDIR", raising=False)
+    monkeypatch.delenv("XDG_CACHE_HOME", raising=False)
+    result = runner.invoke(app, ["build", "--workspace", str(tmp_path)])
+    assert result.exit_code == 0
+    save_call = fake_msb["host_calls"][1]
+    tar_path = Path(save_call[save_call.index("--output") + 1])
+    assert tar_path.parent == home / ".cache" / "agent-circus"
+
+
+def test_build_removes_temp_tar_when_save_fails(tmp_path, fake_msb):
+    fake_msb["save_rc"] = 125
+    result = runner.invoke(app, ["build", "--workspace", str(tmp_path)])
+    assert result.exit_code == 1
+    save_call = fake_msb["host_calls"][1]
+    tar_path = Path(save_call[save_call.index("--output") + 1])
+    assert not tar_path.exists()
 
 
 def test_build_keep_tar_writes_to_requested_path(tmp_path, fake_msb):
