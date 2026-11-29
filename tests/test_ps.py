@@ -365,6 +365,25 @@ def test_format_project_table_has_no_id_column():
     assert header.split() == ["PROJECT", "CREATED", "STATUS", "PORTS"]
 
 
+def test_format_project_table_shows_udp_forward_to_router_port():
+    """Only the TCP forward to guest 7780 is internal; a UDP one is a user port."""
+    from agent_circus.ps import format_project_table
+
+    table = format_project_table(
+        [make_status(ports=(("127.0.0.1", 7780, 7780, "udp"),))], now=100
+    )
+    assert "127.0.0.1:7780->7780/udp" in table
+
+
+def test_format_project_json_marks_udp_router_port_not_internal():
+    from agent_circus.ps import format_project_json
+
+    entries = json.loads(
+        format_project_json([make_status(ports=(("127.0.0.1", 7780, 7780, "udp"),))])
+    )
+    assert entries[0]["ports"][0]["internal"] is False
+
+
 def test_format_project_table_renders_ports_podman_style():
     from agent_circus.ps import format_project_table
 
