@@ -21,7 +21,7 @@ jobs:
           persist-credentials: false
 
       - name: Set up uv
-        uses: astral-sh/setup-uv@v10.3.3
+        uses: astral-sh/setup-uv@v10.4.0
         with:
           enable-cache: false
           version: latest-known
@@ -108,7 +108,7 @@ jobs:
       # The publish job needs no repository files, so it skips checkout.
       # Tell setup-uv that the empty workdir is intentional.
       - name: Set up uv
-        uses: astral-sh/setup-uv@v10.3.3
+        uses: astral-sh/setup-uv@v10.4.0
         with:
           enable-cache: false
           ignore-empty-workdir: true
