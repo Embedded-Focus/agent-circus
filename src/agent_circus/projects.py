@@ -41,13 +41,21 @@ from .config import (
     project_name_from_sandbox_name,
     resolve_project_name,
     sandbox_name_for_project,
+    validate_project_name,
 )
 from .exceptions import (
     AgentCircusError,
     ConfigurationError,
     ProjectWorkspaceConflictError,
 )
-from .sandbox import parse_inspect_bind_mounts
+from .msb import MsbInvoker
+from .sandbox import (
+    SandboxInfo,
+    build_inspect_args,
+    build_list_args,
+    parse_inspect_bind_mounts,
+    parse_sandbox_list_output,
+)
 
 #: Guest path every valid agent-circus project root is mounted at. The
 #: default workspace mount (``[msb.mounts]`` ``.`` -> ``/workspace``)
@@ -302,3 +310,103 @@ def require_valid_project_sandbox(
         current_workspace=current_workspace,
         recorded_workspace=Path(sources[0]),
     )
+
+
+def find_sandbox_entry(invoker: MsbInvoker, sandbox_name: str) -> SandboxInfo | None:
+    """Return the ``msb list`` entry of a sandbox, host-wide.
+
+    :param invoker: Invoker bound to the resolved msb binary.
+    :param sandbox_name: Internal sandbox name to look up.
+    :returns: The list entry, or ``None`` when no sandbox has that name.
+    :raises AgentCircusError: If the msb invocation or parsing fails.
+    """
+    result = invoker.run(build_list_args(running_only=False))
+    entries = parse_sandbox_list_output(result.stdout)
+    return next((entry for entry in entries if entry.name == sandbox_name), None)
+
+
+def resolve_workspace_project_target(
+    invoker: MsbInvoker,
+    config: AgentCircusConfig,
+    workspace: Path,
+    *,
+    allow_create: bool = False,
+    require_existing: bool = False,
+) -> ProjectTarget:
+    """Resolve and verify the project target of a workspace-scoped command.
+
+    This is the one resolver every workspace-scoped command runs before
+    its first side effect: it resolves the project identity, finds the
+    project's sandbox host-wide, classifies it, and verifies that the
+    recorded workspace is the current one. When the sandbox does not
+    exist, the command decides what happens next via the modes: creation
+    proceeds, everything else fails with the normal missing-sandbox
+    error, which stays distinct from a conflict.
+
+    :param invoker: Invoker bound to the resolved msb binary.
+    :param config: Resolved agent-circus configuration.
+    :param workspace: Workspace directory of the command.
+    :param allow_create: Return a target without a sandbox when none
+        exists, so the command can create it.
+    :param require_existing: Fail with the missing-sandbox error when no
+        sandbox exists. Mutually exclusive with *allow_create*.
+    :returns: The verified project target.
+    :raises ConfigurationError: If no canonical project name can be
+        resolved, or both modes are set.
+    :raises AgentCircusError: If the sandbox is missing (without
+        *allow_create*), its inspection or classification fails, or the
+        recorded workspace differs from *workspace*.
+    :raises ProjectWorkspaceConflictError: If the sandbox's recorded
+        workspace differs from *workspace*.
+    """
+    if allow_create and require_existing:
+        raise ConfigurationError(
+            "resolve_workspace_project_target: allow_create and "
+            "require_existing are mutually exclusive"
+        )
+    identity = resolve_project_identity(config, workspace)
+    entry = find_sandbox_entry(invoker, identity.sandbox_name)
+    if entry is None:
+        if allow_create:
+            return ProjectTarget(identity=identity, current_workspace=workspace)
+        raise AgentCircusError(
+            f"Project {identity.project_name!r} has no sandbox "
+            f"({identity.sandbox_name}). Run 'agent-circus up' first."
+        )
+    result = invoker.run(build_inspect_args(identity.sandbox_name))
+    target = require_valid_project_sandbox(identity, result.stdout, workspace)
+    verify_workspace_ownership(identity, workspace, target.recorded_workspace)
+    return target
+
+
+def resolve_named_project_target(
+    invoker: MsbInvoker, project_name: str
+) -> ProjectTarget:
+    """Resolve a project target by public project name, host-wide.
+
+    Named operations (``rm -f <project>``) are an intentional host-wide
+    interface: the recorded workspace is returned but deliberately not
+    compared with any current workspace. Internal sandbox names are
+    rejected as public names by the reserved-prefix rule.
+
+    :param invoker: Invoker bound to the resolved msb binary.
+    :param project_name: Public project name typed by the user.
+    :returns: The classified project target.
+    :raises ConfigurationError: If the name is not a canonical project
+        name (including reserved ``agents-*`` names).
+    :raises AgentCircusError: If no sandbox exists for the project, or
+        its inspection or classification fails.
+    """
+    validate_project_name(project_name)
+    identity = ProjectIdentity(
+        project_name=project_name,
+        sandbox_name=sandbox_name_for_project(project_name),
+    )
+    entry = find_sandbox_entry(invoker, identity.sandbox_name)
+    if entry is None:
+        raise AgentCircusError(
+            f"No agent-circus project named {project_name!r} "
+            f"(no sandbox {identity.sandbox_name})."
+        )
+    result = invoker.run(build_inspect_args(identity.sandbox_name))
+    return require_valid_project_sandbox(identity, result.stdout, None)

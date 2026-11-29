@@ -1109,15 +1109,36 @@ def test_stop_skips_probe_when_init_none(tmp_path, fake_msb):
     assert not [c for c in fake_msb["calls"] if c[-2:] == ["cat", "/proc/1/comm"]]
 
 
-def test_destroy_forces_removal_with_confirmation(tmp_path, fake_msb):
+def existing_workspace_project(
+    behavior: dict, tmp_path: Path, status: str = "Stopped"
+) -> str:
+    """Make the fake msb report the workspace's own project sandbox."""
     name = sandbox_name_for_workspace(tmp_path)
+    behavior["list_output"] = json.dumps([{"name": name, "status": status}])
+    behavior["inspect_json"] = json.dumps(
+        {
+            "config": {
+                "spec": {
+                    "mounts": [
+                        {"type": "Bind", "host": str(tmp_path), "guest": "/workspace"}
+                    ]
+                }
+            }
+        }
+    )
+    return name
+
+
+def test_destroy_forces_removal_with_confirmation(tmp_path, fake_msb):
+    name = existing_workspace_project(fake_msb, tmp_path)
     result = runner.invoke(app, ["destroy", "--workspace", str(tmp_path)], input="y\n")
     assert result.exit_code == 0
     assert ["remove", "--force", name] in fake_msb["calls"]
-    assert f"✓ Destroyed {name}" in result.output
+    assert f"✓ Destroyed project {name.removeprefix('agents-')}" in result.output
 
 
 def test_destroy_aborts_without_confirmation(tmp_path, fake_msb):
+    existing_workspace_project(fake_msb, tmp_path)
     result = runner.invoke(app, ["destroy", "--workspace", str(tmp_path)], input="n\n")
     assert result.exit_code == 0
     assert "Aborted." in result.output
@@ -1127,13 +1148,35 @@ def test_destroy_aborts_without_confirmation(tmp_path, fake_msb):
 
 
 def test_destroy_force_skips_prompt(tmp_path, fake_msb):
-    name = sandbox_name_for_workspace(tmp_path)
+    name = existing_workspace_project(fake_msb, tmp_path)
     result = runner.invoke(app, ["destroy", "-f", "--workspace", str(tmp_path)])
     assert result.exit_code == 0
     assert ["remove", "--force", name] in fake_msb["calls"]
 
 
+def test_destroy_stops_on_workspace_conflict(tmp_path, fake_msb):
+    """A moved workspace does not destroy the sandbox left behind."""
+    name = sandbox_name_for_workspace(tmp_path)
+    fake_msb["list_output"] = json.dumps([{"name": name, "status": "Stopped"}])
+    fake_msb["inspect_json"] = json.dumps(
+        {
+            "config": {
+                "spec": {
+                    "mounts": [
+                        {"type": "Bind", "host": "/elsewhere/x", "guest": "/workspace"}
+                    ]
+                }
+            }
+        }
+    )
+    result = runner.invoke(app, ["destroy", "-f", "--workspace", str(tmp_path)])
+    assert result.exit_code == 1
+    assert "belongs to workspace" in result.output
+    assert not [c for c in fake_msb["calls"] if c[0] == "remove"]
+
+
 def test_destroy_keeps_docker_volume_by_default(tmp_path, fake_msb):
+    existing_workspace_project(fake_msb, tmp_path)
     vol = sandbox_name_for_workspace(tmp_path) + "-docker"
     fake_msb["volume_list"] = json.dumps(
         [{"name": vol, "kind": "disk", "capacity_bytes": 10737418240}]
@@ -1146,7 +1189,7 @@ def test_destroy_keeps_docker_volume_by_default(tmp_path, fake_msb):
 
 
 def test_destroy_volumes_deletes_docker_volume(tmp_path, fake_msb):
-    name = sandbox_name_for_workspace(tmp_path)
+    name = existing_workspace_project(fake_msb, tmp_path)
     vol = name + "-docker"
     fake_msb["volume_list"] = json.dumps(
         [{"name": vol, "kind": "disk", "capacity_bytes": 10737418240}]
@@ -1164,6 +1207,7 @@ def test_destroy_volumes_deletes_docker_volume(tmp_path, fake_msb):
 
 
 def test_destroy_volumes_prompt_names_volume(tmp_path, fake_msb):
+    existing_workspace_project(fake_msb, tmp_path)
     vol = sandbox_name_for_workspace(tmp_path) + "-docker"
     fake_msb["volume_list"] = json.dumps(
         [{"name": vol, "kind": "disk", "capacity_bytes": 10737418240}]
@@ -1177,6 +1221,7 @@ def test_destroy_volumes_prompt_names_volume(tmp_path, fake_msb):
 
 
 def test_destroy_without_docker_volume_prints_nothing_extra(tmp_path, fake_msb):
+    existing_workspace_project(fake_msb, tmp_path)
     fake_msb["volume_list"] = "[]"
     result = runner.invoke(app, ["destroy", "-f", "--workspace", str(tmp_path)])
     assert result.exit_code == 0
@@ -1514,6 +1559,7 @@ def test_destroy_warns_about_missing_worktrees_before_prompt(tmp_path, fake_msb)
     (tmp_path / ".git" / "worktrees" / "feature" / "gitdir").write_text(
         f"{tmp_path / 'feature' / '.git'}\n"
     )
+    existing_workspace_project(fake_msb, tmp_path)
     result = runner.invoke(app, ["destroy", "--workspace", str(tmp_path)], input="n\n")
     assert result.exit_code == 0
     assert "lost with the sandbox" in result.output

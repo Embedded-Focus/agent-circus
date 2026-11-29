@@ -17,9 +17,9 @@ from __future__ import annotations
 from pathlib import Path
 
 from .config import (
-    DOCKER_VOLUME_SUFFIX,
     ROUTER_GUEST_PORT,
     AgentCircusConfig,
+    docker_volume_name_for_sandbox,
     resolve_agent_config_mounts,
     resolve_agent_skill_mounts,
 )
@@ -76,7 +76,9 @@ def disk_drift_problems(
     # in the inspect output; they are checked at creation instead.
     requested_docker_disk = config.sandbox.docker_disk
     expected_volume = (
-        f"{name}{DOCKER_VOLUME_SUFFIX}" if config.sandbox.docker_disk_persist else None
+        docker_volume_name_for_sandbox(name)
+        if config.sandbox.docker_disk_persist
+        else None
     )
     if expected_volume is not None:
         if guest.docker_volume_name == expected_volume:

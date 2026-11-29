@@ -29,7 +29,6 @@ from .config import (
     DEFAULT_PORT_HOST,
     DEFAULT_PROXY_PORT,
     DEFAULT_WORKDIR,
-    DOCKER_VOLUME_SUFFIX,
     DOCKERD_SHUTDOWN_TIMEOUT_ENV_VAR,
     GUEST_HOME,
     HOOK_NAMES,
@@ -43,6 +42,7 @@ from .config import (
     HookConfig,
     PortForward,
     docker_enabled,
+    docker_volume_name_for_sandbox,
     docker_volume_name_for_workspace,
     effective_mounts,
     exposed_routes,
@@ -164,11 +164,14 @@ from .logs import (
 from .msb import MsbInvoker, check_version, probe_version, resolve_msb_binary
 from .projects import (
     ProjectIdentity,
+    ProjectTarget,
     classify_project_sandbox,
     project_name_from_sandbox_name,
     project_root_mount_sources,
     require_valid_project_sandbox,
+    resolve_named_project_target,
     resolve_project_identity,
+    resolve_workspace_project_target,
     verify_workspace_ownership,
 )
 from .proxy import RouterResolver, serve
@@ -784,8 +787,7 @@ def remove(
         list[str] | None,
         typer.Argument(
             help=(
-                "Sandboxes to remove. Defaults to this workspace's sandbox "
-                "(agents-<project>)."
+                "Projects to remove (host-wide). Defaults to this workspace's project."
             ),
         ),
     ] = None,
@@ -805,7 +807,7 @@ def remove(
         typer.Option(
             "--force",
             "-f",
-            help="Skip confirmation and stop running sandboxes before removal.",
+            help="Skip confirmation and stop running projects before removal.",
         ),
     ] = False,
     volumes: Annotated[
@@ -816,39 +818,74 @@ def remove(
         ),
     ] = False,
 ) -> None:
-    """Remove agent sandboxes and their guest state.
+    """Remove agent-circus projects and their guest state.
 
-    Host-mounted files (e.g. the workspace bind mount) are not affected.
-    Without names, this workspace's sandbox is removed. Without --force,
-    a confirmation prompt is shown and a running sandbox is not stopped.
-    A persistent docker volume is kept unless --volumes is given.
+    Projects are named by their public project name; internal sandbox
+    names (agents-...) are rejected. Host-mounted files (e.g. the
+    workspace bind mount) are not affected. With names, removal is
+    host-wide and can run from any workspace. Without names, this
+    workspace's project is removed and its recorded workspace must
+    match. Without --force, a confirmation prompt is shown and a
+    running project is not stopped. A persistent docker volume is kept
+    unless --volumes is given.
     """
     _config, invoker = _resolve_invoker(workspace)
-    targets = names or [sandbox_name_for_workspace(workspace)]
+    try:
+        if names:
+            targets = [resolve_named_project_target(invoker, name) for name in names]
+        else:
+            targets = [
+                resolve_workspace_project_target(
+                    invoker, _config, workspace, require_existing=True
+                )
+            ]
+    except AgentCircusError as e:
+        typer.echo(f"Error: {e}", err=True)
+        raise typer.Exit(code=1) from e
     existing = _docker_volumes(invoker)
 
     if not force:
+        described = ", ".join(_describe_project_target(target) for target in targets)
         if volumes:
             typer.echo(
-                f"This will remove sandbox(es): {', '.join(targets)}, "
+                f"This will remove project(s): {described}, "
                 "and delete their persistent docker volumes."
             )
         else:
-            typer.echo(f"This will remove sandbox(es): {', '.join(targets)}.")
+            typer.echo(f"This will remove project(s): {described}.")
         if not typer.confirm("Are you sure you want to continue?"):
             typer.echo("Aborted.")
             raise typer.Exit(code=0)
 
     for target in targets:
+        sandbox_name = target.identity.sandbox_name
         try:
-            invoker.run(build_remove_args(target, force=force))
+            invoker.run(build_remove_args(sandbox_name, force=force))
         except AgentCircusError as e:
             typer.echo(f"Error: {e}", err=True)
             raise typer.Exit(code=1) from e
-        typer.echo(f"✓ Removed {target}")
+        typer.echo(f"✓ Removed project {target.identity.project_name}")
         _finish_docker_volume(
-            invoker, existing, f"{target}{DOCKER_VOLUME_SUFFIX}", delete=volumes
+            invoker,
+            existing,
+            docker_volume_name_for_sandbox(sandbox_name),
+            delete=volumes,
         )
+
+
+def _describe_project_target(target: ProjectTarget) -> str:
+    """Describe a removal target for the confirmation prompt.
+
+    :param target: The resolved project target.
+    :returns: ``project (workspace: <path>)``, with an unknown marker
+        when the recorded workspace is unavailable.
+    """
+    recorded = (
+        str(target.recorded_workspace)
+        if target.recorded_workspace is not None
+        else "unknown"
+    )
+    return f"{target.identity.project_name} (workspace: {recorded})"
 
 
 app.command(name="rm", hidden=True)(remove)
@@ -1363,11 +1400,11 @@ def _warn_on_disk_drift(
 
     if (
         config.sandbox.docker_disk_persist
-        and guest.docker_volume_name == f"{name}{DOCKER_VOLUME_SUFFIX}"
+        and guest.docker_volume_name == docker_volume_name_for_sandbox(name)
     ):
         logger.debug(
             "Persistent docker volume %s is mounted in sandbox %s.",
-            f"{name}{DOCKER_VOLUME_SUFFIX}",
+            docker_volume_name_for_sandbox(name),
             name,
         )
     problems = disk_drift_problems(config, name, guest)
@@ -3565,15 +3602,25 @@ def destroy(
         ),
     ] = False,
 ) -> None:
-    """Remove the workspace sandbox including all guest state.
+    """Remove the workspace project including all guest state.
 
-    This stops the sandbox if it is running and deletes guest-only state
-    (image layers, caches). Workspace files mounted from the host are not
-    affected. A persistent docker volume is kept unless --volumes is given.
+    This stops the project sandbox if it is running and deletes
+    guest-only state (image layers, caches). Workspace files mounted
+    from the host are not affected. The project's recorded workspace
+    must match this workspace. A persistent docker volume is kept
+    unless --volumes is given.
     """
-    _config, invoker = _resolve_invoker(workspace)
-    name = sandbox_name_for_workspace(workspace)
-    volume = docker_volume_name_for_workspace(workspace)
+    _fail_on_linked_worktree(workspace)
+    config, invoker = _resolve_invoker(workspace)
+    try:
+        target = resolve_workspace_project_target(
+            invoker, config, workspace, require_existing=True
+        )
+    except AgentCircusError as e:
+        typer.echo(f"Error: {e}", err=True)
+        raise typer.Exit(code=1) from e
+    name = target.identity.sandbox_name
+    volume = docker_volume_name_for_sandbox(name)
     existing = _docker_volumes(invoker)
     missing = find_missing_worktrees(workspace)
     if missing:
@@ -3585,18 +3632,19 @@ def destroy(
             err=True,
         )
     if not force:
+        project = target.identity.project_name
         if volumes and existing is not None and volume in existing:
             typer.echo(
-                f"This will remove sandbox {name} and all its guest state, "
+                f"This will remove project {project} and all its guest state, "
                 f"and delete docker volume {volume} with all docker images in it."
             )
         else:
-            typer.echo(f"This will remove sandbox {name} and all its guest state.")
+            typer.echo(f"This will remove project {project} and all its guest state.")
         if not typer.confirm("Are you sure you want to continue?"):
             typer.echo("Aborted.")
             raise typer.Exit(code=0)
     invoker.run(build_remove_args(name, force=True))
-    typer.echo(f"✓ Destroyed {name}")
+    typer.echo(f"✓ Destroyed project {target.identity.project_name}")
     _finish_docker_volume(invoker, existing, volume, delete=volumes)
 
 

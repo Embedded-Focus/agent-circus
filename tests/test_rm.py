@@ -16,6 +16,21 @@ from agent_circus.exceptions import MsbCommandError
 runner = CliRunner()
 
 
+def inspect_output(tmp_path: Path) -> str:
+    """Build an inspect payload with the workspace project-root mount."""
+    return json.dumps(
+        {
+            "config": {
+                "spec": {
+                    "mounts": [
+                        {"type": "Bind", "host": str(tmp_path), "guest": "/workspace"}
+                    ]
+                }
+            }
+        }
+    )
+
+
 class FakeInvoker:
     """Records invocations and replays canned stdout/stderr or failures."""
 
@@ -30,6 +45,14 @@ class FakeInvoker:
             return SimpleNamespace(
                 returncode=0, stdout=self.behavior.get("volume_list", "[]"), stderr=""
             )
+        if args[0] == "inspect":
+            outputs = self.behavior.get("inspect_outputs")
+            stdout = (
+                outputs.get(args[1], "")
+                if outputs is not None
+                else self.behavior.get("inspect_json", "")
+            )
+            return SimpleNamespace(returncode=0, stdout=stdout, stderr="")
         if self.behavior.get("fail_for") and any(
             fail in args for fail in self.behavior["fail_for"]
         ):
@@ -43,6 +66,11 @@ class FakeInvoker:
         )
 
 
+def list_output(*names: str) -> str:
+    """Build an msb list payload for the given sandbox names."""
+    return json.dumps([{"name": name, "status": "Stopped"} for name in names])
+
+
 @pytest.fixture
 def fake_msb(monkeypatch):
     """Patch the CLI to use a FakeInvoker with per-test behavior."""
@@ -53,53 +81,121 @@ def fake_msb(monkeypatch):
     return FakeInvoker.behavior
 
 
-def test_remove_defaults_to_workspace_sandbox(tmp_path, fake_msb):
+def existing_workspace_project(behavior: dict, tmp_path: Path) -> str:
+    """Make the fake msb report the workspace's own project sandbox."""
     name = sandbox_name_for_workspace(tmp_path)
+    behavior["stdout"] = list_output(name)
+    behavior["inspect_json"] = inspect_output(tmp_path)
+    return name
+
+
+def test_remove_defaults_to_workspace_project(tmp_path, fake_msb):
+    name = existing_workspace_project(fake_msb, tmp_path)
     result = runner.invoke(app, ["rm", "-f", "--workspace", str(tmp_path)])
     assert result.exit_code == 0
     assert fake_msb["calls"] == [
+        ["list", "--format", "json"],
+        ["inspect", name, "--format", "json"],
         ["volume", "list", "--format", "json"],
         ["remove", "--force", name],
     ]
-    assert f"✓ Removed {name}" in result.output
+    project = name.removeprefix("agents-")
+    assert f"✓ Removed project {project}" in result.output
+    assert name not in result.output
 
 
-def test_remove_explicit_names_skip_workspace_default(tmp_path, fake_msb):
+def test_remove_explicit_project_names_are_host_wide(tmp_path, fake_msb):
+    """Named removal works from a workspace that owns nothing itself."""
+    fake_msb["stdout"] = list_output("agents-alpha", "agents-beta")
+    fake_msb["inspect_outputs"] = {
+        "agents-alpha": inspect_output(Path("/somewhere/alpha")),
+        "agents-beta": inspect_output(Path("/elsewhere/beta")),
+    }
     result = runner.invoke(
-        app, ["remove", "-f", "--workspace", str(tmp_path), "sandbox-a", "sandbox-b"]
+        app,
+        ["remove", "-f", "--workspace", str(tmp_path), "alpha", "beta"],
     )
     assert result.exit_code == 0
-    assert fake_msb["calls"] == [
-        ["volume", "list", "--format", "json"],
-        ["remove", "--force", "sandbox-a"],
-        ["remove", "--force", "sandbox-b"],
-    ]
+    assert ["remove", "--force", "agents-alpha"] in fake_msb["calls"]
+    assert ["remove", "--force", "agents-beta"] in fake_msb["calls"]
+    # The named targets were not checked against the current workspace.
+    assert "✓ Removed project alpha" in result.output
+    assert "✓ Removed project beta" in result.output
+
+
+def test_remove_rejects_internal_sandbox_name(tmp_path, fake_msb):
+    """The agents- prefix is reserved: internal names are not project names."""
+    result = runner.invoke(
+        app, ["rm", "-f", "--workspace", str(tmp_path), "agents-stempelwerk"]
+    )
+    assert result.exit_code == 1
+    assert "reserved" in result.output
+    assert "remove" not in [
+        args[0] for args in fake_msb.get("calls", []) if args
+    ] or not any(args[0] == "remove" for args in fake_msb.get("calls", []))
+
+
+def test_remove_rejects_unknown_project_name(tmp_path, fake_msb):
+    result = runner.invoke(
+        app, ["rm", "-f", "--workspace", str(tmp_path), "no-such-project"]
+    )
+    assert result.exit_code == 1
+    assert "No agent-circus project named" in result.output
+
+
+def test_remove_rejects_prefixed_vm_that_is_not_a_project(tmp_path, fake_msb):
+    """A valid-name sandbox without a project-root mount is rejected."""
+    fake_msb["stdout"] = list_output("agents-orphan")
+    fake_msb["inspect_json"] = json.dumps({"config": {"spec": {"mounts": []}}})
+    result = runner.invoke(app, ["rm", "-f", "--workspace", str(tmp_path), "orphan"])
+    assert result.exit_code == 1
+    assert "not a valid agent-circus project" in result.output
 
 
 def test_remove_without_force_uses_no_msb_force_flag(tmp_path, fake_msb):
-    name = sandbox_name_for_workspace(tmp_path)
+    name = existing_workspace_project(fake_msb, tmp_path)
     result = runner.invoke(app, ["remove", "--workspace", str(tmp_path)], input="y\n")
     assert result.exit_code == 0
-    assert fake_msb["calls"] == [
-        ["volume", "list", "--format", "json"],
-        ["remove", name],
-    ]
+    assert ["remove", name] in fake_msb["calls"]
+    assert ["remove", "--force", name] not in fake_msb["calls"]
+
+
+def test_remove_without_force_shows_project_and_recorded_workspace(tmp_path, fake_msb):
+    existing_workspace_project(fake_msb, tmp_path)
+    result = runner.invoke(app, ["rm", "--workspace", str(tmp_path)], input="y\n")
+    assert result.exit_code == 0
+    project = sandbox_name_for_workspace(tmp_path).removeprefix("agents-")
+    assert f"{project} (workspace: {tmp_path})" in result.output
 
 
 def test_remove_without_force_prompts_and_aborts_on_no(tmp_path, fake_msb):
+    existing_workspace_project(fake_msb, tmp_path)
     result = runner.invoke(app, ["rm", "--workspace", str(tmp_path)], input="n\n")
     assert result.exit_code == 0
     assert "Aborted." in result.output
-    # Only the volume list ran before the prompt; no msb removal happened.
-    assert fake_msb["calls"] == [["volume", "list", "--format", "json"]]
+    # Only the discovery calls ran before the prompt; no msb removal
+    # happened.
+    assert not [args for args in fake_msb["calls"] if args[0] == "remove"]
 
 
-def test_remove_failure_exits_nonzero(tmp_path, monkeypatch, fake_msb):
+def test_remove_without_name_stops_on_workspace_conflict(tmp_path, fake_msb):
+    """An unnamed removal refuses a project owned by another workspace."""
+    name = sandbox_name_for_workspace(tmp_path)
+    fake_msb["stdout"] = list_output(name)
+    fake_msb["inspect_json"] = inspect_output(Path("/elsewhere/learning"))
+    result = runner.invoke(app, ["rm", "-f", "--workspace", str(tmp_path)])
+    assert result.exit_code == 1
+    assert "belongs to workspace" in result.output
+    # No volume listing and no removal: the conflict stops first.
+    assert [args[0] for args in fake_msb["calls"]] == ["list", "inspect"]
+
+
+def test_remove_failure_exits_nonzero(tmp_path, fake_msb):
+    fake_msb["stdout"] = list_output("agents-doomed")
+    fake_msb["inspect_json"] = inspect_output(Path("/somewhere/doomed"))
     fake_msb["fail_for"] = ["agents-doomed"]
     fake_msb["stderr"] = "error: sandbox agents-doomed is running"
-    result = runner.invoke(
-        app, ["rm", "-f", "--workspace", str(tmp_path), "agents-doomed"]
-    )
+    result = runner.invoke(app, ["rm", "-f", "--workspace", str(tmp_path), "doomed"])
     assert result.exit_code == 1
     assert "Error:" in result.output
 
@@ -108,9 +204,9 @@ def test_remove_keeps_docker_volume_by_default(tmp_path, fake_msb):
     fake_msb["volume_list"] = json.dumps(
         [{"name": "agents-a-docker", "kind": "disk", "capacity_bytes": 5368709120}]
     )
-    result = runner.invoke(
-        app, ["remove", "-f", "agents-a", "--workspace", str(tmp_path)]
-    )
+    fake_msb["stdout"] = list_output("agents-a")
+    fake_msb["inspect_outputs"] = {"agents-a": inspect_output(Path("/somewhere/a"))}
+    result = runner.invoke(app, ["remove", "-f", "a", "--workspace", str(tmp_path)])
     assert result.exit_code == 0
     assert "Kept docker volume agents-a-docker" in result.output
 
@@ -119,8 +215,10 @@ def test_remove_volumes_deletes_docker_volume(tmp_path, fake_msb):
     fake_msb["volume_list"] = json.dumps(
         [{"name": "agents-a-docker", "kind": "disk", "capacity_bytes": 5368709120}]
     )
+    fake_msb["stdout"] = list_output("agents-a")
+    fake_msb["inspect_outputs"] = {"agents-a": inspect_output(Path("/somewhere/a"))}
     result = runner.invoke(
-        app, ["remove", "-f", "--volumes", "agents-a", "--workspace", str(tmp_path)]
+        app, ["remove", "-f", "--volumes", "a", "--workspace", str(tmp_path)]
     )
     assert result.exit_code == 0
     assert ["volume", "remove", "agents-a-docker"] in fake_msb["calls"]
@@ -130,9 +228,11 @@ def test_remove_volume_failure_exits_nonzero(tmp_path, fake_msb):
     fake_msb["volume_list"] = json.dumps(
         [{"name": "agents-a-docker", "kind": "disk", "capacity_bytes": 5368709120}]
     )
+    fake_msb["stdout"] = list_output("agents-a")
+    fake_msb["inspect_outputs"] = {"agents-a": inspect_output(Path("/somewhere/a"))}
     fake_msb["fail_for"] = ["agents-a-docker"]
     result = runner.invoke(
-        app, ["remove", "-f", "--volumes", "agents-a", "--workspace", str(tmp_path)]
+        app, ["remove", "-f", "--volumes", "a", "--workspace", str(tmp_path)]
     )
     assert result.exit_code == 1
     assert "could not delete docker volume" in result.output
@@ -142,15 +242,24 @@ def test_remove_failure_shows_remediation_hint(tmp_path, monkeypatch):
     """Full path: a real MsbInvoker surfaces the remediation hint."""
     fake = tmp_path / "msb"
     fake.write_text(
-        "#!/bin/sh\necho 'error: sandbox agents-doomed is running' >&2\nexit 1\n"
+        "#!/bin/sh\n"
+        'if [ "$1" = "list" ]; then\n'
+        '  echo \'[{"name": "agents-doomed", "status": "Stopped"}]\'\n'
+        "  exit 0\n"
+        "fi\n"
+        'if [ "$1" = "inspect" ]; then\n'
+        '  echo \'{"config": {"spec": {"mounts": [{"type": "Bind", '
+        '"host": "/somewhere/doomed", "guest": "/workspace"}]}}}\'\n'
+        "  exit 0\n"
+        "fi\n"
+        "echo 'error: sandbox agents-doomed is running' >&2\n"
+        "exit 1\n"
     )
     fake.chmod(0o755)
     monkeypatch.setattr(cli_module, "resolve_msb_binary", lambda b: fake)
     monkeypatch.setattr(cli_module, "check_version", lambda binary: None)
 
-    result = runner.invoke(
-        app, ["rm", "-f", "--workspace", str(tmp_path), "agents-doomed"]
-    )
+    result = runner.invoke(app, ["rm", "-f", "--workspace", str(tmp_path), "doomed"])
     assert result.exit_code == 1
     assert "is running" in result.output
     assert "--force" in result.output  # remediation hint is shown
