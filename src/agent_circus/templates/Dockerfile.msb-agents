@@ -38,6 +38,7 @@ RUN apt-get update \
         bubblewrap \
         busybox-static \
         ca-certificates \
+        fd-find \
         git \
         htop \
         iptables \
@@ -46,10 +47,12 @@ RUN apt-get update \
         openssh-client \
         pigz \
         procps \
+        ripgrep \
         socat \
         uidmap \
         xz-utils \
     && rm -rf /var/lib/apt/lists/* \
+    && ln -s /usr/bin/fdfind /usr/local/bin/fd \
     && rm -f /usr/local/bin/dind /usr/local/bin/dockerd-entrypoint.sh
 
 # s6-overlay: init system and service supervisor (PID 1 via

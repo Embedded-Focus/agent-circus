@@ -214,6 +214,14 @@ def test_dockerfile_installs_ssh_bridge_packages():
     assert "VSOCK-CONNECT:2:" in content
 
 
+def test_dockerfile_installs_search_tools_for_pi():
+    """Pi otherwise downloads fd and ripgrep on each sandbox's first start."""
+    content = bundled_dockerfile_path().read_text()
+    assert "fd-find" in content
+    assert "ripgrep" in content
+    assert "ln -s /usr/bin/fdfind /usr/local/bin/fd" in content
+
+
 def test_dockerfile_defines_s6_services():
     """The three services are wired into the s6 user bundle correctly."""
     content = bundled_dockerfile_path().read_text()
