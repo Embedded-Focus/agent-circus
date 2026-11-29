@@ -419,7 +419,9 @@ def msb_(
     Everything after 'msb' goes to msb unchanged, including --help; msb
     commands use the internal sandbox name agents-<project>. The binary
     is the same one all other commands use: [msb] binary from the
-    configuration, then the bundled binary. The exit code is msb's.
+    configuration, then the bundled binary. The command replaces its
+    own process with msb, so msb gets the signals and the terminal and
+    sets the exit code.
     """
     config = load_config(workspace)
     try:
@@ -427,8 +429,16 @@ def msb_(
     except AgentCircusError as e:
         typer.echo(f"Error: {e}", err=True)
         raise typer.Exit(code=1) from e
-    result = subprocess.run([str(binary), *ctx.args], check=False)
-    raise typer.Exit(code=result.returncode)
+    # os.execv does not flush Python buffers, so unflushed text is lost.
+    sys.stdout.flush()
+    sys.stderr.flush()
+    for handler in logging.getLogger().handlers:
+        handler.flush()
+    try:
+        os.execv(binary, [str(binary), *ctx.args])
+    except OSError as e:
+        typer.echo(f"Error: cannot run {binary}: {e.strerror}", err=True)
+        raise typer.Exit(code=1) from e
 
 
 @app.command()
