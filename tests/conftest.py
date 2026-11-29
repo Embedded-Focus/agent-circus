@@ -14,8 +14,9 @@ def fake_msb(monkeypatch):
     """Patch the CLI to use a fake msb binary returning canned JSON.
 
     ``list`` calls return ``calls["stdout"]``, ``inspect`` calls return
-    ``calls["inspect_stdout"]`` (default: no ports). Every invocation is
-    recorded in ``calls["invocations"]``.
+    ``calls["inspect_stdout"]`` (default: no ports), or a per-sandbox
+    entry from ``calls["inspect_outputs"]`` keyed by sandbox name when
+    present. Every invocation is recorded in ``calls["invocations"]``.
     """
     calls: dict[str, Any] = {"invocations": []}
 
@@ -26,11 +27,14 @@ def fake_msb(monkeypatch):
         def run(self, args, **kwargs):
             calls["args"] = args
             calls["invocations"].append(args)
-            stdout = (
-                calls["inspect_stdout"]
-                if args and args[0] == "inspect"
-                else calls["stdout"]
-            )
+            if args and args[0] == "inspect":
+                outputs = calls.get("inspect_outputs")
+                if outputs is not None:
+                    stdout = outputs.get(args[1], "")
+                else:
+                    stdout = calls["inspect_stdout"]
+            else:
+                stdout = calls["stdout"]
             return SimpleNamespace(returncode=0, stdout=stdout, stderr="")
 
     def setup(stdout: str) -> None:

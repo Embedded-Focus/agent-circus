@@ -1,17 +1,18 @@
 """Output formatting for the ``agent-circus ps`` command.
 
-The table format mirrors ``docker compose ps`` (and therefore
-``agent-circus ps``): a column-aligned table with a header row and
-docker-style relative creation times.
+The table format mirrors ``docker compose ps``: a column-aligned table
+with a header row and docker-style relative creation times. The public
+identity column is ``PROJECT``; the internal sandbox name appears only
+in JSON output, under its own key.
 """
 
 from __future__ import annotations
 
 import json
 import time
+from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
-
-from .sandbox import SandboxInfo
 
 #: Seconds per minute/hour/day, kept as floats for duration arithmetic.
 _SECONDS_PER_HOUR = 3600.0
@@ -19,6 +20,33 @@ _SECONDS_PER_DAY = 86400.0
 
 #: Placeholder for missing values in table cells.
 _PLACEHOLDER = "-"
+
+
+@dataclass(frozen=True)
+class ProjectStatus:
+    """One agent-circus project as shown by ``ps``.
+
+    :ivar project_name: Public project name (the identity users type).
+    :ivar sandbox_name: Internal msb sandbox name; JSON only, never the
+        primary table column.
+    :ivar workspace: Host workspace recorded in the sandbox's
+        project-root mount.
+    :ivar status: Lifecycle status from ``msb list`` (e.g. ``Running``).
+    :ivar id: Sandbox identifier from ``msb list``, if present.
+    :ivar created_at: Creation timestamp (epoch seconds), if present.
+    :ivar updated_at: Last-update timestamp (epoch seconds), if present.
+    :ivar ports: Published port mappings as ``(host, host_port,
+        guest_port, protocol)`` tuples in msb's order.
+    """
+
+    project_name: str
+    sandbox_name: str
+    workspace: Path | None
+    status: str | None = None
+    id: str | None = None
+    created_at: float | None = None
+    updated_at: float | None = None
+    ports: tuple[tuple[str, int, int, str], ...] = ()
 
 
 def human_duration(seconds: float) -> str:
@@ -82,36 +110,37 @@ def format_port_entry(host: str, host_port: int, guest_port: int, protocol: str)
     return f"{host}:{host_port}->{guest_port}/{protocol}"
 
 
-def format_sandbox_table(
-    sandboxes: list[SandboxInfo], *, now: float | None = None
+def format_project_table(
+    projects: list[ProjectStatus], *, now: float | None = None
 ) -> str:
-    """Format sandbox entries as a ``docker compose ps``-style table.
+    """Format project entries as a ``docker compose ps``-style table.
 
-    Columns are ``NAME``, ``ID``, ``CREATED``, ``STATUS``, ``PORTS``
+    Columns are ``PROJECT``, ``ID``, ``CREATED``, ``STATUS``, ``PORTS``
     (podman places ``PORTS`` right before ``NAMES``; this table already
-    leads with ``NAME``, so the slot after ``STATUS`` matches). The ID
-    is truncated to 12 characters like ``docker ps`` does. Cells are
-    padded to the column width and separated by two spaces; trailing
-    padding is trimmed. Port mappings render podman-style and are
-    comma-joined; a sandbox without published ports gets an empty cell.
+    leads with the public identity, so the slot after ``STATUS``
+    matches). The ID is truncated to 12 characters like ``docker ps``
+    does. Cells are padded to the column width and separated by two
+    spaces; trailing padding is trimmed. Port mappings render
+    podman-style and are comma-joined; a project without published
+    ports gets an empty cell.
 
-    :param sandboxes: Entries to format.
+    :param projects: Entries to format.
     :param now: Reference time for the relative ages; defaults to the
         current time (injected for deterministic tests).
     :returns: The table without a trailing newline.
     """
     if now is None:
         now = time.time()
-    header = ("NAME", "ID", "CREATED", "STATUS", "PORTS")
+    header = ("PROJECT", "ID", "CREATED", "STATUS", "PORTS")
     rows: list[tuple[str, str, str, str, str]] = []
-    for sandbox in sandboxes:
+    for project in projects:
         rows.append(
             (
-                sandbox.name,
-                sandbox.id[:12] if sandbox.id else _PLACEHOLDER,
-                format_created(sandbox.created_at, now=now),
-                sandbox.status or _PLACEHOLDER,
-                ", ".join(format_port_entry(*port) for port in sandbox.ports),
+                project.project_name,
+                project.id[:12] if project.id else _PLACEHOLDER,
+                format_created(project.created_at, now=now),
+                project.status or _PLACEHOLDER,
+                ", ".join(format_port_entry(*port) for port in project.ports),
             )
         )
     widths = [
@@ -126,24 +155,30 @@ def format_sandbox_table(
     return "\n".join(lines)
 
 
-def format_sandbox_json(sandboxes: list[SandboxInfo]) -> str:
-    """Format sandbox entries as a JSON array.
+def format_project_json(projects: list[ProjectStatus]) -> str:
+    """Format project entries as a JSON array.
 
-    The shape is stable for scripting: every entry carries ``name``,
-    ``id``, ``status``, ``created_at``, ``updated_at`` and ``ports``
-    keys, with ``null`` for values msb did not report and an empty
-    ``ports`` array when no port mappings are known.
+    The shape is stable for scripting: every entry carries ``project``
+    (the public name) and ``sandbox_name`` (the internal msb name) as
+    distinct keys, plus ``workspace``, ``status``, ``created_at``,
+    ``updated_at`` and ``ports``, with ``null`` for values msb did not
+    report and an empty ``ports`` array when no port mappings are
+    known.
 
-    :param sandboxes: Entries to format.
+    :param projects: Entries to format.
     :returns: JSON document (2-space indent) without a trailing newline.
     """
     entries: list[dict[str, Any]] = [
         {
-            "name": sandbox.name,
-            "id": sandbox.id,
-            "status": sandbox.status,
-            "created_at": sandbox.created_at,
-            "updated_at": sandbox.updated_at,
+            "project": project.project_name,
+            "sandbox_name": project.sandbox_name,
+            "workspace": (
+                str(project.workspace) if project.workspace is not None else None
+            ),
+            "status": project.status,
+            "id": project.id,
+            "created_at": project.created_at,
+            "updated_at": project.updated_at,
             "ports": [
                 {
                     "host": host,
@@ -151,9 +186,9 @@ def format_sandbox_json(sandboxes: list[SandboxInfo]) -> str:
                     "guest_port": guest_port,
                     "protocol": protocol,
                 }
-                for host, host_port, guest_port, protocol in sandbox.ports
+                for host, host_port, guest_port, protocol in project.ports
             ],
         }
-        for sandbox in sandboxes
+        for project in projects
     ]
     return json.dumps(entries, indent=2)

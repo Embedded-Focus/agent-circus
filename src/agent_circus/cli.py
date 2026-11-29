@@ -162,9 +162,18 @@ from .logs import (
     resolve_log_sources,
 )
 from .msb import MsbInvoker, check_version, probe_version, resolve_msb_binary
+from .projects import (
+    ProjectIdentity,
+    classify_project_sandbox,
+    project_name_from_sandbox_name,
+    project_root_mount_sources,
+    require_valid_project_sandbox,
+    resolve_project_identity,
+    verify_workspace_ownership,
+)
 from .proxy import RouterResolver, serve
 from .proxy_stats import ConnectionTracker
-from .ps import format_sandbox_json, format_sandbox_table
+from .ps import ProjectStatus, format_project_json, format_project_table
 from .router import (
     EXIT_NO_PYTHON,
     build_router_install_script,
@@ -450,14 +459,15 @@ def ps(
         typer.Option(
             "--all",
             "-a",
-            help="Show every msb sandbox, not only this workspace's.",
+            help="Show every agent-circus project on this host, not only "
+            "this workspace's.",
         ),
     ] = False,
     running_only: Annotated[
         bool,
         typer.Option(
             "--running",
-            help="Only list running sandboxes (default: all states).",
+            help="Only list running projects (default: all states).",
         ),
     ] = False,
     format_: Annotated[
@@ -472,34 +482,34 @@ def ps(
         typer.Option(
             "--quiet",
             "-q",
-            help="Only print sandbox names, one per line.",
+            help="Only print project names, one per line.",
         ),
     ] = False,
 ) -> None:
-    """Show sandbox status for this workspace (or all sandboxes).
+    """Show project status for this workspace (or all projects).
 
-    By default only this workspace's sandbox (``agents-<project>``) is
-    shown, in any state. ``--all`` lists every sandbox msb knows about.
+    Projects are the public identities; plain Microsandbox VMs without a
+    valid agent-circus project root mount are never listed. By default
+    only this workspace's project is shown, in any state. ``--all``
+    lists every agent-circus project on this host.
 
-    The table output mirrors ``docker compose ps`` (and therefore
-    ``agent-circus ps``). For scripts use ``--format json`` or
-    ``--quiet``; both stay silent when no sandbox matches.
+    The table output mirrors ``docker compose ps``. For scripts use
+    ``--format json`` or ``--quiet``; both stay silent when no project
+    matches.
 
     Examples:
         agent-circus ps                       # Table for this workspace
-        agent-circus ps --all                 # Every sandbox msb knows
-        agent-circus ps --running             # Only running sandboxes
+        agent-circus ps --all                 # Every agent-circus project
+        agent-circus ps --running             # Only running projects
         agent-circus ps --format json         # Machine-readable output
-        agent-circus ps --quiet | xargs agent-circus rm -f
+        agent-circus ps --all --quiet | xargs agent-circus rm -f
     """
     if format_ not in ("table", "json"):
         print(f"Error: unsupported --format {format_!r} (expected table or json)")
         raise typer.Exit(code=1)
 
-    config = load_config(workspace)
-    binary = resolve_msb_binary(config.binary)
-    check_version(binary)
-    invoker = MsbInvoker(binary)
+    config, invoker = _resolve_invoker(workspace)
+    identity = resolve_project_identity(config, workspace)
     try:
         sandboxes = _list_sandboxes(invoker, running_only=running_only)
     except AgentCircusError as e:
@@ -507,31 +517,124 @@ def ps(
         raise typer.Exit(code=1) from e
 
     if show_all:
-        selected = sandboxes
+        selected = _collect_all_project_statuses(invoker, sandboxes)
     else:
-        name = sandbox_name_for_workspace(workspace)
-        selected = [s for s in sandboxes if s.name == name]
+        try:
+            selected = _collect_workspace_project_status(
+                invoker, identity, workspace, sandboxes
+            )
+        except AgentCircusError as e:
+            print(f"Error: {e}")
+            raise typer.Exit(code=1) from e
 
     # Machine-readable formats stay parseable: no prose on stdout.
     if quiet:
-        for sandbox in selected:
-            print(sandbox.name)
+        for project in selected:
+            print(project.project_name)
         return
 
-    # Both readable formats carry the ports (table column / JSON key).
-    # One msb inspect per sandbox; failures degrade to no ports.
-    selected = [
-        replace(sandbox, ports=_fetch_sandbox_ports(invoker, sandbox.name))
-        for sandbox in selected
-    ]
-
     if format_ == "json":
-        print(format_sandbox_json(selected))
+        print(format_project_json(selected))
         return
 
     # Mirror docker compose ps: an empty selection still prints the
     # header row.
-    print(format_sandbox_table(selected))
+    print(format_project_table(selected))
+
+
+def _project_status_from_inspect(
+    entry: SandboxInfo, inspect_output: str
+) -> ProjectStatus | None:
+    """Build the project status of one sandbox from its inspect output.
+
+    The same inspect result classifies the sandbox and provides the
+    ports, so each candidate VM is inspected at most once. A sandbox
+    that is not a valid agent-circus project yields ``None``.
+
+    :param entry: The ``msb list`` entry of the candidate.
+    :param inspect_output: Raw stdout of its ``msb inspect`` call.
+    :returns: The project status, or ``None`` when the sandbox is not a
+        valid agent-circus project.
+    :raises ConfigurationError: If the inspect output cannot be parsed.
+    """
+    binds = parse_inspect_bind_mounts(inspect_output)
+    identity = classify_project_sandbox(entry.name, binds)
+    if identity is None:
+        return None
+    sources = project_root_mount_sources(binds)
+    return ProjectStatus(
+        project_name=identity.project_name,
+        sandbox_name=identity.sandbox_name,
+        workspace=Path(sources[0]),
+        status=entry.status,
+        id=entry.id,
+        created_at=entry.created_at,
+        updated_at=entry.updated_at,
+        ports=tuple(parse_inspect_ports_ordered(inspect_output)),
+    )
+
+
+def _collect_all_project_statuses(
+    invoker: MsbInvoker, sandboxes: list[SandboxInfo]
+) -> list[ProjectStatus]:
+    """Classify every listed sandbox into valid project statuses.
+
+    Candidates are pre-filtered by the internal name rule (a plain VM
+    name is never inspected). A candidate whose inspection fails is
+    excluded fail-closed: it is never shown as a managed project, and a
+    warning names the failed inspection.
+
+    :param invoker: Invoker bound to the resolved msb binary.
+    :param sandboxes: Parsed ``msb list`` entries.
+    :returns: Statuses of valid agent-circus projects, in list order.
+    """
+    statuses: list[ProjectStatus] = []
+    for entry in sandboxes:
+        if project_name_from_sandbox_name(entry.name) is None:
+            continue
+        try:
+            result = invoker.run(build_inspect_args(entry.name))
+            status = _project_status_from_inspect(entry, result.stdout)
+        except AgentCircusError as e:
+            typer.echo(
+                f"Warning: excluding sandbox {entry.name}: {e}",
+                err=True,
+            )
+            continue
+        if status is not None:
+            statuses.append(status)
+    return statuses
+
+
+def _collect_workspace_project_status(
+    invoker: MsbInvoker,
+    identity: ProjectIdentity,
+    workspace: Path,
+    sandboxes: list[SandboxInfo],
+) -> list[ProjectStatus]:
+    """Build the project status of the current workspace, if any.
+
+    Verifies the recorded workspace before the status is shown, so a
+    same-named project from another workspace is reported as a conflict
+    instead of being displayed.
+
+    :param invoker: Invoker bound to the resolved msb binary.
+    :param identity: Project identity of the current workspace.
+    :param sandboxes: Parsed ``msb list`` entries.
+    :returns: Zero or one status.
+    :raises AgentCircusError: If the sandbox exists but its inspection,
+        classification, or workspace ownership fails.
+    """
+    entry = next((s for s in sandboxes if s.name == identity.sandbox_name), None)
+    if entry is None:
+        return []
+    result = invoker.run(build_inspect_args(identity.sandbox_name))
+    target = require_valid_project_sandbox(identity, result.stdout, workspace)
+    verify_workspace_ownership(
+        identity, target.current_workspace, target.recorded_workspace
+    )
+    status = _project_status_from_inspect(entry, result.stdout)
+    return [status] if status is not None else []
 
 
 @app.command()

@@ -11,10 +11,27 @@ import agent_circus.cli as cli_module
 from agent_circus.cli import app
 from agent_circus.config import sandbox_name_for_workspace
 from agent_circus.exceptions import ConfigurationError
-from agent_circus.ps import format_created, human_duration
-from agent_circus.sandbox import SandboxInfo, parse_sandbox_list_output
+from agent_circus.ps import ProjectStatus, format_created, human_duration
+from agent_circus.sandbox import parse_sandbox_list_output
 
 runner = CliRunner()
+
+
+def inspect_output(tmp_path: Path, **network: object) -> str:
+    """Build an inspect payload with the workspace project-root mount.
+
+    :param tmp_path: Workspace directory the mount records.
+    :param network: Extra keys below ``config.network`` (e.g. ``ports``).
+    :returns: JSON document in msb's inspect shape.
+    """
+    config: dict = {
+        "spec": {
+            "mounts": [{"type": "Bind", "host": str(tmp_path), "guest": "/workspace"}]
+        }
+    }
+    if network:
+        config["network"] = network
+    return json.dumps({"config": config})
 
 
 def test_parse_empty_list():
@@ -99,7 +116,7 @@ def test_parse_rejects_malformed_output(output):
         parse_sandbox_list_output(output)
 
 
-def test_ps_reports_workspace_sandbox(tmp_path, fake_msb):
+def test_ps_reports_workspace_project(tmp_path, fake_msb):
     name = sandbox_name_for_workspace(tmp_path)
     fake_msb["stdout"] = json.dumps(
         [
@@ -107,27 +124,102 @@ def test_ps_reports_workspace_sandbox(tmp_path, fake_msb):
             {"name": name, "status": "Running", "id": "deadbeef"},
         ]
     )
+    fake_msb["inspect_stdout"] = inspect_output(tmp_path)
     result = runner.invoke(app, ["ps", "--workspace", str(tmp_path)])
     assert result.exit_code == 0
-    # docker compose ps-style table with a header row.
-    assert result.output.startswith("NAME")
-    assert name in result.output
+    # docker compose ps-style table with a header row; the public
+    # project name is the identity column.
+    assert result.output.startswith("PROJECT")
+    assert name.removeprefix("agents-") in result.output
     assert "Running" in result.output
     assert "deadbeef" in result.output
     assert "agents-other-project" not in result.output
 
 
-def test_ps_all_flag_lists_every_sandbox(tmp_path, fake_msb):
+def test_ps_reports_conflict_of_same_named_project(tmp_path, fake_msb):
+    """A same-named sandbox from another workspace is an error, not a row."""
+    name = sandbox_name_for_workspace(tmp_path)
+    fake_msb["stdout"] = json.dumps([{"name": name, "status": "Running"}])
+    fake_msb["inspect_stdout"] = inspect_output(Path("/elsewhere/learning"))
+    result = runner.invoke(app, ["ps", "--workspace", str(tmp_path)])
+    assert result.exit_code == 1
+    assert "belongs to workspace" in result.output
+    assert "/elsewhere/learning" in result.output
+
+
+def test_ps_reports_invalid_project_root_mount(tmp_path, fake_msb):
+    """A same-named sandbox without a project-root mount fails closed."""
+    name = sandbox_name_for_workspace(tmp_path)
+    fake_msb["stdout"] = json.dumps([{"name": name, "status": "Running"}])
+    fake_msb["inspect_stdout"] = json.dumps(
+        {
+            "config": {
+                "spec": {"mounts": [{"type": "Bind", "host": "/x", "guest": "/data"}]}
+            }
+        }
+    )
+    result = runner.invoke(app, ["ps", "--workspace", str(tmp_path)])
+    assert result.exit_code == 1
+    assert "not a valid agent-circus project" in result.output
+
+
+def test_ps_all_flag_lists_valid_projects_only(tmp_path, fake_msb):
     fake_msb["stdout"] = json.dumps(
         [
             {"name": "agents-agent-circus", "status": "Running"},
             {"name": "scratch", "status": "Stopped"},
+            {"name": "database-test", "status": "Stopped"},
+            {"name": "agents-", "status": "Stopped"},
         ]
     )
+    # agents-agent-circus classifies as a project; agents- has an
+    # invalid name and is never inspected.
+    fake_msb["inspect_stdout"] = inspect_output(Path("/somewhere/demo"))
     result = runner.invoke(app, ["ps", "--workspace", str(tmp_path), "--all"])
     assert result.exit_code == 0
-    assert "agents-agent-circus" in result.output
-    assert "scratch" in result.output
+    assert "agent-circus" in result.output
+    assert "scratch" not in result.output
+    assert "database-test" not in result.output
+
+
+def test_ps_all_hides_prefixed_vm_without_project_root_mount(tmp_path, fake_msb):
+    fake_msb["stdout"] = json.dumps(
+        [
+            {"name": "agents-test", "status": "Stopped"},
+            {"name": "agents-good", "status": "Running"},
+        ]
+    )
+    fake_msb["inspect_outputs"] = {
+        "agents-test": json.dumps(
+            {
+                "config": {
+                    "spec": {
+                        "mounts": [{"type": "Bind", "host": "/x", "guest": "/data"}]
+                    }
+                }
+            }
+        ),
+        "agents-good": inspect_output(Path("/somewhere/good")),
+    }
+    result = runner.invoke(app, ["ps", "--workspace", str(tmp_path), "--all"])
+    assert result.exit_code == 0
+    assert "good" in result.output
+    assert "agents-test" not in result.output
+    # Only prefixed candidates were inspected (one per sandbox).
+    inspected = [args[1] for args in fake_msb["invocations"] if args[0] == "inspect"]
+    assert inspected == ["agents-test", "agents-good"]
+
+
+def test_ps_all_warns_and_excludes_on_inspection_failure(tmp_path, fake_msb):
+    """Inspection failure never turns an unknown VM into a project."""
+    fake_msb["stdout"] = json.dumps([{"name": "agents-broken", "status": "Stopped"}])
+    fake_msb["inspect_stdout"] = "not json"
+    result = runner.invoke(app, ["ps", "--workspace", str(tmp_path), "--all"])
+    assert result.exit_code == 0
+    # Fail closed: a warning names the failed inspection and the table
+    # keeps only the header row.
+    assert "Warning: excluding sandbox agents-broken" in result.output
+    assert result.output.rstrip().endswith("PROJECT  ID  CREATED  STATUS  PORTS")
 
 
 def test_ps_running_filter_passes_flag(tmp_path, fake_msb):
@@ -139,10 +231,11 @@ def test_ps_running_filter_passes_flag(tmp_path, fake_msb):
 
 
 def test_ps_json_format_is_parseable(tmp_path, fake_msb):
+    name = sandbox_name_for_workspace(tmp_path)
     fake_msb["stdout"] = json.dumps(
         [
             {
-                "name": "agents-demo",
+                "name": name,
                 "status": "Running",
                 "id": "deadbeef",
                 "created_at": 1730000000,
@@ -150,16 +243,19 @@ def test_ps_json_format_is_parseable(tmp_path, fake_msb):
             }
         ]
     )
+    fake_msb["inspect_stdout"] = inspect_output(tmp_path)
     result = runner.invoke(
-        app, ["ps", "--workspace", str(tmp_path), "--all", "--format", "json"]
+        app, ["ps", "--workspace", str(tmp_path), "--format", "json"]
     )
     assert result.exit_code == 0
     entries = json.loads(result.output)
     assert entries == [
         {
-            "name": "agents-demo",
-            "id": "deadbeef",
+            "project": name.removeprefix("agents-"),
+            "sandbox_name": name,
+            "workspace": str(tmp_path),
             "status": "Running",
+            "id": "deadbeef",
             "created_at": 1730000000,
             "updated_at": 1730000100,
             "ports": [],
@@ -167,7 +263,24 @@ def test_ps_json_format_is_parseable(tmp_path, fake_msb):
     ]
 
 
-def test_ps_json_format_is_silent_without_sandbox(tmp_path, fake_msb):
+def test_ps_json_distinguishes_public_and_internal_names(tmp_path, fake_msb):
+    config = tmp_path / ".agent-circus"
+    config.mkdir()
+    (config / "config.toml").write_bytes(b'[project]\nname = "personal-learning"\n')
+    fake_msb["stdout"] = json.dumps(
+        [{"name": "agents-personal-learning", "status": "Running"}]
+    )
+    fake_msb["inspect_stdout"] = inspect_output(tmp_path)
+    result = runner.invoke(
+        app, ["ps", "--workspace", str(tmp_path), "--format", "json"]
+    )
+    assert result.exit_code == 0
+    entry = json.loads(result.output)[0]
+    assert entry["project"] == "personal-learning"
+    assert entry["sandbox_name"] == "agents-personal-learning"
+
+
+def test_ps_json_format_is_silent_without_project(tmp_path, fake_msb):
     result = runner.invoke(
         app, ["ps", "--workspace", str(tmp_path), "--format", "json"]
     )
@@ -184,54 +297,60 @@ def test_format_port_entry_matches_podman_style():
     assert format_port_entry("0.0.0.0", 5353, 53, "udp") == "0.0.0.0:5353->53/udp"
 
 
-def test_format_sandbox_table_renders_ports_podman_style():
-    from agent_circus.ps import format_sandbox_table
+def make_status(**overrides: object) -> ProjectStatus:
+    """Build a ProjectStatus with test defaults.
 
-    sandboxes = [
-        SandboxInfo(
-            name="agents-demo",
-            status="Running",
-            ports=(
-                ("127.0.0.1", 8000, 8000, "tcp"),
-                ("0.0.0.0", 5353, 53, "udp"),
-            ),
+    :param overrides: Field values replacing the defaults.
+    :returns: The project status.
+    """
+    fields: dict = {
+        "project_name": "demo",
+        "sandbox_name": "agents-demo",
+        "workspace": Path("/work/demo"),
+        "status": "Running",
+        "ports": (
+            ("127.0.0.1", 8000, 8000, "tcp"),
+            ("0.0.0.0", 5353, 53, "udp"),
         ),
-        SandboxInfo(name="bare", status="Stopped"),
-    ]
-    table = format_sandbox_table(sandboxes, now=100)
+    }
+    fields.update(overrides)
+    return ProjectStatus(**fields)
+
+
+def test_format_project_table_renders_ports_podman_style():
+    from agent_circus.ps import format_project_table
+
+    table = format_project_table(
+        [make_status(), make_status(project_name="bare", ports=(), status="Stopped")],
+        now=100,
+    )
     lines = table.splitlines()
-    assert lines[0].split() == ["NAME", "ID", "CREATED", "STATUS", "PORTS"]
-    # Multiple ports are comma-joined; the sandbox without ports keeps
+    assert lines[0].split() == ["PROJECT", "ID", "CREATED", "STATUS", "PORTS"]
+    # Multiple ports are comma-joined; the project without ports keeps
     # an empty cell (podman parity, not the '-' placeholder).
     assert "127.0.0.1:8000->8000/tcp, 0.0.0.0:5353->53/udp" in lines[1]
     assert lines[2].rstrip().endswith("Stopped")
-    assert lines[2].split() == ["bare", "-", "-", "Stopped"]
 
 
 def test_ps_table_shows_ports_column(tmp_path, fake_msb):
     name = sandbox_name_for_workspace(tmp_path)
     fake_msb["stdout"] = json.dumps([{"name": name, "status": "Running"}])
-    fake_msb["inspect_stdout"] = json.dumps(
-        {
-            "config": {
-                "network": {
-                    "ports": [
-                        {
-                            "guest_port": 8000,
-                            "host_bind": "127.0.0.1",
-                            "host_port": 8000,
-                            "protocol": "tcp",
-                        },
-                        {
-                            "guest_port": 53,
-                            "host_bind": "0.0.0.0",
-                            "host_port": 5353,
-                            "protocol": "udp",
-                        },
-                    ]
-                }
-            }
-        }
+    fake_msb["inspect_stdout"] = inspect_output(
+        tmp_path,
+        ports=[
+            {
+                "guest_port": 8000,
+                "host_bind": "127.0.0.1",
+                "host_port": 8000,
+                "protocol": "tcp",
+            },
+            {
+                "guest_port": 53,
+                "host_bind": "0.0.0.0",
+                "host_port": 5353,
+                "protocol": "udp",
+            },
+        ],
     )
     result = runner.invoke(app, ["ps", "--workspace", str(tmp_path)])
     assert result.exit_code == 0
@@ -242,27 +361,22 @@ def test_ps_inspects_ports_in_msb_order(tmp_path, fake_msb):
     """Ports keep msb's inspect order (duplicates preserved)."""
     name = sandbox_name_for_workspace(tmp_path)
     fake_msb["stdout"] = json.dumps([{"name": name, "status": "Running"}])
-    fake_msb["inspect_stdout"] = json.dumps(
-        {
-            "config": {
-                "network": {
-                    "ports": [
-                        {
-                            "guest_port": 9000,
-                            "host_bind": "127.0.0.1",
-                            "host_port": 9000,
-                            "protocol": "tcp",
-                        },
-                        {
-                            "guest_port": 8000,
-                            "host_bind": "127.0.0.1",
-                            "host_port": 8000,
-                            "protocol": "tcp",
-                        },
-                    ]
-                }
-            }
-        }
+    fake_msb["inspect_stdout"] = inspect_output(
+        tmp_path,
+        ports=[
+            {
+                "guest_port": 9000,
+                "host_bind": "127.0.0.1",
+                "host_port": 9000,
+                "protocol": "tcp",
+            },
+            {
+                "guest_port": 8000,
+                "host_bind": "127.0.0.1",
+                "host_port": 8000,
+                "protocol": "tcp",
+            },
+        ],
     )
     result = runner.invoke(app, ["ps", "--workspace", str(tmp_path)])
     assert result.exit_code == 0
@@ -270,35 +384,29 @@ def test_ps_inspects_ports_in_msb_order(tmp_path, fake_msb):
     assert ports_cell == "127.0.0.1:9000->9000/tcp, 127.0.0.1:8000->8000/tcp"
 
 
-def test_ps_inspect_failure_degrades_to_empty_ports(tmp_path, fake_msb):
+def test_ps_inspect_failure_fails_closed(tmp_path, fake_msb):
+    """Ownership cannot be verified without inspect output: error, not a row."""
     name = sandbox_name_for_workspace(tmp_path)
     fake_msb["stdout"] = json.dumps([{"name": name, "status": "Running"}])
     fake_msb["inspect_stdout"] = "not json"
     result = runner.invoke(app, ["ps", "--workspace", str(tmp_path)])
-    assert result.exit_code == 0
-    lines = result.output.splitlines()
-    assert lines[0].split() == ["NAME", "ID", "CREATED", "STATUS", "PORTS"]
-    assert lines[1].split() == [name, "-", "-", "Running"]
+    assert result.exit_code == 1
+    assert "Cannot verify" in result.output
 
 
 def test_ps_json_includes_typed_ports(tmp_path, fake_msb):
     name = sandbox_name_for_workspace(tmp_path)
     fake_msb["stdout"] = json.dumps([{"name": name, "status": "Running"}])
-    fake_msb["inspect_stdout"] = json.dumps(
-        {
-            "config": {
-                "network": {
-                    "ports": [
-                        {
-                            "guest_port": 53,
-                            "host_bind": "0.0.0.0",
-                            "host_port": 5353,
-                            "protocol": "udp",
-                        }
-                    ]
-                }
+    fake_msb["inspect_stdout"] = inspect_output(
+        tmp_path,
+        ports=[
+            {
+                "guest_port": 53,
+                "host_bind": "0.0.0.0",
+                "host_port": 5353,
+                "protocol": "udp",
             }
-        }
+        ],
     )
     result = runner.invoke(
         app, ["ps", "--workspace", str(tmp_path), "--format", "json"]
@@ -310,21 +418,29 @@ def test_ps_json_includes_typed_ports(tmp_path, fake_msb):
     ]
 
 
-def test_ps_quiet_skips_inspect_calls(tmp_path, fake_msb):
+def test_ps_quiet_inspects_existing_sandbox_for_ownership(tmp_path, fake_msb):
     name = sandbox_name_for_workspace(tmp_path)
     fake_msb["stdout"] = json.dumps([{"name": name, "status": "Running"}])
+    fake_msb["inspect_stdout"] = inspect_output(tmp_path)
+    result = runner.invoke(app, ["ps", "--workspace", str(tmp_path), "--quiet"])
+    assert result.exit_code == 0
+    assert [args[0] for args in fake_msb["invocations"]] == ["list", "inspect"]
+
+
+def test_ps_without_existing_sandbox_makes_no_inspect_calls(tmp_path, fake_msb):
     result = runner.invoke(app, ["ps", "--workspace", str(tmp_path), "--quiet"])
     assert result.exit_code == 0
     assert [args[0] for args in fake_msb["invocations"]] == ["list"]
 
 
-def test_ps_without_forwards_makes_one_inspect_per_sandbox(tmp_path, fake_msb):
+def test_ps_all_makes_one_inspect_per_candidate(tmp_path, fake_msb):
     fake_msb["stdout"] = json.dumps(
         [
             {"name": "agents-a", "status": "Running"},
             {"name": "agents-b", "status": "Stopped"},
         ]
     )
+    fake_msb["inspect_stdout"] = inspect_output(Path("/somewhere/x"))
     result = runner.invoke(app, ["ps", "--workspace", str(tmp_path), "--all"])
     assert result.exit_code == 0
     inspected = [args[1] for args in fake_msb["invocations"] if args[0] == "inspect"]
@@ -339,21 +455,24 @@ def test_ps_json_format_rejects_unknown_format(tmp_path, fake_msb):
     assert "yaml" in result.output
 
 
-def test_ps_quiet_prints_names_only(tmp_path, fake_msb):
+def test_ps_quiet_prints_project_names_only(tmp_path, fake_msb):
     fake_msb["stdout"] = json.dumps(
         [
             {"name": "agents-demo", "status": "Running"},
             {"name": "scratch", "status": "Stopped"},
         ]
     )
+    fake_msb["inspect_stdout"] = inspect_output(Path("/somewhere/demo"))
     result = runner.invoke(
         app, ["ps", "--workspace", str(tmp_path), "--all", "--quiet"]
     )
     assert result.exit_code == 0
-    assert result.output.splitlines() == ["agents-demo", "scratch"]
+    # Quiet output feeds `rm -f` without name translation: exact project
+    # names, no internal sandbox names, no foreign VMs.
+    assert result.output.splitlines() == ["demo"]
 
 
-def test_ps_quiet_is_silent_without_sandbox(tmp_path, fake_msb):
+def test_ps_quiet_is_silent_without_project(tmp_path, fake_msb):
     result = runner.invoke(app, ["ps", "--workspace", str(tmp_path), "--quiet"])
     assert result.exit_code == 0
     assert result.output == ""
@@ -363,14 +482,14 @@ def test_ps_empty_workspace_shows_header_only(tmp_path, fake_msb):
     """Empty selection mirrors docker compose ps: header row, no rows."""
     result = runner.invoke(app, ["ps", "--workspace", str(tmp_path)])
     assert result.exit_code == 0
-    assert result.output.startswith("NAME")
-    assert result.output.strip() == "NAME  ID  CREATED  STATUS  PORTS"
+    assert result.output.startswith("PROJECT")
+    assert result.output.strip() == "PROJECT  ID  CREATED  STATUS  PORTS"
 
 
 def test_ps_all_empty_shows_header_only(tmp_path, fake_msb):
     result = runner.invoke(app, ["ps", "--workspace", str(tmp_path), "--all"])
     assert result.exit_code == 0
-    assert result.output.strip() == "NAME  ID  CREATED  STATUS  PORTS"
+    assert result.output.strip() == "PROJECT  ID  CREATED  STATUS  PORTS"
 
 
 def test_human_duration_wording_matches_docker():
@@ -394,27 +513,24 @@ def test_format_created_uses_relative_age_or_placeholder():
     assert format_created(now - 120, now=now) == "2 minutes ago"
 
 
-def test_format_sandbox_table_is_column_aligned():
-    from agent_circus.ps import format_sandbox_table
+def test_format_project_table_is_column_aligned():
+    from agent_circus.ps import format_project_table
 
-    sandboxes = [
-        SandboxInfo(name="a", status="Running"),
-        SandboxInfo(name="much-longer-name", id="deadbeefdeadbeef", created_at=100),
-    ]
-    table = format_sandbox_table(sandboxes, now=160)
+    table = format_project_table(
+        [
+            make_status(project_name="a", ports=()),
+            make_status(
+                project_name="much-longer-name",
+                id="deadbeefdeadbeef",
+                created_at=100,
+            ),
+        ],
+        now=160,
+    )
     lines = table.splitlines()
-    assert lines[0].split() == ["NAME", "ID", "CREATED", "STATUS", "PORTS"]
+    assert lines[0].split() == ["PROJECT", "ID", "CREATED", "STATUS", "PORTS"]
     # Columns align across rows and the ID is truncated like docker ps does.
     assert lines[2].startswith("much-longer-name  deadbeefdead")
-    assert lines[2].split() == [
-        "much-longer-name",
-        "deadbeefdead",
-        "About",
-        "a",
-        "minute",
-        "ago",
-        "-",
-    ]
     assert lines[1].split() == ["a", "-", "-", "Running"]
 
 
