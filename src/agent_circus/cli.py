@@ -395,6 +395,7 @@ def version(
         "allow_extra_args": True,
         "ignore_unknown_options": True,
         "help_option_names": [],
+        "allow_interspersed_args": False,
     },
 )
 def msb_(

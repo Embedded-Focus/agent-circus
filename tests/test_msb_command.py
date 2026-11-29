@@ -44,7 +44,7 @@ def fake_binary(monkeypatch):
 
 
 def test_msb_command_passes_arguments_unchanged(tmp_path, fake_binary):
-    result = runner.invoke(app, ["msb", "image", "ls"])
+    result = runner.invoke(app, ["msb", "--workspace", str(tmp_path), "image", "ls"])
     assert isinstance(result.exception, ExecCalled)
     assert str(result.exception.path) == FAKE_BINARY
     assert result.exception.argv == [FAKE_BINARY, "image", "ls"]
@@ -54,6 +54,31 @@ def test_msb_command_passes_help_to_msb(tmp_path, fake_binary):
     result = runner.invoke(app, ["msb", "--help"])
     assert isinstance(result.exception, ExecCalled)
     assert result.exception.argv == [FAKE_BINARY, "--help"]
+
+
+def test_msb_command_passes_options_after_msb_arguments(tmp_path, fake_binary):
+    result = runner.invoke(app, ["msb", "exec", "-w", "/work", "agents-demo"])
+    assert isinstance(result.exception, ExecCalled)
+    assert result.exception.argv == [FAKE_BINARY, "exec", "-w", "/work", "agents-demo"]
+
+
+def test_msb_command_keeps_double_dash_after_msb_arguments(tmp_path, fake_binary):
+    result = runner.invoke(app, ["msb", "exec", "agents-demo", "--", "ls", "-la"])
+    assert isinstance(result.exception, ExecCalled)
+    assert result.exception.argv == [
+        FAKE_BINARY,
+        "exec",
+        "agents-demo",
+        "--",
+        "ls",
+        "-la",
+    ]
+
+
+def test_msb_command_reads_workspace_before_msb_arguments(tmp_path, fake_binary):
+    result = runner.invoke(app, ["msb", "--workspace", str(tmp_path), "image", "ls"])
+    assert isinstance(result.exception, ExecCalled)
+    assert result.exception.argv == [FAKE_BINARY, "image", "ls"]
 
 
 def test_msb_command_reports_exec_failure(tmp_path, fake_binary):
