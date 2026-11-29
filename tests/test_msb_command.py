@@ -100,6 +100,43 @@ def test_msb_command_reports_missing_binary(tmp_path, monkeypatch):
     assert "Error:" in result.output
 
 
+def test_msb_command_runs_with_invalid_config(tmp_path, fake_binary, monkeypatch):
+    config_dir = tmp_path / ".agent-circus"
+    config_dir.mkdir()
+    (config_dir / "config.toml").write_text("this is not toml")
+    recorded: dict = {"arg": "unset"}
+
+    def recording_resolve(binary):
+        recorded["arg"] = binary
+        return Path(FAKE_BINARY)
+
+    monkeypatch.setattr(cli_module, "resolve_msb_binary", recording_resolve)
+    result = runner.invoke(app, ["msb", "--workspace", str(tmp_path), "image", "ls"])
+    assert isinstance(result.exception, ExecCalled)
+    assert result.exception.argv == [FAKE_BINARY, "image", "ls"]
+    # A broken [msb] binary setting must not be used.
+    assert recorded["arg"] is None
+    assert "Ignoring the agent-circus configuration" in result.output
+
+
+def test_msb_command_uses_configured_binary_with_valid_config(
+    tmp_path, fake_binary, monkeypatch
+):
+    config_dir = tmp_path / ".agent-circus"
+    config_dir.mkdir()
+    (config_dir / "config.toml").write_text('[msb]\nbinary = "/opt/msb"\n')
+    recorded: dict = {"arg": "unset"}
+
+    def recording_resolve(binary):
+        recorded["arg"] = binary
+        return Path(FAKE_BINARY)
+
+    monkeypatch.setattr(cli_module, "resolve_msb_binary", recording_resolve)
+    result = runner.invoke(app, ["msb", "--workspace", str(tmp_path), "image", "ls"])
+    assert isinstance(result.exception, ExecCalled)
+    assert recorded["arg"] == "/opt/msb"
+
+
 def test_version_msb_path_prints_only_path(tmp_path, monkeypatch):
     monkeypatch.setattr(cli_module, "resolve_msb_binary", lambda b: Path(FAKE_BINARY))
     result = runner.invoke(app, ["version", "--msb-path", "--workspace", str(tmp_path)])

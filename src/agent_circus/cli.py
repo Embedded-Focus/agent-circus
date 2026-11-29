@@ -422,11 +422,23 @@ def msb_(
     is the same one all other commands use: [msb] binary from the
     configuration, then the bundled binary. The command replaces its
     own process with msb, so msb gets the signals and the terminal and
-    sets the exit code.
+    sets the exit code. An invalid configuration does not block the
+    command; the default binary search (bundled binary, then ``msb`` on
+    ``PATH``) applies then.
     """
-    config = load_config(workspace)
     try:
-        binary = resolve_msb_binary(config.binary)
+        config = load_config(workspace)
+    except AgentCircusError as e:
+        logger.warning(
+            "Ignoring the agent-circus configuration because it is invalid: "
+            "%s. Using the default msb binary.",
+            e,
+        )
+        configured_binary = None
+    else:
+        configured_binary = config.binary
+    try:
+        binary = resolve_msb_binary(configured_binary)
     except AgentCircusError as e:
         typer.echo(f"Error: {e}", err=True)
         raise typer.Exit(code=1) from e
