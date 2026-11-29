@@ -7,7 +7,12 @@ from typing import cast
 import pytest
 
 import agent_circus.doctor as doctor_module
-from agent_circus.config import ROUTER_GUEST_PORT, AgentCircusConfig, parse_config
+from agent_circus.config import (
+    AGENT_CONFIG_DIR_MOUNTS,
+    ROUTER_GUEST_PORT,
+    AgentCircusConfig,
+    parse_config,
+)
 from agent_circus.doctor import (
     CHECK_ORDER,
     DoctorReport,
@@ -436,7 +441,22 @@ def test_collect_results_order_is_stable(isolated_doctor):
 # --- Workspace and port checks (commit 2) ------------------------------------
 
 
-def test_check_config_paths_passes_when_all_present(tmp_path):
+def _isolate_home_with_agent_dirs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Point ``$HOME`` at a temp home that has every agent config dir.
+
+    Keeps ``config.paths`` free of host-specific warnings so tests can
+    assert a clean PASS.
+    """
+    home = tmp_path / "home"
+    for below_home, _guest in AGENT_CONFIG_DIR_MOUNTS.values():
+        (home / below_home).mkdir(parents=True)
+    monkeypatch.setenv("HOME", str(home))
+
+
+def test_check_config_paths_passes_when_all_present(tmp_path, monkeypatch):
+    _isolate_home_with_agent_dirs(tmp_path, monkeypatch)
     config = parse_config(
         {
             "msb": {"mounts": {".": "/workspace"}},
@@ -659,6 +679,7 @@ def test_check_ports_forwarded_ignores_sandbox_owned_ports():
 
 
 def test_collect_results_full_order_with_config_and_no_msb(tmp_path, monkeypatch):
+    _isolate_home_with_agent_dirs(tmp_path, monkeypatch)
     (tmp_path / ".git").mkdir()
     monkeypatch.setattr(
         doctor_module,
