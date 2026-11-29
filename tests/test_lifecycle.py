@@ -352,6 +352,44 @@ def test_up_boots_fresh_sandbox_with_documented_workflow(tmp_path, fake_msb):
     assert any("dockerd is ready" in message for message in debug_messages(records))
 
 
+def test_up_reports_running_project_and_next_step(tmp_path, fake_msb):
+    name = sandbox_name_for_workspace(tmp_path)
+    project = name.removeprefix("agents-")
+    result = runner.invoke(app, ["up", "--workspace", str(tmp_path)])
+    assert result.exit_code == 0
+    assert (
+        f"✓ Project {project} is running. Start an agent with: agent-circus exec"
+        in result.output
+    )
+
+
+def test_up_reports_reused_project_and_next_step(tmp_path, fake_msb):
+    name = sandbox_name_for_workspace(tmp_path)
+    project = name.removeprefix("agents-")
+    fake_msb["list_output"] = json.dumps([{"name": name, "status": "Running"}])
+    result = runner.invoke(app, ["up", "--workspace", str(tmp_path)])
+    assert result.exit_code == 0
+    assert (
+        f"✓ Project {project} is running. Start an agent with: agent-circus exec"
+        in result.output
+    )
+    assert not [c for c in fake_msb["calls"] if c[0] in ("run", "start")]
+
+
+def test_start_reports_project_name(tmp_path, fake_msb):
+    name = sandbox_name_for_workspace(tmp_path)
+    project = name.removeprefix("agents-")
+    entry = json.dumps([{"name": name, "status": "Stopped"}])
+    fake_msb["list_outputs"] = [entry, "[]"]
+    result = runner.invoke(app, ["start", "--workspace", str(tmp_path)])
+    assert result.exit_code == 0
+    assert f"✓ Started project {project}" in result.output
+    # The sandbox name may appear in warnings; the success line must not.
+    for line in result.output.splitlines():
+        if line.startswith("✓"):
+            assert "agents-" not in line
+
+
 def test_up_injects_uv_project_environment(tmp_path, fake_msb):
     """The default venv path is persisted in the sandbox environment."""
     result = runner.invoke(app, ["up", "--workspace", str(tmp_path)])

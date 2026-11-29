@@ -1375,14 +1375,30 @@ def up(
     starting.
     """
     config, invoker = _resolve_invoker(workspace)
+    # The linked-worktree guard is a pure host check and stays first;
+    # then ownership is resolved and verified before the boot below: a
+    # conflict must stop before anything is prepared.
+    _fail_on_linked_worktree(workspace)
+    try:
+        target = resolve_workspace_project_target(
+            invoker, config, workspace, allow_create=True
+        )
+    except AgentCircusError as e:
+        typer.echo(f"Error: {e}", err=True)
+        raise typer.Exit(code=1) from e
     _ensure_sandbox_running(
         invoker,
         config,
         workspace,
+        target=target,
         allow_build=build,
         engine=engine,
         sync_daemons=True,
         tar_dir=tar_dir,
+    )
+    typer.echo(
+        f"✓ Project {target.identity.project_name} is running. "
+        "Start an agent with: agent-circus exec"
     )
 
 
@@ -3698,11 +3714,13 @@ def start(
     if docker_enabled(config):
         ready, last_error = _probe_dockerd(invoker, name)
         if ready:
-            typer.echo(f"✓ Started {name}; dockerd is ready.")
+            typer.echo(
+                f"✓ Started project {target.identity.project_name}; dockerd is ready."
+            )
         else:
             typer.echo(_dockerd_warning(name, last_error), err=True)
     else:
-        typer.echo(f"✓ Started {name} (docker is not enabled for this sandbox)")
+        typer.echo(f"✓ Started project {target.identity.project_name}")
     if not _ensure_hooks(
         invoker, config, name, workspace, run_provision=True, quiet=False
     ):
