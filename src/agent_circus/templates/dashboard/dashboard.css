@@ -43,6 +43,8 @@
     --text-secondary: #a1a1aa;
     --text-muted: #8b8b94;
     --accent: #4b8dff;
+    --shadow-sm: 0 1px 2px rgb(0 0 0 / 0.5);
+    --shadow: 0 4px 16px rgb(0 0 0 / 0.5), 0 0 0 1px rgb(255 255 255 / 0.03);
     --metric-cpu: #3987e5;
     --metric-memory: #9d82e0;
     --metric-disk-root: #35b5b5;
@@ -62,6 +64,8 @@
   --text-secondary: #a1a1aa;
   --text-muted: #8b8b94;
   --accent: #4b8dff;
+  --shadow-sm: 0 1px 2px rgb(0 0 0 / 0.5);
+  --shadow: 0 4px 16px rgb(0 0 0 / 0.5), 0 0 0 1px rgb(255 255 255 / 0.03);
   --metric-cpu: #3987e5;
   --metric-memory: #9d82e0;
   --metric-disk-root: #35b5b5;
