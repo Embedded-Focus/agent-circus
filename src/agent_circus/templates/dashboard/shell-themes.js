@@ -7,16 +7,16 @@ window.MSB_SHELL_THEMES = [
     "id": "msb-light", "label": "agent-circus light", "group": "Dashboard", "scheme": "light",
     "source": "dashboard.css (light)",
     "colors": {
-      "background": "#fcfcfb", "foreground": "#0b0b0b", "cursor": "#2a78d6", "cursorAccent": "#fcfcfb",
-      "selectionBackground": "#2a78d64d"
+      "background": "#ffffff", "foreground": "#09090b", "cursor": "#2563eb", "cursorAccent": "#ffffff",
+      "selectionBackground": "#2563eb4d"
     }
   },
   {
     "id": "msb-dark", "label": "agent-circus dark", "group": "Dashboard", "scheme": "dark",
     "source": "dashboard.css (dark)",
     "colors": {
-      "background": "#1a1a19", "foreground": "#f0efec", "cursor": "#3987e5", "cursorAccent": "#1a1a19",
-      "selectionBackground": "#3987e54d"
+      "background": "#131316", "foreground": "#f4f4f5", "cursor": "#4b8dff", "cursorAccent": "#131316",
+      "selectionBackground": "#4b8dff4d"
     }
   },
   {

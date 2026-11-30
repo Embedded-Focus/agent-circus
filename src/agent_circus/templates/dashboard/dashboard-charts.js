@@ -50,6 +50,7 @@
       text: pick("--text-primary", "#0b0b0b"),
       muted: pick("--text-muted", "#7a7975"),
       surface: pick("--surface-1", "#fcfcfb"),
+      font: pick("--sans", "system-ui, sans-serif"),
     };
   }
 
@@ -118,6 +119,7 @@
 
   /** Shared option skeleton: fixed x window, no zoom, live legend. */
   function baseOpts(theme, range, height, initialWidth) {
+    var axisFont = "11px " + theme.font;
     return {
       width: initialWidth,
       height: height,
@@ -147,13 +149,20 @@
       axes: [
         {
           stroke: theme.muted,
-          grid: { stroke: theme.border },
-          ticks: { stroke: theme.border },
+          font: axisFont,
+          space: 90,
+          // One label line: reserve less height than uPlot's default.
+          size: 28,
+          grid: { show: false },
+          ticks: { show: false },
+          // uPlot formats its own time splits (Unix seconds here).
+          values: "{HH}:{mm}",
         },
         {
           stroke: theme.muted,
-          grid: { stroke: theme.border },
-          ticks: { stroke: theme.border },
+          font: axisFont,
+          grid: { stroke: theme.border, width: 1 },
+          ticks: { show: false },
         },
       ],
     };
@@ -305,6 +314,15 @@
       range: function (u, dataMin, dataMax) {
         return [0, Math.max(1, dataMax)];
       },
+    };
+    // Label only zero and the top of the scale; the chart is short.
+    opts.axes[1].splits = function (u, axisIdx, min, max) {
+      return [0, max];
+    };
+    opts.axes[1].values = function (u, splits) {
+      return splits.map(function (value) {
+        return String(Math.round(value));
+      });
     };
     var plot = new uPlot(opts, [xs, conns, errors], host);
     var ro = attachResize(host, plot, TRAFFIC_HEIGHT);
