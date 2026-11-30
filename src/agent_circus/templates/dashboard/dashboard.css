@@ -235,18 +235,24 @@ button {
 .banner {
   border: 1px solid var(--border);
   border-left: 3px solid var(--accent);
-  border-radius: 6px;
-  background: var(--surface-1);
-  padding: 8px 12px;
-  margin: 6px 0 12px;
+  border-color: color-mix(in srgb, var(--accent) 30%, var(--border));
+  border-radius: var(--radius);
+  background: color-mix(in srgb, var(--accent) 6%, var(--surface-1));
+  padding: 10px 14px;
+  margin: 4px 0 16px;
+  font-size: 13px;
 }
 
 .banner.warning {
+  border-color: color-mix(in srgb, var(--warning) 35%, var(--border));
   border-left-color: var(--warning);
+  background: color-mix(in srgb, var(--warning) 8%, var(--surface-1));
 }
 
 .banner.serious {
+  border-color: color-mix(in srgb, var(--serious) 35%, var(--border));
   border-left-color: var(--serious);
+  background: color-mix(in srgb, var(--serious) 8%, var(--surface-1));
 }
 
 /* KPI tiles */
@@ -1141,6 +1147,8 @@ tr.open-row .pulse {
   height: 7px;
   border-radius: 50%;
   background: var(--good);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--good) 25%, transparent);
+  margin-right: 6px;
   animation: pulse 1.6s ease-in-out infinite;
 }
 
@@ -1157,7 +1165,9 @@ tr.open-row .pulse {
 
 .empty {
   color: var(--text-muted);
-  padding: 14px 10px;
+  padding: 28px 12px;
+  text-align: center;
+  font-size: 13px;
 }
 
 /* Detail view */
@@ -1260,11 +1270,13 @@ tr.open-row .pulse {
 /* Footer */
 
 .footer {
-  margin-top: 24px;
+  margin-top: 32px;
+  padding-top: 16px;
+  border-top: 1px solid var(--border);
   color: var(--text-muted);
   font-size: 12px;
   display: flex;
-  gap: 14px;
+  gap: 16px;
   flex-wrap: wrap;
 }
 
@@ -1275,17 +1287,30 @@ tr.open-row .pulse {
 /* Log dialog */
 
 .log-dialog {
-  width: min(900px, 92vw);
+  width: min(960px, 94vw);
   max-height: 80vh;
   background: var(--surface-1);
   color: var(--text-primary);
   border: 1px solid var(--border);
-  border-radius: 8px;
-  padding: 14px 16px;
+  border-radius: var(--radius-lg);
+  padding: 16px 18px;
+  box-shadow: var(--shadow);
 }
 
 .log-dialog::backdrop {
-  background: rgba(0, 0, 0, 0.4);
+  background: rgb(9 9 11 / 0.55);
+  backdrop-filter: blur(4px);
+}
+
+.log-dialog[open] {
+  animation: dialog-in 160ms ease-out;
+}
+
+@keyframes dialog-in {
+  from {
+    opacity: 0;
+    transform: translateY(6px) scale(0.98);
+  }
 }
 
 .log-head {
@@ -1295,14 +1320,21 @@ tr.open-row .pulse {
   margin-bottom: 10px;
 }
 
+.log-head strong {
+  font-size: 14px;
+  font-weight: 600;
+}
+
 .log-body {
-  max-height: 60vh;
+  max-height: 64vh;
   overflow: auto;
-  background: var(--surface-0);
-  border: 1px solid var(--border);
-  border-radius: 6px;
+  color: #e4e4e7;
+  background: #0b0b0e;
+  border: 1px solid #26262c;
+  border-radius: var(--radius-sm);
   margin: 0;
-  padding: 10px;
+  padding: 12px 14px;
+  line-height: 1.6;
   font-size: 12px;
   white-space: pre-wrap;
   overflow-wrap: anywhere;
