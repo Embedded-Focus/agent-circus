@@ -3,13 +3,15 @@
 
 :root {
   color-scheme: light;
-  --surface-0: #f4f4f2;   /* page */
-  --surface-1: #fcfcfb;   /* cards, tables */
-  --border: #e2e1dc;
-  --text-primary: #0b0b0b;
-  --text-secondary: #52514e;
-  --text-muted: #7a7975;
-  --accent: #2a78d6;
+  --surface-0: #f7f7f8;   /* page */
+  --surface-1: #ffffff;   /* cards, tables */
+  --surface-2: #f1f1f3;   /* hover, table header, inset controls */
+  --border: #e4e4e7;
+  --border-strong: #d4d4d8;
+  --text-primary: #09090b;
+  --text-secondary: #52525b;
+  --text-muted: #6b6b73;
+  --accent: #2563eb;
   --metric-cpu: #2a78d6;        /* detail chart and sparkline lines */
   --metric-memory: #7a52c7;
   --metric-disk-root: #0e8a8a;
@@ -20,19 +22,27 @@
   --critical: #d03b3b;
   --neutral: #9a9993;
   --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-  --sans: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  --sans: "Inter", "InterVariable", system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  --radius-sm: 6px;
+  --radius: 10px;
+  --radius-lg: 14px;
+  --shadow-sm: 0 1px 2px rgb(16 24 40 / 0.05);
+  --shadow: 0 4px 12px rgb(16 24 40 / 0.08), 0 1px 3px rgb(16 24 40 / 0.06);
+  --ease: 150ms cubic-bezier(0.2, 0, 0, 1);
 }
 
 @media (prefers-color-scheme: dark) {
   :root:where(:not([data-theme="light"])) {
     color-scheme: dark;
-    --surface-0: #121211;
-    --surface-1: #1a1a19;
-    --border: #2e2e2b;
-    --text-primary: #f0efec;
-    --text-secondary: #c3c2b7;
-    --text-muted: #8f8e86;
-    --accent: #3987e5;
+    --surface-0: #0a0a0c;
+    --surface-1: #131316;
+    --surface-2: #1c1c21;
+    --border: #26262c;
+    --border-strong: #3a3a42;
+    --text-primary: #f4f4f5;
+    --text-secondary: #a1a1aa;
+    --text-muted: #8b8b94;
+    --accent: #4b8dff;
     --metric-cpu: #3987e5;
     --metric-memory: #9d82e0;
     --metric-disk-root: #35b5b5;
@@ -43,13 +53,15 @@
 
 :root[data-theme="dark"] {
   color-scheme: dark;
-  --surface-0: #121211;
-  --surface-1: #1a1a19;
-  --border: #2e2e2b;
-  --text-primary: #f0efec;
-  --text-secondary: #c3c2b7;
-  --text-muted: #8f8e86;
-  --accent: #3987e5;
+  --surface-0: #0a0a0c;
+  --surface-1: #131316;
+  --surface-2: #1c1c21;
+  --border: #26262c;
+  --border-strong: #3a3a42;
+  --text-primary: #f4f4f5;
+  --text-secondary: #a1a1aa;
+  --text-muted: #8b8b94;
+  --accent: #4b8dff;
   --metric-cpu: #3987e5;
   --metric-memory: #9d82e0;
   --metric-disk-root: #35b5b5;
@@ -67,7 +79,18 @@ body {
   padding: 0 20px 40px;
   background: var(--surface-0);
   color: var(--text-primary);
-  font: 14px/1.45 var(--sans);
+  font: 14px/1.5 var(--sans);
+  -webkit-font-smoothing: antialiased;
+}
+
+a {
+  color: var(--accent);
+  text-decoration: none;
+}
+
+a:hover {
+  text-decoration: underline;
+  text-underline-offset: 3px;
 }
 
 .mono {
@@ -82,7 +105,11 @@ button {
 
 :focus-visible {
   outline: 2px solid var(--accent);
-  outline-offset: 1px;
+  outline-offset: 2px;
+}
+
+::selection {
+  background: color-mix(in srgb, var(--accent) 25%, transparent);
 }
 
 /* Top bar */
@@ -1017,4 +1044,13 @@ tr.open-row .pulse {
   font-size: 12px;
   white-space: pre-wrap;
   overflow-wrap: anywhere;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation: none !important;
+    transition: none !important;
+  }
 }
