@@ -107,7 +107,8 @@ the changes of the agent there at once.
 
 For a permanent `agent-circus` command, install it with
 `uv tool install agent-circus`. Both ways manage the same sandboxes.
-The rest of this README writes `agent-circus` for both.
+This section uses `uvx`. The pages in `docs/` write `agent-circus`
+for both ways.
 
 ### Connect Pi to a Model Provider
 
@@ -134,9 +135,9 @@ Codex, or OpenCode instead of Pi, see [Running Agents](docs/agents.md#running-ag
 ### Stop and Remove the Sandbox
 
 ``` shell
-agent-circus stop
-agent-circus start
-agent-circus rm -f
+uvx agent-circus stop
+uvx agent-circus start
+uvx agent-circus rm -f
 ```
 
 `stop` shuts the sandbox down and keeps its state. `start` boots it
@@ -145,7 +146,7 @@ in all three cases.
 
 ### Find Problems
 
-If something does not work, run `agent-circus doctor` in the project
+If something does not work, run `uvx agent-circus doctor` in the project
 directory. It checks the host, the configuration, and the sandbox, and
 it changes nothing. Each check that fails or warns shows a remedy.
 
