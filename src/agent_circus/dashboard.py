@@ -461,9 +461,12 @@ def build_sandbox_view(
     # Managed means a valid agent-circus project by the shared ownership
     # rule (canonical name plus exactly one project-root mount); the
     # classifier decides, the dashboard never guesses from the prefix.
-    managed = facts is not None and (
-        classify_project_sandbox(info.name, list(facts.binds)) is not None
+    identity = (
+        classify_project_sandbox(info.name, list(facts.binds))
+        if facts is not None
+        else None
     )
+    managed = identity is not None
     ports = list(facts.ports) if facts is not None else []
     if running:
         forward = router_forward(ports) if ports else None
@@ -488,6 +491,10 @@ def build_sandbox_view(
     )
     view = {
         "name": info.name,
+        # Public project name (what ``agent-circus ps`` shows); the
+        # internal ``name`` stays the msb sandbox name for URLs and
+        # API scopes.
+        "project": identity.project_name if identity is not None else None,
         "status": info.status,
         "running": running,
         "managed": managed,

@@ -166,8 +166,13 @@
     showMessage([make("span", null, "No sandbox given. Open the shell from the dashboard.")]);
     return;
   }
-  el("shell-sandbox").textContent = sandbox;
-  document.title = sandbox + " · shell";
+  // The dashboard passes the public project name alongside the internal
+  // sandbox name; show the project name when it differs.
+  var project = new URLSearchParams(window.location.search).get("project");
+  var shown = project || sandbox;
+  el("shell-sandbox").textContent = shown;
+  el("shell-sandbox").title = shown === sandbox ? "" : "sandbox " + sandbox;
+  document.title = shown + " · shell";
 
   var token = null;
   try {

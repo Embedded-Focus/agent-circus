@@ -170,8 +170,10 @@
     return !!(data && data.proxy && data.proxy.shell && data.proxy.shell.enabled);
   }
 
-  /** Shell link for a running project sandbox (or a disabled button). */
-  function shellButton(sandboxName, data) {
+  /** Shell link for a running project sandbox (or a disabled button).
+   *  The sandbox param is the internal name the API expects; the
+   *  optional project param only names the page for the user. */
+  function shellButton(sandboxName, data, projectName) {
     if (!shellEnabled(data)) return null;
     if (!hasShellToken()) {
       var disabled = make("button", "copy-btn", "Shell");
@@ -181,7 +183,8 @@
       return disabled;
     }
     var link = make("a", "copy-btn", "Shell");
-    link.href = "/shell?sandbox=" + encodeURIComponent(sandboxName);
+    link.href = "/shell?sandbox=" + encodeURIComponent(sandboxName) +
+      (projectName ? "&project=" + encodeURIComponent(projectName) : "");
     link.target = "_blank";
     link.rel = "noopener";
     return link;
@@ -203,6 +206,12 @@
   /** URL of a sandbox's detail view. */
   function detailHref(name) {
     return "#/sandbox/" + encodeURIComponent(name);
+  }
+
+  /** Public project name of a sandbox, as agent-circus ps shows it.
+   *  Routes and API scopes keep using the internal sandbox name. */
+  function displayName(sandbox) {
+    return sandbox.project || sandbox.name;
   }
 
   /** Apply state.route to the DOM and restart polling for its scope. */
@@ -675,13 +684,18 @@
   function renderSandboxCard(sandbox, now, filter, activeByRoute) {
     var card = make("article", "card");
     var head = make("div", "card-head");
-    var nameLink = make("a", "card-name", sandbox.name, "Open the detail view");
+    var nameLink = make(
+      "a",
+      "card-name",
+      displayName(sandbox),
+      "Open the detail view (sandbox " + sandbox.name + ")"
+    );
     nameLink.href = detailHref(sandbox.name);
     head.append(
       nameLink,
       sandboxPill(sandbox)
     );
-    var shell = shellButton(sandbox.name, state.data);
+    var shell = shellButton(sandbox.name, state.data, displayName(sandbox));
     if (shell) head.append(shell);
     head.append(
       make("span", "spacer"),
@@ -765,6 +779,9 @@
     if (!filter) return true;
     var needle = filter.toLowerCase();
     if (sandbox.name.toLowerCase().indexOf(needle) >= 0) return true;
+    if (sandbox.project && sandbox.project.toLowerCase().indexOf(needle) >= 0) {
+      return true;
+    }
     if (sandbox.workspace && sandbox.workspace.toLowerCase().indexOf(needle) >= 0) {
       return true;
     }
@@ -935,7 +952,12 @@
       statusCell.append(sandboxPill(s));
 
       var nameCell = listCell(COLS[1]);
-      var nameLink = make("a", "mono", s.name, "Open the detail view");
+      var nameLink = make(
+        "a",
+        "mono",
+        displayName(s),
+        "Open the detail view (sandbox " + s.name + ")"
+      );
       nameLink.href = detailHref(s.name);
       nameCell.append(nameLink);
 
@@ -1000,7 +1022,7 @@
       var moreLink = make("a", null, "Details →", "Open the detail view");
       moreLink.href = detailHref(s.name);
       moreCell.append(moreLink);
-      var shell = shellButton(s.name, state.data);
+      var shell = shellButton(s.name, state.data, displayName(s));
       if (shell) moreCell.append(shell);
 
       tr.append(
@@ -1355,11 +1377,13 @@
     missing.hidden = true;
     body.hidden = false;
 
-    el("detail-name").textContent = name;
-    el("detail-title").textContent = name;
+    var shown = displayName(sandbox);
+    el("detail-name").textContent = shown;
+    el("detail-title").textContent = shown;
+    document.title = shown + " · agent-circus dashboard";
     el("detail-pill").replaceChildren(sandboxPill(sandbox));
     var pillCell = el("detail-pill");
-    var pillShell = shellButton(name, data);
+    var pillShell = shellButton(sandbox.name, data, shown);
     if (pillShell) pillCell.append(" ", pillShell);
     renderDetailMeta(sandbox, now, data);
 
@@ -1391,6 +1415,9 @@
     var dl = el("detail-meta");
     var pairs = [];
     pairs.push(...metaPair("Status", make("span", null, sandbox.status || "-")));
+    if (sandbox.project && sandbox.project !== sandbox.name) {
+      pairs.push(...metaPair("Sandbox", make("span", "mono", sandbox.name)));
+    }
     if (sandbox.created_at) {
       var created = make(
         "span",

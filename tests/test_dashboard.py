@@ -405,6 +405,7 @@ def test_build_hints_none_for_unmanaged_sandbox():
     info = SandboxInfo(name="other-thing", status="Stopped", created_at=1.0)
     view = build_sandbox_view(info, None, None, 7700)
     assert view["managed"] is False
+    assert view["project"] is None
     assert view["hints"] == []
 
 
@@ -436,6 +437,7 @@ def test_prefixed_sandbox_with_single_project_root_mount_is_managed():
     info = SandboxInfo(name="agents-foo", status="Running", created_at=1.0)
     view = build_sandbox_view(info, facts, None, 7700)
     assert view["managed"] is True
+    assert view["project"] == "foo"
 
 
 def test_invalid_project_name_behind_prefix_is_unmanaged():
