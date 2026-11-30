@@ -375,24 +375,39 @@ button {
   margin-bottom: 10px;
 }
 
-.segmented {
+.segmented,
+.tabs {
   display: inline-flex;
+  gap: 2px;
+  padding: 3px;
+  background: var(--surface-2);
   border: 1px solid var(--border);
-  border-radius: 6px;
-  overflow: hidden;
+  border-radius: 8px;
 }
 
-.segmented button {
-  background: none;
-  border: none;
+.segmented button,
+.tab {
+  border: 0;
+  background: transparent;
   color: var(--text-secondary);
+  padding: 4px 12px;
+  border-radius: var(--radius-sm);
+  font-size: 13px;
+  font-weight: 500;
   cursor: pointer;
-  padding: 4px 10px;
+  transition: background-color var(--ease), color var(--ease);
 }
 
-.segmented button[aria-pressed="true"] {
+.segmented button:hover,
+.tab:hover {
+  color: var(--text-primary);
+}
+
+.segmented button[aria-pressed="true"],
+.tab[aria-selected="true"] {
   background: var(--surface-1);
   color: var(--text-primary);
+  box-shadow: var(--shadow-sm);
 }
 
 /* Sandbox list: fixed layout with no horizontal scrollbar. Name and
@@ -525,12 +540,41 @@ button {
 }
 
 #filter {
+  height: 32px;
+  min-width: 260px;
+  padding: 0 12px 0 32px;
+  font-size: 13px;
+  color: var(--text-primary);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-sm);
+  transition: border-color var(--ease), box-shadow var(--ease);
+  background: var(--surface-1) url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%238b8b94' stroke-width='2' stroke-linecap='round'%3E%3Ccircle cx='11' cy='11' r='7'/%3E%3Cpath d='m20 20-3.5-3.5'/%3E%3C/svg%3E") no-repeat 10px center / 14px 14px;
+}
+
+#filter::placeholder {
+  color: var(--text-muted);
+}
+
+#filter:focus-visible {
+  outline: none;
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 20%, transparent);
+}
+
+.check input[type="checkbox"] {
+  accent-color: var(--accent);
+  width: 15px;
+  height: 15px;
+  margin: 0;
+}
+
+#log-lines {
+  height: 26px;
+  padding: 0 6px;
+  color: var(--text-primary);
   background: var(--surface-1);
   border: 1px solid var(--border);
-  border-radius: 6px;
-  color: var(--text-primary);
-  padding: 6px 10px;
-  min-width: 240px;
+  border-radius: var(--radius-sm);
 }
 
 .check {
@@ -830,8 +874,14 @@ button {
 .st {
   display: inline-flex;
   align-items: center;
-  gap: 4px;
+  gap: 5px;
+  padding: 2px 8px;
   font-size: 12px;
+  font-weight: 500;
+  line-height: 18px;
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  border-radius: 999px;
   color: var(--text-primary);
   white-space: nowrap;
 }
@@ -852,29 +902,54 @@ button {
   font-size: 12px;
   font-variant-numeric: tabular-nums;
   border: 1px solid var(--border);
-  border-radius: 4px;
-  padding: 0 5px;
+  border-radius: 999px;
+  padding: 0 7px;
+  background: var(--surface-2);
   color: var(--text-primary);
 }
 
 .chip.st-critical .ic { color: var(--critical); }
 .chip.st-warning .ic { color: var(--warning); }
 
-/* Copy buttons */
-
+/* Small buttons: shared base, then the copy button's compact size. */
+.btn,
 .copy-btn {
-  background: none;
-  border: 1px solid var(--border);
-  border-radius: 4px;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 26px;
+  padding: 0 10px;
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1;
   color: var(--text-secondary);
+  background: var(--surface-1);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  box-shadow: var(--shadow-sm);
   cursor: pointer;
-  font-size: 11px;
-  padding: 1px 6px;
+  text-decoration: none;
+  transition: background-color var(--ease), border-color var(--ease), color var(--ease);
 }
 
+.btn:hover,
 .copy-btn:hover {
-  border-color: var(--accent);
+  background: var(--surface-2);
+  border-color: var(--border-strong);
   color: var(--text-primary);
+  text-decoration: none;
+}
+
+.copy-btn {
+  height: 22px;
+  padding: 0 7px;
+  font-size: 11px;
+}
+
+.btn:disabled,
+.copy-btn:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
 }
 
 .copy-btn.copied {
@@ -884,24 +959,11 @@ button {
 /* Connections */
 
 .tabs {
-  display: flex;
-  gap: 6px;
-  margin-bottom: 8px;
-}
-
-.tab {
-  background: none;
-  border: 1px solid var(--border);
-  border-radius: 6px;
-  color: var(--text-secondary);
-  cursor: pointer;
-  padding: 3px 12px;
+  margin-bottom: 12px;
 }
 
 .tab[aria-selected="true"] {
-  background: var(--surface-1);
   border-color: var(--accent);
-  color: var(--text-primary);
 }
 
 .table-wrap {
@@ -1074,18 +1136,6 @@ tr.open-row .pulse {
 }
 
 /* Log dialog */
-
-.btn {
-  background: var(--surface-1);
-  border: 1px solid var(--border);
-  border-radius: 6px;
-  cursor: pointer;
-  padding: 3px 10px;
-}
-
-.btn:hover {
-  border-color: var(--accent);
-}
 
 .log-dialog {
   width: min(900px, 92vw);
