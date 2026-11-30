@@ -18,6 +18,12 @@ in
     pkgs.sops
     pkgs.age
     pkgs.yq-go
+    # Recording the README demo and screenshots (assets/demo/README.md).
+    pkgs.vhs
+    pkgs.ttyd
+    pkgs.ffmpeg
+    pkgs.gifsicle
+    pkgs.oxipng
     uvs.uv
   ];
 
