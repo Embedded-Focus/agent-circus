@@ -24,6 +24,12 @@
 **[Networking](docs/networking.md)** ·
 **[Troubleshooting](docs/operations.md#troubleshooting)**
 
+<!-- Demo recording. Remove this comment line and the closing one after
+recording assets/demo.gif, see assets/demo/README.md.
+<br>
+<img src="assets/demo.gif" alt="Terminal recording: agent-circus up boots the sandbox of a project, Pi adds tests in the sandbox, and git on the host shows the new test file" width="800">
+-->
+
 </div>
 
 > [!NOTE]
@@ -175,6 +181,27 @@ it changes nothing. Each check that fails or warns shows a remedy.
 - Git worktrees, commit signing, and SSH agent forwarding work in the
   sandbox.
 - `doctor`, `logs`, and execution traces help you find problems.
+
+<!-- Screenshots. Remove this comment line and the closing one after
+taking the screenshots, see assets/demo/README.md.
+<table>
+  <tr>
+    <td width="50%">
+      <picture>
+        <source media="(prefers-color-scheme: dark)" srcset="assets/dashboard-dark.png">
+        <img src="assets/dashboard-light.png" alt="Dashboard of the central proxy with three projects, their state, daemons, and traffic">
+      </picture>
+    </td>
+    <td width="50%">
+      <img src="assets/editor-acp.png" alt="Emacs with a project file on the left and an agent session over ACP on the right">
+    </td>
+  </tr>
+  <tr>
+    <td align="center">The dashboard shows all sandboxes and their services.</td>
+    <td align="center">Editors connect to the agent in the sandbox over ACP.</td>
+  </tr>
+</table>
+-->
 
 For the full list with links to the details, read
 [Features](docs/README.md#features).
