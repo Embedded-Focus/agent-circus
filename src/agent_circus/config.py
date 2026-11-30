@@ -37,6 +37,10 @@ CONFIG_FILE_NAME = "config.toml"
 
 USER_CONFIG_DIR_ENV_VAR = "XDG_CONFIG_HOME"
 
+#: Base URL of the user documentation pages. Messages link here instead of
+#: to a local file, because a ``uvx`` user has no checkout of the repository.
+DOCS_URL = "https://github.com/Embedded-Focus/agent-circus/blob/main/docs"
+
 #: Top-level config keys interpreted by agent-circus. Any other key
 #: raises, except for the 1.x keys in :data:`LEGACY_TOP_LEVEL_KEYS`,
 #: which warn.
@@ -2164,7 +2168,8 @@ def parse_config(config: dict[str, Any]) -> AgentCircusConfig:
         if key in SUPPORTED_TOP_LEVEL_KEYS or key in LEGACY_TOP_LEVEL_KEYS:
             continue
         raise ConfigurationError(
-            f"unknown config key [{key}]; see the Configuration Reference in README.md"
+            f"unknown config key [{key}]; see the Configuration Reference at "
+            f"{DOCS_URL}/configuration.md#configuration-reference"
         )
     msb_raw = config.get("msb")
     if msb_raw is not None and not isinstance(msb_raw, dict):

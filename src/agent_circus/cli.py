@@ -30,6 +30,7 @@ from .config import (
     DEFAULT_PROXY_PORT,
     DEFAULT_WORKDIR,
     DOCKERD_SHUTDOWN_TIMEOUT_ENV_VAR,
+    DOCS_URL,
     GUEST_HOME,
     HOOK_NAMES,
     INIT_NONE,
@@ -3117,8 +3118,9 @@ def _log_unused_host_agent_skills() -> None:
     logger.debug(
         "Your host skills in %s are not available in agent-circus sandboxes. "
         "Install them as system skills: agent-circus skills add <source>. "
-        "See 'System skills' in README.md.",
+        "See 'System skills' at %s/agents.md#system-skills",
         skills_dir,
+        DOCS_URL,
     )
 
 

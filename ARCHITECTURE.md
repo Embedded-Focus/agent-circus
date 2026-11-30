@@ -3,8 +3,8 @@
 This document describes how the repository is structured, how the tool
 works internally, and what we learned while building it. It is written
 for developers and coding agents that continue work on the repository.
-User-facing documentation lives in `README.md`; migration help for 1.x
-users in `MIGRATING.md`. Working rules for agents live in `AGENTS.md`.
+User-facing documentation lives in `README.md` and `docs/`; migration
+help for 1.x users in `MIGRATING.md`. Working rules for agents live in `AGENTS.md`.
 
 Last updated: 2026-11-20.
 
@@ -36,7 +36,8 @@ src/
     templates/circus_router.py   standalone guest HTTP router
   hatch_build.py         build hook: embeds the source commit
 tests/                   pytest suite
-README.md                user docs
+README.md                user docs: overview and getting started
+docs/                    user docs: guides and reference
 MIGRATING.md             migration guide from agent-circus 1.x
 AGENTS.md / CLAUDE.md    agent working rules (CLAUDE.md includes AGENTS.md)
 ```
@@ -372,7 +373,7 @@ KVM, docker socket, or msb runtime.
 
 Implemented via `[msb.network] trust_host_cas`: msb copies every CA that
 the host trusts into the sandbox at creation. See
-[CA Certificates](README.md#ca-certificates) in the README.
+[CA Certificates](docs/networking.md#ca-certificates) in the documentation.
 
 ### 7.2 Init system
 

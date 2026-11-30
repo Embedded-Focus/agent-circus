@@ -85,7 +85,7 @@ user and the 1.x image. Both are gone in 2.x: sandboxes run as root.
 - For real image-level customization, use a custom `[image] dockerfile`
   based on the bundled `Dockerfile.msb-agents`.
 
-See [Hooks](README.md#hooks) in the README.
+See [Hooks](docs/configuration.md#hooks) in the documentation.
 
 ### `[ca_certs]` to `[msb.network] trust_host_cas`
 
@@ -104,7 +104,7 @@ On Debian or Ubuntu hosts, put certificate files into
 on the host first. The option applies only when the sandbox is created;
 re-create the sandbox after changing it
 (`agent-circus rm -f && agent-circus up`). See
-[CA Certificates](README.md#ca-certificates) in the README.
+[CA Certificates](docs/networking.md#ca-certificates) in the documentation.
 
 ### `[env]` is applied when commands run
 
@@ -136,7 +136,7 @@ for them and ignores them.
 - `[host_credentials]`: mounted an agent's host authentication file
   read-write. 2.x bind-mounts the host config directories of Claude
   Code and Codex into the sandbox directly (see
-  [Running Agents](README.md#running-agents)).
+  [Running Agents](docs/agents.md#running-agents)).
 - Deploy mode (`agent-circus init --deploy`): copied templates into
   `.agent-circus/` for per-project customization. 2.x has no deploy
   mode; the image is built from the bundled
@@ -147,7 +147,7 @@ for them and ignores them.
 
 - `init`: wrote a starter config and (with `--deploy`) deployed
   templates. Write `.agent-circus/config.toml` by hand; see the
-  [Configuration Reference](README.md#configuration-reference).
+  [Configuration Reference](docs/configuration.md#configuration-reference).
 - `completion`: installed shell completions. Not needed anymore.
 - `config`: managed a key/value config store. 2.x reads plain
   `config.toml` files.

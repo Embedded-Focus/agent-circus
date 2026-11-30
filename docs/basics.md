@@ -1,0 +1,207 @@
+# Basics
+
+This page describes the installation options, how agent-circus works, the sandbox image, and the lifecycle of a sandbox.
+
+## Installation Options
+
+### Installing from a Checkout
+
+To install agent-circus from a checkout, run this command in the
+repository root:
+
+``` shell
+uv tool install .
+```
+
+To run agent-circus without installing it, use `uv run` from the
+repository root:
+
+``` shell
+uv run agent-circus version
+```
+
+### Version Information
+
+The `version` command prints the version of agent-circus, the path of the msb
+binary, and the msb version. agent-circus expects the msb version that matches
+the installed `microsandbox` package. It logs a warning when a msb binary on
+your `PATH` differs from that version, because command line flags can
+change between releases.
+
+To run the msb binary that agent-circus uses, run `agent-circus msb`
+followed by the msb arguments, for example `agent-circus msb image ls`.
+msb commands use the internal sandbox name `agents-<project>`.
+`agent-circus version --msb-path` prints only the path of the binary.
+
+### Installing a Pre-release
+
+Pre-releases (for example `2.0.0rc4`) are on PyPI. `uv`, `pip`, and
+`pipx` do not install them unless you ask for the exact version, so a
+normal upgrade keeps you on the latest stable version:
+
+``` shell
+uv tool install agent-circus==2.0.0rc4
+uvx agent-circus@2.0.0rc4 version
+```
+
+## How It Works
+
+agent-circus manages one project per workspace, and one project maps to
+one sandbox. The project name is the public identifier: you type it in
+commands such as `agent-circus rm -f <project>`. By default the project
+name is the name of your workspace directory, sanitized to lowercase
+letters, digits, and hyphens. You can set an explicit name in the
+configuration:
+
+``` toml
+[project]
+name = "personal-learning"
+```
+
+An explicit name must already be canonical: lowercase letters, digits,
+and hyphens, no leading or trailing hyphen, at most 56 characters. It is
+not sanitized; an invalid name is rejected with an error.
+
+The internal sandbox name is `agents-<project>`. Microsandbox uses this
+name; you normally never type it. The `agents-` prefix is reserved for
+agent-circus, so a name like `agents-stempelwerk` is rejected as a
+project name. Two workspaces with the same directory name (for example
+two checkouts named `learning`) must set different `[project]` names;
+otherwise the second workspace cannot operate on the first workspace's
+sandbox. All agent harnesses run in the one sandbox of the project. You
+select the harness per command, not per sandbox.
+
+The lifecycle has three steps:
+
+1. Build the agent image on the host and import it into the msb image cache.
+2. Boot the sandbox from that image with `agent-circus up`.
+3. Start a harness with `agent-circus exec` whenever you need one.
+
+The sandbox boots with `msb run --detach --init auto`. That hands PID 1
+to s6-overlay, the init system in the image. s6 starts and supervises
+the services of the image: the SSH agent bridge, the TLS CA import, and
+the Docker engine. The services start on every boot, including
+`agent-circus start`, and s6 restarts them when they crash. A
+`msb create` boot skips this hand-off. agent-circus never uses it.
+
+After a boot or a start, agent-circus asks the guest for `docker info` until
+the Docker engine answers. If the engine does not answer within the probe
+budget, agent-circus prints the last probe error and the path to the guest log.
+
+## Open Protocols
+
+agent-circus is built around open interfaces instead of editor- or
+vendor-specific integrations:
+
+<p align="center">
+  <img src="../assets/open_protocols.svg" alt="Open protocols map showing ACP and MCP relationships" width="680" />
+</p>
+
+- [ACP — Agent Client Protocol](https://agentclientprotocol.com/) connects
+  editors and IDEs to coding agents through a shared client protocol.
+  The image contains an ACP entry point for every harness (`opencode acp`,
+  `pi-acp`, `claude-agent-acp`, `codex-acp`); see
+  [Setting up Editors to Work with ACP](agents.md#setting-up-editors-to-work-with-acp).
+- [MCP — Model Context Protocol](https://modelcontextprotocol.io/) connects
+  agents to tools, services, and contextual data sources. The agents
+  reach MCP servers through the sandbox network, or run them inside the
+  sandbox, for example as a daemon; see [Networking](networking.md#networking) and
+  [Daemon Settings](networking.md#daemon-settings).
+- [Agent Skills](https://agentskills.io/) package reusable agent capabilities
+  as portable, declarative instructions and resources. agent-circus makes
+  project, user, and system skills available in the sandbox; see
+  [Skills](agents.md#skills).
+- [A2A — Agent2Agent Protocol](https://a2a-protocol.org/) defines a common
+  protocol for communication and task handoff between agents. agent-circus
+  does not use A2A yet; the map shows where it fits.
+
+## Images
+
+The `build` command builds the agent image on the host and imports it into
+the msb image cache:
+
+``` shell
+agent-circus build --platform linux/amd64
+```
+
+The image comes from a Dockerfile that ships with agent-circus. That
+Dockerfile pins the base image, the uv image, and all agent versions by
+hash, so builds are reproducible. `build` writes the image to a temporary
+tar file, imports it with `msb load`, and deletes the tar file. Use
+`--keep-tar <path>` to write the tar file to a path and keep it.
+
+The build skips itself when the image tag is already in the msb image cache.
+Use `--force` to rebuild anyway. Use `--engine docker` to build with Docker
+instead of Podman.
+
+If you use your own Dockerfile instead (see `[image] dockerfile`), it
+needs an init system for the sandbox services, or the setting
+`init = "none"` under `[msb.sandbox]`. Without an init, the image must
+not set `ENTRYPOINT ["/init"]`; msb then keeps its own guest agent as
+PID 1. See "Configuration Reference" and "Lifecycle".
+
+The `import` command loads an existing docker-archive tar file into the msb
+image cache:
+
+``` shell
+agent-circus import msb-agents.tar
+```
+
+## Lifecycle
+
+All commands work from your project directory and address the project of
+that workspace. agent-circus verifies that the project sandbox was
+created for the current workspace before it changes anything: a moved
+workspace, or a second workspace with the same project name, is reported
+as a conflict instead of being adopted. The commands are:
+
+| Command | Effect |
+| --- | --- |
+| `agent-circus up` | Boot the sandbox, or reuse the running one. |
+| `agent-circus ps` | Show project status for this workspace. |
+| `agent-circus volumes` | List Microsandbox volumes (persistent docker volumes included). |
+| `agent-circus exec ...` | Run a command or an ACP session in the sandbox. |
+| `agent-circus stop` | Stop the sandbox. Guest state persists. |
+| `agent-circus start` | Start the sandbox again and verify the Docker engine. |
+| `agent-circus rm -f <project>` | Remove a project by name, host-wide, from any directory. |
+| `agent-circus rm -f` | Remove this workspace's project after an ownership check. |
+| `agent-circus destroy` | Remove this workspace's project with a confirmation prompt. |
+| `agent-circus doctor` | Check the workspace, configuration, and project health. Read-only. |
+
+`up` never replaces an existing sandbox. Guest state survives every `up`.
+Your workspace files come from the host and stay on the host, so `rm` and
+`destroy` do not touch them. To reclaim the space of cached images, run
+`msb image prune`.
+
+`ps` prints a `docker compose ps`-style table (`PROJECT`, `CREATED`,
+`STATUS`, `PORTS`) with relative creation ages. The `PROJECT` column
+shows the public project name. The `PORTS` column shows the persisted
+port forwards in `podman ps` style (for example
+`127.0.0.1:8000->8000/tcp`), comma-joined, and stays empty when the
+sandbox publishes no ports. The table does not show the internal
+forward to the router port 7780 that agent-circus adds for the
+[Central Proxy](networking.md#central-proxy). `ps --all` lists every valid agent-circus
+project on this host. Plain Microsandbox VMs, and prefixed VMs without a
+valid project-root mount, are never listed. `ps --running` lists only
+running projects.
+
+`agent-circus stop` shuts the sandbox down cleanly: it asks the s6 init
+inside the sandbox to stop all services in order, and waits up to
+`stop_timeout` seconds (default 45) for msb to report the sandbox as
+stopped. Only then does it force the stop. **Do not use `msb stop` or
+`msb restart` directly** for these sandboxes: msb 0.7.13 waits forever
+(status `draining`), because the init is PID 1 and msb does not reach
+it. If that happened to you, run
+`msb exec agents-<project> -- kill -TERM 1` or
+`msb stop --force agents-<project>` (these are Microsandbox diagnostics
+with the internal sandbox name).
+
+For scripts, `ps --format json` prints a JSON array per project with
+`project` (the public name), `sandbox_name` (the internal msb name),
+`workspace` (the recorded host workspace), `status`, `id`, `created_at`,
+`updated_at`, and a typed `ports` array (objects of `host`, `host_port`,
+`guest_port`, `protocol`, `internal`). `internal` is `true` for the
+router forward that the table hides. msb 0.8 reports no sandbox ID and
+no update time, so `id` and `updated_at` are `null`. `ps --quiet` prints project names only, one
+per line; the output of `ps --all --quiet` feeds `rm -f` without name
+translation. Both stay silent when no project matches.
