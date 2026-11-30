@@ -17,6 +17,7 @@
 ![Agents: Claude Code · Codex · OpenCode · Pi](https://img.shields.io/badge/agents-Claude%20Code%20%C2%B7%20Codex%20%C2%B7%20OpenCode%20%C2%B7%20Pi-lightgrey)
 
 **[Getting Started](#getting-started)** ·
+**[Features](#features)** ·
 **[Documentation](docs/README.md)** ·
 **[Agents](docs/agents.md)** ·
 **[Configuration](docs/configuration.md)** ·
@@ -156,6 +157,26 @@ it changes nothing. Each check that fails or warns shows a remedy.
 - Docker inside the sandbox is off by default. To turn it on, read
   [Docker and Disks](docs/configuration.md#docker-and-disks).
 - If a command fails, read [Troubleshooting](docs/operations.md#troubleshooting).
+
+## Features
+
+- Each project runs in its own sandbox, a small virtual machine with its
+  own Linux kernel.
+- A project needs no configuration file, and the defaults are safe. One
+  short TOML file changes what your project needs.
+- Pi, OpenCode, Claude Code, and Codex come preinstalled. agent-circus
+  brings their configuration from your host into the sandbox.
+- Editors connect to the agents through the Agent Client Protocol (ACP).
+- Hooks, daemons, and an optional Docker engine prepare the sandbox for
+  your project.
+- One proxy serves the web services of all sandboxes, with a dashboard
+  and a shell in the browser.
+- Git worktrees, commit signing, and SSH agent forwarding work in the
+  sandbox.
+- `doctor`, `logs`, and execution traces help you find problems.
+
+For the full list with links to the details, read
+[Features](docs/README.md#features).
 
 ## Documentation
 
