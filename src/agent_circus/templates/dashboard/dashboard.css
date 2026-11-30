@@ -645,22 +645,58 @@ button {
 }
 
 .card {
+  position: relative;
   background: var(--surface-1);
   border: 1px solid var(--border);
-  border-radius: 8px;
-  padding: 16px;
+  border-radius: var(--radius);
+  padding: 18px;
+  box-shadow: var(--shadow-sm);
+  transition: box-shadow var(--ease), border-color var(--ease);
+}
+
+.card:hover {
+  border-color: var(--border-strong);
+  box-shadow: var(--shadow);
+}
+
+.card::before {
+  content: "";
+  position: absolute;
+  left: -1px;
+  top: 14px;
+  bottom: 14px;
+  width: 3px;
+  border-radius: 0 3px 3px 0;
+  background: transparent;
+}
+
+.card:has(> .card-head > .st-critical)::before {
+  background: var(--critical);
+}
+
+.card:has(> .card-head > .st-serious)::before {
+  background: var(--serious);
+}
+
+.card:has(> .card-head > .st-warning)::before {
+  background: var(--warning);
 }
 
 .card-head {
   display: flex;
-  align-items: baseline;
-  gap: 10px;
+  align-items: center;
+  gap: 8px;
 }
 
 .card-name {
   font-family: var(--mono);
-  font-size: 13px;
+  font-size: 14px;
   font-weight: 600;
+  color: var(--text-primary);
+}
+
+.card-name:hover {
+  color: var(--accent);
 }
 
 .card-age {
@@ -672,7 +708,7 @@ button {
   display: flex;
   align-items: center;
   gap: 6px;
-  margin: 4px 0 10px;
+  margin: 6px 0 12px;
   color: var(--text-secondary);
 }
 
@@ -686,7 +722,7 @@ button {
   display: flex;
   align-items: center;
   gap: 8px;
-  padding: 3px 0;
+  padding: 5px 0;
   flex-wrap: wrap;
 }
 
@@ -717,17 +753,21 @@ button {
   align-items: center;
   gap: 8px;
   border-left: 3px solid var(--accent);
-  padding: 4px 8px;
+  padding: 8px 10px;
+  border-radius: 0 var(--radius-sm) var(--radius-sm) 0;
+  background: color-mix(in srgb, var(--accent) 6%, var(--surface-1));
   margin: 6px 0;
   flex-wrap: wrap;
 }
 
 .hint-row.warning {
   border-left-color: var(--warning);
+  background: color-mix(in srgb, var(--warning) 8%, var(--surface-1));
 }
 
 .hint-row.error {
   border-left-color: var(--critical);
+  background: color-mix(in srgb, var(--critical) 7%, var(--surface-1));
 }
 
 .hint-row .text {
@@ -737,7 +777,7 @@ button {
 .hint-row code {
   font-family: var(--mono);
   font-size: 12px;
-  background: var(--surface-0);
+  background: var(--surface-2);
   border: 1px solid var(--border);
   border-radius: 4px;
   padding: 1px 5px;
@@ -754,7 +794,8 @@ button {
 /* Resource metric rows (cards) and charts (detail view) */
 
 .res-rows {
-  margin: 2px 0 8px;
+  margin: 4px 0 10px;
+  padding-top: 6px;
   border-top: 1px solid var(--border);
 }
 
@@ -767,7 +808,7 @@ button {
 }
 
 .res-label {
-  color: var(--text-secondary);
+  color: var(--text-muted);
   font-size: 12px;
   flex: 0 0 6.5em;
 }
