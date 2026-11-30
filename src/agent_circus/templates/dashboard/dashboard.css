@@ -255,7 +255,7 @@ button {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
   gap: 16px;
-  margin-bottom: 18px;
+  margin-bottom: 24px;
 }
 
 /* Keep the four overview panels in one row on wide screens. Traffic
@@ -267,10 +267,14 @@ button {
 }
 
 .kpi {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
   background: var(--surface-1);
   border: 1px solid var(--border);
-  border-radius: 8px;
-  padding: 12px 16px;
+  border-radius: var(--radius);
+  padding: 16px 18px;
+  box-shadow: var(--shadow-sm);
 }
 
 /* The detail view has less horizontal context around its KPI group, so
@@ -291,19 +295,24 @@ button {
 
 .kpi-label {
   font-size: 12px;
+  font-weight: 500;
   color: var(--text-secondary);
 }
 
 .kpi-value {
-  font-size: 28px;
+  font-size: 32px;
   font-weight: 600;
   font-variant-numeric: tabular-nums;
-  line-height: 1.2;
+  letter-spacing: -0.02em;
+  line-height: 1.1;
+  margin-top: 4px;
 }
 
 .kpi-sub {
   font-size: 12px;
   color: var(--text-muted);
+  margin-top: auto;
+  padding-top: 8px;
 }
 
 .kpi-sub .failed {
@@ -533,12 +542,28 @@ button {
 }
 
 .section-title {
-  font-size: 12px;
+  font-size: 14px;
   font-weight: 600;
-  text-transform: uppercase;
-  letter-spacing: 0.06em;
-  color: var(--text-secondary);
-  margin: 18px 0 8px;
+  text-transform: none;
+  letter-spacing: -0.01em;
+  color: var(--text-primary);
+  margin: 28px 0 12px;
+}
+
+.chart-host .u-legend {
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+.chart-host .u-legend .u-marker {
+  width: 8px;
+  height: 8px;
+  border-radius: 2px;
+}
+
+.chart-host .u-legend .u-value {
+  color: var(--text-primary);
+  font-variant-numeric: tabular-nums;
 }
 
 /* Sandbox cards */
