@@ -542,6 +542,26 @@ button {
     width: auto;
   }
 
+  /* One block per sandbox: a line between sandboxes, none between
+     the cells of one sandbox. */
+  .sandbox-list tbody tr {
+    padding: 6px 0;
+    border-bottom: 1px solid var(--border);
+  }
+
+  .sandbox-list tbody tr:last-child {
+    border-bottom: 0;
+  }
+
+  .sandbox-list td {
+    padding: 4px 14px;
+    border-bottom: 0;
+  }
+
+  .sandbox-list td.num {
+    text-align: left;
+  }
+
   .sandbox-list td::before {
     content: attr(data-label);
     display: block;
@@ -623,6 +643,20 @@ button {
 .chart-host .u-legend {
   font-size: 11px;
   color: var(--text-muted);
+}
+
+/* uPlot builds its legend from th and td cells. Undo the data-table
+   look (header band, upper case, row lines) inside chart legends. */
+.chart-host .u-legend th,
+.chart-host .u-legend td {
+  padding: 2px 4px;
+  border: 0;
+  background: none;
+  color: inherit;
+  font-size: inherit;
+  font-weight: 500;
+  letter-spacing: 0;
+  text-transform: none;
 }
 
 .chart-host .u-legend .u-marker {
