@@ -172,6 +172,7 @@ button {
 .st-neutral .ic { color: var(--text-muted); }
 
 .shell-message {
+  margin: 10px 12px;
   border: 1px solid color-mix(in srgb, var(--accent) 30%, var(--border));
   border-left: 3px solid var(--accent);
   border-radius: var(--radius);
