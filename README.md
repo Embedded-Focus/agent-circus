@@ -24,11 +24,8 @@
 **[Networking](docs/networking.md)** ·
 **[Troubleshooting](docs/operations.md#troubleshooting)**
 
-<!-- Demo recording. Remove this comment line and the closing one after
-recording assets/demo.gif, see assets/demo/README.md.
 <br>
-<img src="assets/demo.gif" alt="Terminal recording: agent-circus up boots the sandbox of a project, Pi adds tests in the sandbox, and git on the host shows the new test file" width="800">
--->
+<img src="assets/demo.gif" alt="Terminal recording: agent-circus up boots the sandbox of a project, Pi adds tests in the sandbox, and the new test file appears on the host" width="800">
 
 </div>
 
