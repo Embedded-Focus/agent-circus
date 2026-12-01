@@ -117,6 +117,13 @@
     active.push({ plot: plot, ro: ro, host: host });
   }
 
+  /** x series of every chart. The live legend shows the cursor time as
+   *  24-hour HH:MM:SS; the date is left out, because a chart spans only
+   *  ten minutes. */
+  function timeSeries() {
+    return { value: "{HH}:{mm}:{ss}" };
+  }
+
   /** Shared option skeleton: fixed x window, no zoom, live legend. */
   function baseOpts(theme, range, height, initialWidth) {
     var axisFont = "11px " + theme.font;
@@ -213,7 +220,7 @@
     var opts = baseOpts(theme, xRangeSeconds(points || []), RESOURCE_HEIGHT,
       Math.floor(host.clientWidth) || 320);
     opts.series = [
-      {},
+      timeSeries(),
       {
         label: options.label || "used capacity",
         stroke: options.colorVar
@@ -286,7 +293,7 @@
     var opts = baseOpts(theme, xRangeSeconds(buckets), TRAFFIC_HEIGHT,
       Math.floor(host.clientWidth) || 320);
     opts.series = [
-      {},
+      timeSeries(),
       {
         label: "Connections",
         stroke: theme.accent,

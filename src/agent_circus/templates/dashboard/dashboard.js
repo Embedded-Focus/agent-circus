@@ -59,6 +59,20 @@
     return two(d.getHours()) + ":" + two(d.getMinutes()) + ":" + two(d.getSeconds());
   }
 
+  /** Format an epoch timestamp as local DD.MM.YYYY HH:MM:SS, the same
+   *  in every browser language. */
+  function fmtDateTime(epoch) {
+    if (epoch === null || epoch === undefined) return "-";
+    var d = new Date(epoch * 1000);
+    function two(x) {
+      return String(x).padStart(2, "0");
+    }
+    return (
+      two(d.getDate()) + "." + two(d.getMonth() + 1) + "." + d.getFullYear() +
+      " " + fmtClock(epoch)
+    );
+  }
+
   // ---- state --------------------------------------------------------------
 
   var STORAGE_PREFIX = "agent-circus.";
@@ -1424,7 +1438,7 @@
         "span",
         null,
         fmtAgo(now - sandbox.created_at),
-        new Date(sandbox.created_at * 1000).toLocaleString()
+        fmtDateTime(sandbox.created_at)
       );
       pairs.push(...metaPair("Created", created));
     }

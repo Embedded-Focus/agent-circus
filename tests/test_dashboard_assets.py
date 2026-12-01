@@ -839,6 +839,8 @@ assert.equal(value(null, 42.4), "42%");
 assert.equal(value(null, 4.34), "4.3%");
 assert.equal(value(null, 0), "0%");
 assert.equal(value(null, null), "--");
+// The x series shows the cursor time in 24-hour form, without am/pm.
+assert.equal(created[0].series[0].value, "{HH}:{mm}:{ss}");
 console.log("ok");
 """,
         METRICS_JS,
@@ -1719,3 +1721,19 @@ def test_shell_js_looks_up_the_project_name_from_the_api():
         "match.project",
     ):
         assert needle in js, f"shell.js lacks the project lookup: {needle}"
+
+
+def test_chart_legends_show_24_hour_time():
+    charts = CHARTS_JS.read_text()
+    assert 'return { value: "{HH}:{mm}:{ss}" };' in charts
+    # Both the resource and the traffic chart use the shared x series.
+    assert charts.count("timeSeries(),") == 2
+    assert "{aa}" not in charts and "{h}" not in charts
+
+
+def test_dashboard_shows_dates_in_one_fixed_format():
+    js = _js()
+    # toLocaleString follows the browser language and can show am/pm.
+    assert "toLocale" not in js
+    assert "fmtDateTime(sandbox.created_at)" in js
+    assert '"." + two(d.getMonth() + 1) + "." + d.getFullYear()' in js
