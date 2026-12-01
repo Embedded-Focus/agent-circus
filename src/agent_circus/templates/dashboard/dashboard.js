@@ -776,6 +776,9 @@
     if (!filter) return true;
     var needle = filter.toLowerCase();
     if (sandbox.name.toLowerCase().indexOf(needle) >= 0) return true;
+    // Today the sandbox name contains the project name, so this check
+    // finds no extra match. It keeps the filter independent of the
+    // sandbox naming scheme.
     if (sandbox.project && sandbox.project.toLowerCase().indexOf(needle) >= 0) {
       return true;
     }
