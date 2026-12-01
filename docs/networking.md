@@ -526,7 +526,9 @@ something.
 
 Handling: Ctrl+Shift+C / Ctrl+Shift+V copy and paste (on macOS
 Cmd+C/Cmd+V work as usual), A+ / A− change the font size, and
-Reconnect starts a new shell. The **Theme** menu in the shell's top
+Reconnect starts a new shell. After the shell ends, the Reconnect
+button shows in the message below the top bar, and Enter in the
+terminal does the same. The **Theme** menu in the shell's top
 bar picks the terminal colors; **Auto** follows the dashboard's
 light/dark Theme button. The browser remembers the choice for all
 shells. Available themes: agent-circus light and dark, Modus Operandi,
