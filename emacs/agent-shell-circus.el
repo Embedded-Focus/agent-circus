@@ -41,8 +41,10 @@
 ;; prompt here, because the subprocess cannot ask), and
 ;; `agent-shell-circus-list' lists all configured projects. Each command
 ;; runs `agent-circus' on the host, asynchronously, and shows the result
-;; in a per-project buffer. In an agent-shell buffer they act on the
-;; buffer's working directory; in other buffers they act on
+;; in a read-only per-project buffer in `agent-shell-circus-output-mode'
+;; (a `special-mode' derivative): press `q' to close the window and
+;; bury the buffer. In an agent-shell buffer they act on the buffer's
+;; working directory; in other buffers they act on
 ;; `default-directory'.
 ;;
 ;; Usage: put this file on your `load-path', then in your init file:
@@ -100,6 +102,29 @@ literal `~', which agent-circus does not expand."
        (agent-shell-cwd)
      default-directory)))
 
+(define-derived-mode agent-shell-circus-output-mode special-mode "agent-circus"
+  "Major mode for agent-circus command output buffers.
+
+Read-only log of an asynchronous `agent-circus' run. Press `q'
+to close the window and bury the buffer; the next `agent-circus'
+run reuses and erases it.")
+
+(defun agent-shell-circus--process-filter (process string)
+  "Insert output STRING of PROCESS into its read-only output buffer.
+
+The default process filter cannot insert into a read-only
+buffer, so the output buffers use this filter instead."
+  (when (buffer-live-p (process-buffer process))
+    (with-current-buffer (process-buffer process)
+      (let ((inhibit-read-only t)
+            (at-process-mark (= (point) (process-mark process))))
+        (save-excursion
+          (goto-char (process-mark process))
+          (insert string)
+          (set-marker (process-mark process) (point)))
+        (when at-process-mark
+          (goto-char (process-mark process)))))))
+
 (defun agent-shell-circus--sentinel (process _event)
   "Report the exit status of PROCESS in the echo area."
   (when (memq (process-status process) '(exit signal))
@@ -113,7 +138,8 @@ literal `~', which agent-circus does not expand."
 (defun agent-shell-circus--run-async (args workspace)
   "Run `agent-circus' with ARGS for WORKSPACE asynchronously.
 
-Output goes to a per-project buffer named *agent-circus PROJECT*.
+Output goes to a read-only per-project buffer named *agent-circus
+PROJECT* in `agent-shell-circus-output-mode'.
 
 :returns: the process object.
 "
@@ -123,15 +149,17 @@ Output goes to a per-project buffer named *agent-circus PROJECT*.
          (name (format "agent-circus %s" project))
          (buffer (get-buffer-create (format "*%s*" name))))
     (with-current-buffer buffer
-      (setq default-directory workspace)
       (let ((inhibit-read-only t))
-        (erase-buffer)))
+        (erase-buffer))
+      (agent-shell-circus-output-mode)
+      (setq default-directory workspace))
     (let ((default-directory workspace))
       (make-process
        :name name
        :buffer buffer
        :command (append (list "agent-circus") args)
        :connection-type 'pipe
+       :filter #'agent-shell-circus--process-filter
        :sentinel #'agent-shell-circus--sentinel))
     (pop-to-buffer buffer)))
 
