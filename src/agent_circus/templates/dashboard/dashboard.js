@@ -171,9 +171,8 @@
   }
 
   /** Shell link for a running project sandbox (or a disabled button).
-   *  The sandbox param is the internal name the API expects; the
-   *  optional project param only names the page for the user. */
-  function shellButton(sandboxName, data, projectName) {
+   *  The shell page looks up the project name itself. */
+  function shellButton(sandboxName, data) {
     if (!shellEnabled(data)) return null;
     if (!hasShellToken()) {
       var disabled = make("button", "copy-btn", "Shell");
@@ -183,8 +182,7 @@
       return disabled;
     }
     var link = make("a", "copy-btn", "Shell");
-    link.href = "/shell?sandbox=" + encodeURIComponent(sandboxName) +
-      (projectName ? "&project=" + encodeURIComponent(projectName) : "");
+    link.href = "/shell?sandbox=" + encodeURIComponent(sandboxName);
     link.target = "_blank";
     link.rel = "noopener";
     return link;
@@ -694,7 +692,7 @@
       nameLink,
       sandboxPill(sandbox)
     );
-    var shell = shellButton(sandbox.name, state.data, displayName(sandbox));
+    var shell = shellButton(sandbox.name, state.data);
     if (shell) head.append(shell);
     head.append(
       make("span", "spacer"),
@@ -1021,7 +1019,7 @@
       var moreLink = make("a", null, "Details →", "Open the detail view");
       moreLink.href = detailHref(s.name);
       moreCell.append(moreLink);
-      var shell = shellButton(s.name, state.data, displayName(s));
+      var shell = shellButton(s.name, state.data);
       if (shell) moreCell.append(shell);
 
       tr.append(
@@ -1383,7 +1381,7 @@
     document.title = shown + " · agent-circus dashboard";
     el("detail-pill").replaceChildren(sandboxPill(sandbox));
     var pillCell = el("detail-pill");
-    var pillShell = shellButton(sandbox.name, data, shown);
+    var pillShell = shellButton(sandbox.name, data);
     if (pillShell) pillCell.append(" ", pillShell);
     renderDetailMeta(sandbox, now, data);
 

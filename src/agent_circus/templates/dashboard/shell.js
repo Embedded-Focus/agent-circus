@@ -1,7 +1,7 @@
 /* agent-circus browser shell: xterm.js front end for /api/shell.
    Plain ES2020, no modules; Terminal and FitAddon come from the UMD
    globals. All DOM changes go through createElement/textContent. */
-/* global window, document, localStorage, WebSocket, Terminal, FitAddon */
+/* global window, document, localStorage, WebSocket, Terminal, FitAddon, fetch */
 
 "use strict";
 
@@ -161,18 +161,49 @@
     showMessage([wrap]);
   }
 
+  /** Show the shell target in the header and the browser tab.
+   *  The project name is what agent-circus ps shows; the tooltip
+   *  keeps the internal sandbox name visible. */
+  function showTarget(sandboxName, projectName) {
+    var shown = projectName || sandboxName;
+    var label = el("shell-sandbox");
+    label.textContent = shown;
+    label.title = shown === sandboxName ? "" : "sandbox " + sandboxName;
+    document.title = shown + " · shell";
+  }
+
+  /** Ask the dashboard API for the project name of a sandbox.
+   *  The name is only a label: on any failure the page keeps the
+   *  internal name, and the WebSocket reports the real errors. */
+  function lookUpProjectName(sandboxName) {
+    fetch("/api/state?sandbox=" + encodeURIComponent(sandboxName), {
+      cache: "no-store",
+      headers: {
+        "X-Agent-Circus-Protocol-Version": String(BROWSER_PROTOCOL_VERSION),
+      },
+    })
+      .then(function (response) {
+        return response.ok ? response.json() : null;
+      })
+      .then(function (data) {
+        if (!data || data.protocol_version !== BROWSER_PROTOCOL_VERSION) return;
+        var match = (data.sandboxes || []).find(function (s) {
+          return s.name === sandboxName;
+        });
+        if (match && match.project) showTarget(sandboxName, match.project);
+      })
+      .catch(function () {
+        /* keep the internal name */
+      });
+  }
+
   var sandbox = new URLSearchParams(window.location.search).get("sandbox");
   if (!sandbox) {
     showMessage([make("span", null, "No sandbox given. Open the shell from the dashboard.")]);
     return;
   }
-  // The dashboard passes the public project name alongside the internal
-  // sandbox name; show the project name when it differs.
-  var project = new URLSearchParams(window.location.search).get("project");
-  var shown = project || sandbox;
-  el("shell-sandbox").textContent = shown;
-  el("shell-sandbox").title = shown === sandbox ? "" : "sandbox " + sandbox;
-  document.title = shown + " · shell";
+  showTarget(sandbox, null);
+  lookUpProjectName(sandbox);
 
   var token = null;
   try {
