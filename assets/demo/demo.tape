@@ -28,7 +28,9 @@ Set CursorBlink false
 # Hidden setup: a short prompt, and no sandbox from an earlier run.
 # UV_PRERELEASE lets uvx pick 2.0.0rc versions. Remove it after 2.0.0.
 Hide
-Type "export PS1='$ ' UV_PRERELEASE=allow; cd \"${DEMO_DIR:-$HOME/src/demo}\" && uvx agent-circus rm -f demo >/dev/null 2>&1; clear"
+# VHS cannot escape double quotes in a string, so use single quotes for
+# PS1 and leave the cd word unquoted. This assumes DEMO_DIR has no spaces.
+Type "export PS1='$ ' UV_PRERELEASE=allow; cd ${DEMO_DIR:-$HOME/src/demo} && uvx agent-circus rm -f demo >/dev/null 2>&1; clear"
 Enter
 Sleep 10s
 Show
