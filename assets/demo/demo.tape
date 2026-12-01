@@ -2,7 +2,11 @@
 #
 # Run from the repository root on a host with KVM:
 #
-#   vhs assets/demo/demo.tape
+#   DEMO_DIR=/tmp/demo vhs assets/demo/demo.tape
+#
+# DEMO_DIR is the host directory of the demo project. It defaults to
+# ~/src/demo. Use a generic path such as /tmp/demo when you publish the
+# recording, so no user name appears in it.
 #
 # Read assets/demo/README.md first. It lists what the host must prepare.
 
@@ -24,7 +28,7 @@ Set CursorBlink false
 # Hidden setup: a short prompt, and no sandbox from an earlier run.
 # UV_PRERELEASE lets uvx pick 2.0.0rc versions. Remove it after 2.0.0.
 Hide
-Type "export PS1='$ ' UV_PRERELEASE=allow; cd ~/src/demo && uvx agent-circus rm -f demo >/dev/null 2>&1; clear"
+Type "export PS1='$ ' UV_PRERELEASE=allow; cd \"${DEMO_DIR:-$HOME/src/demo}\" && uvx agent-circus rm -f demo >/dev/null 2>&1; clear"
 Enter
 Sleep 10s
 Show

@@ -34,16 +34,23 @@ them in a container.
 5. Create the demo project:
 
    ``` shell
-   assets/demo/setup-demo-project.sh ~/src/demo
+   export DEMO_DIR=/tmp/demo
+   assets/demo/setup-demo-project.sh "$DEMO_DIR"
    ```
+
+   Any directory works; the recording shows its path. Use a generic
+   path such as `/tmp/demo` when you publish the recording, so no user
+   name or home directory appears in it. The tape reads `DEMO_DIR` and
+   falls back to `~/src/demo` when you do not set it.
 
    The project gets no configuration file, as in Getting Started. Only
    if your provider needs an API key, give the name of its variable as
    the second argument, and set the variable in the shell that runs VHS.
 
-The recording shows host paths in the footer of Pi. If you do not want
-your user name in the recording, record with an account named `user`.
-Getting Started uses the path `/home/user/src/demo` in its examples.
+The recording shows the demo project path and, in the footer of Pi, the
+account name. `DEMO_DIR` keeps the path generic. The account name still
+appears in the shell prompt; record with an account named `user` if you
+do not want yours in the recording.
 
 ## Record the Terminal Demo
 
@@ -81,7 +88,10 @@ the browser toolbar or bookmarks. In Chrome, the DevTools command
 ### Dashboard
 
 1. Create two more projects next to `demo`, for example `api` and
-   `website`, and boot them with `uvx agent-circus up`.
+   `website`, and boot them with `uvx agent-circus up`. The dashboard
+   shows the workspace path of each project, so create them in generic
+   directories such as `/tmp/api` and `/tmp/website` when you publish
+   the screenshots.
 2. Give one project the OpenCode web daemon, as
    [OpenCode Web Interface](../../docs/networking.md#opencode-web-interface)
    describes, so that the daemon column is not empty.
