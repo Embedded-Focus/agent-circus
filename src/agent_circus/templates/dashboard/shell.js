@@ -46,9 +46,8 @@
   }
 
   function showMessage(nodes) {
-    var box = el("shell-message");
-    box.replaceChildren(...nodes);
-    box.hidden = false;
+    el("shell-message-text").replaceChildren(...nodes);
+    el("shell-message").hidden = false;
   }
 
   function hideMessage() {
@@ -312,7 +311,7 @@
       return;
     }
     if (code === 1000 && lastExitCode !== null) {
-      text = "Shell ended (exit " + lastExitCode + "). Reconnect?";
+      text = "Shell ended (exit " + lastExitCode + ").";
     } else {
       text = CLOSE_TEXTS[code] || "Connection error.";
     }

@@ -1564,6 +1564,7 @@ def test_shell_html_has_no_inline_script_or_style():
         "shell-font-up",
         "shell-reconnect",
         "shell-message",
+        "shell-message-text",
         "terminal",
     ):
         assert f'id="{required}"' in html, f"missing #{required}"
@@ -1737,3 +1738,15 @@ def test_dashboard_shows_dates_in_one_fixed_format():
     assert "toLocale" not in js
     assert "fmtDateTime(sandbox.created_at)" in js
     assert '"." + two(d.getMonth() + 1) + "." + d.getFullYear()' in js
+
+
+def test_shell_reconnect_button_is_inside_the_message():
+    html = _shell_html()
+    header = html[html.index('<header class="shell-bar">') : html.index("</header>")]
+    assert 'id="shell-reconnect"' not in header
+    message_at = html.index('id="shell-message"')
+    text_at = html.index('id="shell-message-text"')
+    assert message_at < text_at < html.index('id="shell-reconnect"')
+    js = _shell_js()
+    assert 'el("shell-message-text").replaceChildren(' in js
+    assert "Reconnect?" not in js

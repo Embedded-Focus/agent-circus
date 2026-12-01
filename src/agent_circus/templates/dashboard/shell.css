@@ -114,7 +114,8 @@ button {
   text-decoration: none;
 }
 
-.shell-bar button {
+.shell-bar button,
+.shell-message button {
   display: inline-flex;
   align-items: center;
   gap: 4px;
@@ -132,7 +133,8 @@ button {
   transition: background-color var(--ease), border-color var(--ease), color var(--ease);
 }
 
-.shell-bar button:hover {
+.shell-bar button:hover,
+.shell-message button:hover {
   background: var(--surface-2);
   border-color: var(--border-strong);
   color: var(--text-primary);
@@ -181,6 +183,14 @@ button {
   font-size: 13px;
   padding: 10px 14px;
   flex: none;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+
+#shell-message-text {
+  flex: 1;
+  min-width: 0;
 }
 
 .shell-message code {

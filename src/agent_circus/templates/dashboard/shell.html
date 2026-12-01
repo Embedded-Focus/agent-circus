@@ -21,9 +21,11 @@
       <select id="shell-theme" title="Terminal theme" aria-label="Terminal theme"></select>
       <button id="shell-font-down" type="button" title="Smaller text">A−</button>
       <button id="shell-font-up" type="button" title="Larger text">A+</button>
-      <button id="shell-reconnect" type="button" hidden>Reconnect</button>
     </header>
-    <div id="shell-message" class="shell-message" hidden></div>
+    <div id="shell-message" class="shell-message" hidden>
+      <span id="shell-message-text"></span>
+      <button id="shell-reconnect" type="button" hidden>Reconnect</button>
+    </div>
     <div id="terminal"></div>
   </body>
 </html>
