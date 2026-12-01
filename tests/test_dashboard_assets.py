@@ -1750,3 +1750,15 @@ def test_shell_reconnect_button_is_inside_the_message():
     js = _shell_js()
     assert 'el("shell-message-text").replaceChildren(' in js
     assert "Reconnect?" not in js
+
+
+def test_shell_enter_reconnects_only_when_offered():
+    js = _shell_js()
+    on_data = js[js.index("term.onData(") : js.index("term.onResize(")]
+    assert 'reconnectOffered && data === "\\r"' in on_data
+    assert "reconnect();" in on_data
+    assert "Press Enter to reconnect." in js
+    # Only offerReconnect shows the button, and only two close paths
+    # call it. The fatal paths (4401, 4406, 4503) keep it hidden.
+    assert js.count('el("shell-reconnect").hidden = false') == 1
+    assert js.count("offerReconnect();") == 2

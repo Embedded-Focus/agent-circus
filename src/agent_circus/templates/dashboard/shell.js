@@ -237,6 +237,9 @@
   var encoder = new TextEncoder();
   var ws = null;
   var exited = false;
+  // True while the page offers a new shell: the Reconnect button shows
+  // and Enter in the terminal reconnects.
+  var reconnectOffered = false;
   var lastError = null;
   var resizeTimer = null;
 
@@ -254,6 +257,10 @@
 
   // Registered once; they act on the current connection.
   term.onData(function (data) {
+    if (reconnectOffered && data === "\r") {
+      reconnect();
+      return;
+    }
     if (ws && ws.readyState === 1) {
       ws.send(encoder.encode(data));
     }
@@ -307,7 +314,7 @@
     }
     if (code === 4422 && lastError) {
       showMessage([make("span", null, lastError)]);
-      el("shell-reconnect").hidden = false;
+      offerReconnect();
       return;
     }
     if (code === 1000 && lastExitCode !== null) {
@@ -316,7 +323,22 @@
       text = CLOSE_TEXTS[code] || "Connection error.";
     }
     showMessage([make("span", null, text)]);
+    offerReconnect();
+  }
+
+  /** Offer a new shell: show the Reconnect button and tell the user
+   *  that Enter in the terminal does the same. */
+  function offerReconnect() {
+    reconnectOffered = true;
     el("shell-reconnect").hidden = false;
+    term.write("\x1b[2mPress Enter to reconnect.\x1b[0m\r\n");
+  }
+
+  /** Start a new shell on a clean screen. */
+  function reconnect() {
+    reconnectOffered = false;
+    term.reset();
+    connect();
   }
 
   var lastExitCode = null;
@@ -384,8 +406,7 @@
   }
 
   el("shell-reconnect").addEventListener("click", function () {
-    term.reset();
-    connect();
+    reconnect();
   });
 
   el("shell-font-down").addEventListener("click", function () {
