@@ -1646,3 +1646,12 @@ def test_shell_js_applies_themes():
 def test_shell_js_has_no_hard_coded_selection_rgba():
     js = _shell_js()
     assert "rgba(" not in js, "shell.js must not hard-code selection colors"
+
+
+def test_log_dialog_title_uses_project_name():
+    js = _js()
+    start = js.index("function openLogDialog(")
+    body = js[start : js.index("function fetchLog(", start)]
+    assert "logTarget = { sandbox: sandbox.name" in body
+    assert "displayName(sandbox)" in body
+    assert "logsButton(sandbox.name" not in js

@@ -741,7 +741,7 @@
         }
       }
       if (sandbox.running) {
-        row.append(logsButton(sandbox.name, d.name));
+        row.append(logsButton(sandbox, d.name));
       }
       card.append(row);
     });
@@ -769,7 +769,7 @@
 
     if (sandbox.running) {
       var logRow = make("div", "daemon-row");
-      logRow.append(logsButton(sandbox.name, "_router", "Router log"));
+      logRow.append(logsButton(sandbox, "_router", "Router log"));
       card.append(logRow);
     }
     return card;
@@ -1636,7 +1636,7 @@
         String(activeByRoute[sandbox.name + "/" + d.name] || 0)
       );
       var logsCell = make("td");
-      logsCell.append(logsButton(sandbox.name, d.name));
+      logsCell.append(logsButton(sandbox, d.name));
       tr.append(
         stateCell,
         make("td", "mono", d.name),
@@ -1655,7 +1655,7 @@
     table.append(thead, tbody);
     wrap.append(table);
     var under = make("div", "daemon-under");
-    under.append(logsButton(sandbox.name, "_router", "Router log"));
+    under.append(logsButton(sandbox, "_router", "Router log"));
     target.replaceChildren(wrap, under);
   }
 
@@ -1820,12 +1820,16 @@
 
   var logTarget = null; // { sandbox, daemon }
 
+  /** Open the log dialog for a daemon of a sandbox.
+   *  The sandbox param is the sandbox view: the API request uses its
+   *  internal name, and the title shows its project name. */
   function openLogDialog(sandbox, daemon) {
-    logTarget = { sandbox: sandbox, daemon: daemon };
+    logTarget = { sandbox: sandbox.name, daemon: daemon };
+    var shown = displayName(sandbox);
     el("log-title").textContent =
       daemon === "_router"
-        ? "Router log — " + sandbox
-        : "Daemon log — " + daemon + " (" + sandbox + ")";
+        ? "Router log — " + shown
+        : "Daemon log — " + daemon + " (" + shown + ")";
     el("log-body").textContent = "Loading…";
     el("log-dialog").showModal();
     fetchLog();
@@ -1861,7 +1865,8 @@
     el("log-dialog").close();
   });
 
-  /** Small button that opens the log dialog for a daemon. */
+  /** Small button that opens the log dialog for a daemon.
+   *  The sandbox param is the sandbox view, not its name. */
   function logsButton(sandbox, daemon, label) {
     var btn = make("button", "copy-btn", label || "Logs");
     btn.type = "button";
