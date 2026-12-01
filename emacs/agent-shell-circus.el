@@ -91,10 +91,14 @@ For example:
   "Return the workspace directory this buffer acts on.
 
 In an agent-shell buffer this is the buffer's working directory;
-elsewhere it is `default-directory'."
-  (if (derived-mode-p 'agent-shell-mode)
-      (agent-shell-cwd)
-    default-directory))
+elsewhere it is `default-directory'.
+
+The result is absolute: `agent-shell-cwd' may return a path with a
+literal `~', which agent-circus does not expand."
+  (expand-file-name
+   (if (derived-mode-p 'agent-shell-mode)
+       (agent-shell-cwd)
+     default-directory)))
 
 (defun agent-shell-circus--sentinel (process _event)
   "Report the exit status of PROCESS in the echo area."
