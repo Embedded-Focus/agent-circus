@@ -171,9 +171,8 @@
   }
 
   /** Shell link for a running project sandbox (or a disabled button).
-   *  The sandbox param is the internal name the API expects; the
-   *  optional project param only names the page for the user. */
-  function shellButton(sandboxName, data, projectName) {
+   *  The shell page looks up the project name itself. */
+  function shellButton(sandboxName, data) {
     if (!shellEnabled(data)) return null;
     if (!hasShellToken()) {
       var disabled = make("button", "copy-btn", "Shell");
@@ -183,8 +182,7 @@
       return disabled;
     }
     var link = make("a", "copy-btn", "Shell");
-    link.href = "/shell?sandbox=" + encodeURIComponent(sandboxName) +
-      (projectName ? "&project=" + encodeURIComponent(projectName) : "");
+    link.href = "/shell?sandbox=" + encodeURIComponent(sandboxName);
     link.target = "_blank";
     link.rel = "noopener";
     return link;
@@ -224,10 +222,9 @@
     state.route = route;
     el("view-overview").hidden = route.view !== "overview";
     el("view-detail").hidden = route.view !== "detail";
-    document.title =
-      route.view === "detail"
-        ? route.sandbox + " · agent-circus dashboard"
-        : "agent-circus dashboard";
+    // renderDetail sets the detail title when the state arrives,
+    // because only the state knows the project name.
+    document.title = "agent-circus dashboard";
     window.scrollTo(0, 0);
     if (scopeChanged) state.data = null;
     scheduleFetch(0);
@@ -695,7 +692,7 @@
       nameLink,
       sandboxPill(sandbox)
     );
-    var shell = shellButton(sandbox.name, state.data, displayName(sandbox));
+    var shell = shellButton(sandbox.name, state.data);
     if (shell) head.append(shell);
     head.append(
       make("span", "spacer"),
@@ -741,7 +738,7 @@
         }
       }
       if (sandbox.running) {
-        row.append(logsButton(sandbox.name, d.name));
+        row.append(logsButton(sandbox, d.name));
       }
       card.append(row);
     });
@@ -769,7 +766,7 @@
 
     if (sandbox.running) {
       var logRow = make("div", "daemon-row");
-      logRow.append(logsButton(sandbox.name, "_router", "Router log"));
+      logRow.append(logsButton(sandbox, "_router", "Router log"));
       card.append(logRow);
     }
     return card;
@@ -779,6 +776,9 @@
     if (!filter) return true;
     var needle = filter.toLowerCase();
     if (sandbox.name.toLowerCase().indexOf(needle) >= 0) return true;
+    // Today the sandbox name contains the project name, so this check
+    // finds no extra match. It keeps the filter independent of the
+    // sandbox naming scheme.
     if (sandbox.project && sandbox.project.toLowerCase().indexOf(needle) >= 0) {
       return true;
     }
@@ -1022,7 +1022,7 @@
       var moreLink = make("a", null, "Details →", "Open the detail view");
       moreLink.href = detailHref(s.name);
       moreCell.append(moreLink);
-      var shell = shellButton(s.name, state.data, displayName(s));
+      var shell = shellButton(s.name, state.data);
       if (shell) moreCell.append(shell);
 
       tr.append(
@@ -1359,6 +1359,7 @@
     var missing = el("detail-missing");
     var body = el("detail-body");
     if (!sandbox) {
+      document.title = name + " · agent-circus dashboard";
       body.hidden = true;
       missing.hidden = false;
       var back = make("a", null, "Back to all sandboxes");
@@ -1383,7 +1384,7 @@
     document.title = shown + " · agent-circus dashboard";
     el("detail-pill").replaceChildren(sandboxPill(sandbox));
     var pillCell = el("detail-pill");
-    var pillShell = shellButton(sandbox.name, data, shown);
+    var pillShell = shellButton(sandbox.name, data);
     if (pillShell) pillCell.append(" ", pillShell);
     renderDetailMeta(sandbox, now, data);
 
@@ -1636,7 +1637,7 @@
         String(activeByRoute[sandbox.name + "/" + d.name] || 0)
       );
       var logsCell = make("td");
-      logsCell.append(logsButton(sandbox.name, d.name));
+      logsCell.append(logsButton(sandbox, d.name));
       tr.append(
         stateCell,
         make("td", "mono", d.name),
@@ -1655,7 +1656,7 @@
     table.append(thead, tbody);
     wrap.append(table);
     var under = make("div", "daemon-under");
-    under.append(logsButton(sandbox.name, "_router", "Router log"));
+    under.append(logsButton(sandbox, "_router", "Router log"));
     target.replaceChildren(wrap, under);
   }
 
@@ -1820,12 +1821,16 @@
 
   var logTarget = null; // { sandbox, daemon }
 
+  /** Open the log dialog for a daemon of a sandbox.
+   *  The sandbox param is the sandbox view: the API request uses its
+   *  internal name, and the title shows its project name. */
   function openLogDialog(sandbox, daemon) {
-    logTarget = { sandbox: sandbox, daemon: daemon };
+    logTarget = { sandbox: sandbox.name, daemon: daemon };
+    var shown = displayName(sandbox);
     el("log-title").textContent =
       daemon === "_router"
-        ? "Router log — " + sandbox
-        : "Daemon log — " + daemon + " (" + sandbox + ")";
+        ? "Router log — " + shown
+        : "Daemon log — " + daemon + " (" + shown + ")";
     el("log-body").textContent = "Loading…";
     el("log-dialog").showModal();
     fetchLog();
@@ -1861,7 +1866,8 @@
     el("log-dialog").close();
   });
 
-  /** Small button that opens the log dialog for a daemon. */
+  /** Small button that opens the log dialog for a daemon.
+   *  The sandbox param is the sandbox view, not its name. */
   function logsButton(sandbox, daemon, label) {
     var btn = make("button", "copy-btn", label || "Logs");
     btn.type = "button";

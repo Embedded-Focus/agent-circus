@@ -1646,3 +1646,39 @@ def test_shell_js_applies_themes():
 def test_shell_js_has_no_hard_coded_selection_rgba():
     js = _shell_js()
     assert "rgba(" not in js, "shell.js must not hard-code selection colors"
+
+
+def test_log_dialog_title_uses_project_name():
+    js = _js()
+    start = js.index("function openLogDialog(")
+    body = js[start : js.index("function fetchLog(", start)]
+    assert "logTarget = { sandbox: sandbox.name" in body
+    assert "displayName(sandbox)" in body
+    assert "logsButton(sandbox.name" not in js
+
+
+def test_detail_title_is_set_only_by_render_detail():
+    js = _js()
+    start = js.index("function applyRoute(")
+    body = js[start : js.index('window.addEventListener("hashchange"', start)]
+    assert 'document.title = "agent-circus dashboard";' in body
+    assert "route.sandbox +" not in body
+    assert js.count('" · agent-circus dashboard"') == 2
+
+
+def test_shell_link_carries_only_the_sandbox_name():
+    js = _js()
+    assert "&project=" not in js
+    assert 'link.href = "/shell?sandbox=" + encodeURIComponent(sandboxName);' in js
+
+
+def test_shell_js_looks_up_the_project_name_from_the_api():
+    js = _shell_js()
+    assert 'get("project")' not in js
+    for needle in (
+        '"/api/state?sandbox="',
+        '"X-Agent-Circus-Protocol-Version"',
+        "data.protocol_version !== BROWSER_PROTOCOL_VERSION",
+        "match.project",
+    ):
+        assert needle in js, f"shell.js lacks the project lookup: {needle}"
