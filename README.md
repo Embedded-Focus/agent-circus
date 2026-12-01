@@ -16,8 +16,8 @@
 [![Last commit](https://img.shields.io/github/last-commit/Embedded-Focus/agent-circus?logo=github)](https://github.com/Embedded-Focus/agent-circus/commits/main)
 ![Agents: Claude Code · Codex · OpenCode · Pi](https://img.shields.io/badge/agents-Claude%20Code%20%C2%B7%20Codex%20%C2%B7%20OpenCode%20%C2%B7%20Pi-lightgrey)
 
-**[Getting Started](#getting-started)** ·
 **[Features](#features)** ·
+**[Getting Started](#getting-started)** ·
 **[Documentation](docs/README.md)** ·
 **[Agents](docs/agents.md)** ·
 **[Configuration](docs/configuration.md)** ·
@@ -38,12 +38,54 @@ recording assets/demo.gif, see assets/demo/README.md.
 
 ## Overview
 
-agent-circus runs AI coding agents inside [Microsandbox](https://microsandbox.dev/)
-(msb). Microsandbox starts each sandbox as a small virtual machine on your
-Linux host. Each sandbox boots from an OCI image, the same image format that
-Docker and Podman use. The image contains the agent harnesses and a Docker
-engine. The Docker or Podman installation on your host only builds the
-sandbox image. It never runs agent workloads.
+Coding agents run shell commands with the rights of your user account.
+agent-circus gives each project its own small virtual machine. You choose
+what goes in: the project, your agent login, and the folders and keys you
+want to share.
+
+The virtual machines come from [Microsandbox](https://microsandbox.dev/)
+(msb), which runs them on your Linux host. Each sandbox boots from an OCI
+image, the same image format that Docker and Podman use. The image contains
+the agent harnesses and a Docker engine. The Docker or Podman installation
+on your host only builds the sandbox image. It never runs agent workloads.
+
+## Features
+
+- Each project runs in its own sandbox, a small virtual machine with its
+  own Linux kernel.
+- Pi, OpenCode, Claude Code, and Codex come preinstalled, with your login
+  and configuration from the host.
+- Safe defaults work without a configuration file. One short TOML file
+  adds what your project needs.
+- Editors connect to the agents through the Agent Client Protocol (ACP).
+- A dashboard in the browser shows all sandboxes, their services, and a
+  shell.
+- Git worktrees, commit signing, and SSH agent forwarding work in the
+  sandbox.
+
+<!-- Screenshots. Remove this comment line and the closing one after
+taking the screenshots, see assets/demo/README.md.
+<table>
+  <tr>
+    <td width="50%">
+      <picture>
+        <source media="(prefers-color-scheme: dark)" srcset="assets/dashboard-dark.png">
+        <img src="assets/dashboard-light.png" alt="Dashboard of the central proxy with three projects, their state, daemons, and traffic">
+      </picture>
+    </td>
+    <td width="50%">
+      <img src="assets/editor-acp.png" alt="Emacs with a project file on the left and an agent session over ACP on the right">
+    </td>
+  </tr>
+  <tr>
+    <td align="center">The dashboard shows all sandboxes and their services.</td>
+    <td align="center">Editors connect to the agent in the sandbox over ACP.</td>
+  </tr>
+</table>
+-->
+
+For the full list with links to the details, read
+[Features](docs/README.md#features).
 
 ## Getting Started
 
@@ -164,47 +206,6 @@ it changes nothing. Each check that fails or warns shows a remedy.
 - Docker inside the sandbox is off by default. To turn it on, read
   [Docker and Disks](docs/configuration.md#docker-and-disks).
 - If a command fails, read [Troubleshooting](docs/operations.md#troubleshooting).
-
-## Features
-
-- Each project runs in its own sandbox, a small virtual machine with its
-  own Linux kernel.
-- A project needs no configuration file, and the defaults are safe. One
-  short TOML file changes what your project needs.
-- Pi, OpenCode, Claude Code, and Codex come preinstalled. agent-circus
-  brings their configuration from your host into the sandbox.
-- Editors connect to the agents through the Agent Client Protocol (ACP).
-- Hooks, daemons, and an optional Docker engine prepare the sandbox for
-  your project.
-- One proxy serves the web services of all sandboxes, with a dashboard
-  and a shell in the browser.
-- Git worktrees, commit signing, and SSH agent forwarding work in the
-  sandbox.
-- `doctor`, `logs`, and execution traces help you find problems.
-
-<!-- Screenshots. Remove this comment line and the closing one after
-taking the screenshots, see assets/demo/README.md.
-<table>
-  <tr>
-    <td width="50%">
-      <picture>
-        <source media="(prefers-color-scheme: dark)" srcset="assets/dashboard-dark.png">
-        <img src="assets/dashboard-light.png" alt="Dashboard of the central proxy with three projects, their state, daemons, and traffic">
-      </picture>
-    </td>
-    <td width="50%">
-      <img src="assets/editor-acp.png" alt="Emacs with a project file on the left and an agent session over ACP on the right">
-    </td>
-  </tr>
-  <tr>
-    <td align="center">The dashboard shows all sandboxes and their services.</td>
-    <td align="center">Editors connect to the agent in the sandbox over ACP.</td>
-  </tr>
-</table>
--->
-
-For the full list with links to the details, read
-[Features](docs/README.md#features).
 
 ## Documentation
 
