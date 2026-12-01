@@ -442,6 +442,14 @@ def test_fixture_state_has_contract_keys():
     assert len(state["traffic"]["series"]["buckets"]) == 60
 
 
+def test_fixture_sandboxes_carry_project_names():
+    for path in (FIXTURE_PATH, SCOPED_FIXTURE_PATH):
+        state = json.loads(path.read_text())
+        for sandbox in state["sandboxes"]:
+            expected = sandbox["name"].removeprefix("agents-")
+            assert sandbox["project"] == expected, path.name
+
+
 # ---- resource_history field ---------------------------------------------------
 
 
