@@ -29,39 +29,24 @@
 
 </div>
 
-> [!NOTE]
-> agent-circus 2 replaces the Docker/Podman implementation with
-> [Microsandbox](https://microsandbox.dev/) micro-VMs. Development
-> continues in the
-> [`develop` branch](https://github.com/Embedded-Focus/agent-circus/tree/develop),
-> and its release candidates are published to PyPI as pre-releases.
-> This `main` branch keeps the 1.x code until agent-circus 2.0.0 is
-> released. The 1.x line continues in the
-> [`v1` branch](https://github.com/Embedded-Focus/agent-circus/tree/v1),
-> which receives security updates only.
+## Overview
 
-Run AI coding agents in sandboxed containers with full control over
-what they can see, reach, and inherit from your host environment.
+Coding agents run shell commands with the rights of your user account.
+agent-circus runs each agent in its own Docker or Podman container. You
+choose what goes in: the project, your agent login, and the folders and
+keys you want to share.
 
-Docker and Podman are supported container runtimes. Docker is the default;
-Podman, including rootless operation, can be selected from the CLI, environment,
-or project configuration.
+## Features
 
-Agent Circus wraps each agent in its own container, giving you
-a reproducible, isolated environment that works across machines and
-projects. You decide which files agents can access, secrets stay on
-the host, and a built-in firewall restricts outbound network access to
-known-good destinations.
-
-It also provides a universal configuration mechanism for operating
-agent harnesses consistently. Authentication, Git identity, SSH agent
-forwarding, MCP servers, environment variables, extra mounts, hooks,
-ports, and data stores are declared once in project config and applied
-across supported agents.
-
-Getting started takes two commands. No files are written to your
-project, no manual container setup required. Customize per-project only
-when you need to.
+- Each agent runs in its own container. Docker and Podman, also rootless
+  Podman, are supported.
+- A firewall in the container allows outbound connections only to known
+  destinations.
+- Two commands start an agent. agent-circus writes no files into your
+  project.
+- One project configuration sets authentication, Git identity, SSH agent
+  forwarding, MCP servers, and more for all supported agents.
+- Editors connect to the agents through the Agent Client Protocol (ACP).
 
 Currently supported agents:
 
@@ -72,7 +57,16 @@ Currently supported agents:
 - [Pi](https://pi.dev/) (Earendil Works), driven through the
   [pi-acp](https://github.com/svkozak/pi-acp) adapter
 
-IDEs interface with agents via the [Agent Client Protocol](https://agentclientprotocol.com/) (ACP).
+> [!NOTE]
+> agent-circus 2 replaces the Docker/Podman implementation with
+> [Microsandbox](https://microsandbox.dev/) micro-VMs. Development
+> continues in the
+> [`develop` branch](https://github.com/Embedded-Focus/agent-circus/tree/develop),
+> and its release candidates are published to PyPI as pre-releases.
+> This `main` branch keeps the 1.x code until agent-circus 2.0.0 is
+> released. The 1.x line continues in the
+> [`v1` branch](https://github.com/Embedded-Focus/agent-circus/tree/v1),
+> which receives security updates only.
 
 ## Open Protocols
 
