@@ -1655,3 +1655,12 @@ def test_log_dialog_title_uses_project_name():
     assert "logTarget = { sandbox: sandbox.name" in body
     assert "displayName(sandbox)" in body
     assert "logsButton(sandbox.name" not in js
+
+
+def test_detail_title_is_set_only_by_render_detail():
+    js = _js()
+    start = js.index("function applyRoute(")
+    body = js[start : js.index('window.addEventListener("hashchange"', start)]
+    assert 'document.title = "agent-circus dashboard";' in body
+    assert "route.sandbox +" not in body
+    assert js.count('" · agent-circus dashboard"') == 2

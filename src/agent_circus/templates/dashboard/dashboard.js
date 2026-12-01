@@ -224,10 +224,9 @@
     state.route = route;
     el("view-overview").hidden = route.view !== "overview";
     el("view-detail").hidden = route.view !== "detail";
-    document.title =
-      route.view === "detail"
-        ? route.sandbox + " · agent-circus dashboard"
-        : "agent-circus dashboard";
+    // renderDetail sets the detail title when the state arrives,
+    // because only the state knows the project name.
+    document.title = "agent-circus dashboard";
     window.scrollTo(0, 0);
     if (scopeChanged) state.data = null;
     scheduleFetch(0);
@@ -1359,6 +1358,7 @@
     var missing = el("detail-missing");
     var body = el("detail-body");
     if (!sandbox) {
+      document.title = name + " · agent-circus dashboard";
       body.hidden = true;
       missing.hidden = false;
       var back = make("a", null, "Back to all sandboxes");
