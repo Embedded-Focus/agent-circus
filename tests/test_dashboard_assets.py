@@ -810,6 +810,43 @@ console.log("ok");
     assert "ok" in out
 
 
+@needs_node
+def test_resource_chart_legend_value_shows_percent_unit():
+    """The live legend shows "42%", not the bare number uPlot prints."""
+    out = _run_node_test(
+        """
+const assert = require("assert");
+const path = require("path");
+require(path.resolve(process.argv[2]));  // dashboard-metrics.js
+require(path.resolve(process.argv[3]));  // dashboard-charts.js
+globalThis.document = { documentElement: {} };
+globalThis.getComputedStyle = () => ({ getPropertyValue: () => "#2a78d6" });
+globalThis.ResizeObserver = class {
+  observe() {}
+  disconnect() {}
+};
+const created = [];
+globalThis.uPlot = function (opts) {
+  created.push(opts);
+  this.destroy = () => {};
+};
+const host = { clientWidth: 320, setAttribute() {} };
+globalThis.AgentCircusCharts.createResourceChart(
+  host, [{ t: 100, percent: 40 }, { t: 103, percent: 50 }], {});
+const value = created[0].series[1].value;
+assert.equal(typeof value, "function");
+assert.equal(value(null, 42.4), "42%");
+assert.equal(value(null, 4.34), "4.3%");
+assert.equal(value(null, 0), "0%");
+assert.equal(value(null, null), "--");
+console.log("ok");
+""",
+        METRICS_JS,
+        CHARTS_JS,
+    )
+    assert "ok" in out
+
+
 def test_dashboard_js_renders_resource_charts():
     js = _js()
     for needle in (

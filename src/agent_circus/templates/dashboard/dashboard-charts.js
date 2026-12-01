@@ -172,6 +172,15 @@
 
   var RESOURCE_HEIGHT = 128;
 
+  /** uPlot legend value of a resource series: "4.3%" or "42%", or "--"
+   *  when the cursor is on a gap. Rounds like fmtPercent in
+   *  dashboard.js, so the legend matches the text below the chart. */
+  function formatPercent(u, value) {
+    if (value == null || !isFinite(value)) return "--";
+    var rounded = value < 10 ? Math.round(value * 10) / 10 : Math.round(value);
+    return rounded + "%";
+  }
+
   /**
    * Full resource chart (percent of capacity) on a fixed 0..100 scale.
    * points are history series items with {t, percent, gap_before}; a
@@ -212,6 +221,7 @@
           : theme.accent,
         width: 2,
         spanGaps: false,
+        value: formatPercent,
       },
     ];
     // Percent of the allocated capacity, always the full 0..100 scale.
