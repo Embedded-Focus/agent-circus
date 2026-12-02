@@ -251,12 +251,15 @@ the sandbox. See the Docker and Disks section.
 
 If `agent-circus build` reports that your account cannot use the Docker
 daemon, the `docker` command exists but the account has no access to the
-Docker daemon socket. agent-circus never runs `sudo`. Install Podman, which
-builds without root rights; that is the recommended fix. Membership in the
+Docker daemon socket. agent-circus never runs `sudo`. Install Podman. It
+builds without root rights and is the recommended fix. Membership in the
 `docker` group also works, but it gives root rights on the host. Build the
 image by hand only if neither is possible, then load the archive with
-`agent-circus import`. Replace `<Dockerfile>` with the path that
-`agent-circus build` prints in its "Building ..." line:
+`agent-circus import`. Run the commands in your project directory. To find
+the path for `<Dockerfile>`, run `agent-circus build --engine docker` once.
+An explicit engine skips the engine check, so the command prints the path
+in its "Building ..." line. Then it fails, because your account cannot use
+the Docker daemon:
 
 ``` shell
 sudo docker build -f <Dockerfile> --target agents -t docker.io/library/msb-agents:26 .

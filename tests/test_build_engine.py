@@ -14,7 +14,11 @@ from agent_circus.exceptions import BuildEngineError
 
 
 class FakeRun:
-    """Records probe argv and returns configured exit codes or errors."""
+    """Records probe argv and returns configured exit codes or errors.
+
+    A result value is an exit code (``int``), a ``(returncode, stderr)``
+    tuple, or an exception to raise.
+    """
 
     def __init__(self, results: dict[str, Any]):
         self.results = results
@@ -25,7 +29,21 @@ class FakeRun:
         outcome = self.results.get(argv[0])
         if isinstance(outcome, Exception):
             raise outcome
+        if isinstance(outcome, tuple):
+            returncode, stderr = outcome
+            return CompletedProcess(argv, returncode, stderr=stderr)
         return CompletedProcess(argv, outcome if outcome is not None else 0)
+
+
+PERMISSION_DENIED_STDERR = (
+    "permission denied while trying to connect to the Docker daemon socket "
+    "at unix:///var/run/docker.sock"
+)
+
+STOPPED_DAEMON_STDERR = (
+    "Cannot connect to the Docker daemon at unix:///var/run/docker.sock. "
+    "Is the docker daemon running?"
+)
 
 
 def which_factory(on_path: set[str]):
@@ -68,11 +86,46 @@ def test_resolve_build_engine_skips_failing_podman():
 
 
 def test_resolve_build_engine_reports_docker_without_daemon_access():
-    run = FakeRun({"docker": 1})
+    run = FakeRun({"docker": (1, PERMISSION_DENIED_STDERR)})
     with pytest.raises(BuildEngineError) as exc_info:
         resolve_build_engine(None, which=which_factory({"docker"}), run=run)
     assert "docker group" in str(exc_info.value)
     assert "root rights" in str(exc_info.value)
+
+
+def test_resolve_build_engine_reports_stopped_docker_daemon():
+    run = FakeRun({"docker": (1, STOPPED_DAEMON_STDERR)})
+    with pytest.raises(BuildEngineError) as exc_info:
+        resolve_build_engine(None, which=which_factory({"docker"}), run=run)
+    message = str(exc_info.value)
+    assert "Make sure that the Docker daemon runs" in message
+    assert STOPPED_DAEMON_STDERR in message
+    assert "docker group" not in message
+
+
+def test_resolve_build_engine_reports_docker_timeout():
+    run = FakeRun({"docker": TimeoutExpired(cmd=DOCKER_PROBE, timeout=30)})
+    with pytest.raises(BuildEngineError) as exc_info:
+        resolve_build_engine(None, which=which_factory({"docker"}), run=run)
+    message = str(exc_info.value)
+    assert "no answer within 30 seconds" in message
+    assert "docker group" not in message
+
+
+def test_resolve_build_engine_keeps_podman_failure_with_docker_failure():
+    run = FakeRun(
+        {
+            "podman": (125, "Error: some podman error"),
+            "docker": (1, PERMISSION_DENIED_STDERR),
+        }
+    )
+    with pytest.raises(BuildEngineError) as exc_info:
+        resolve_build_engine(None, which=which_factory({"podman", "docker"}), run=run)
+    message = str(exc_info.value)
+    assert message.startswith(
+        'podman is installed, but "podman version" failed: Error: some podman error.'
+    )
+    assert "docker group" in message
 
 
 def test_resolve_build_engine_reports_missing_engines():

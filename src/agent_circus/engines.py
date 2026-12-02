@@ -41,30 +41,50 @@ _NO_ENGINE_MESSAGE = (
     "Install Podman (recommended) or Docker."
 )
 
-_PODMAN_BROKEN_MESSAGE = (
-    'podman is installed, but "podman version" failed. ' + _NO_ENGINE_MESSAGE
-)
+
+def _docker_failure_message(detail: str) -> str:
+    """Select the message for a failed Docker probe from its detail.
+
+    :param detail: First stderr line of the failed ``docker info``.
+    :returns: The docker group advice for a permission error, and a
+        daemon health message for every other failure.
+    """
+    if "permission denied" in detail.lower():
+        return _DOCKER_NO_DAEMON_MESSAGE
+    return (
+        f'Docker is installed, but "docker info" failed: {detail}. '
+        "Make sure that the Docker daemon runs, or install Podman."
+    )
 
 
-def _probe_works(
+def _run_probe(
     argv: list[str],
     run: Callable[..., subprocess.CompletedProcess[str]],
-) -> bool:
-    """Run one engine probe and report whether the engine works.
+) -> tuple[bool, str]:
+    """Run one engine probe and return whether the engine works.
 
     :param argv: Probe command to run.
     :param run: Callable that executes the probe (patched in tests).
-    :returns: ``True`` when the probe exits with 0. A timeout, an
-        :class:`OSError`, or any other exit code means the engine does
-        not work.
+    :returns: Tuple of a flag that is ``True`` when the probe exited
+        with 0, and a short failure detail (empty when it worked). The
+        detail is the first stderr line, the exit code when stderr is
+        empty, the timeout text, or the OS error text.
     """
     try:
         result = run(
             argv, capture_output=True, text=True, timeout=PROBE_TIMEOUT_S, check=False
         )
-    except (subprocess.TimeoutExpired, OSError):
-        return False
-    return result.returncode == 0
+    except subprocess.TimeoutExpired:
+        return False, f"no answer within {PROBE_TIMEOUT_S} seconds"
+    except OSError as e:
+        return False, e.strerror or str(e)
+    if result.returncode == 0:
+        return True, ""
+    stderr_line = next(
+        (line.strip() for line in (result.stderr or "").splitlines() if line.strip()),
+        "",
+    )
+    return False, stderr_line or f"exit code {result.returncode}"
 
 
 def resolve_build_engine(
@@ -101,16 +121,27 @@ def resolve_build_engine(
         return requested, False
 
     podman_found = which("podman") is not None
-    if podman_found and _probe_works(PODMAN_PROBE, run):
+    podman_works, podman_detail = (
+        _run_probe(PODMAN_PROBE, run) if podman_found else (False, "")
+    )
+    if podman_found and podman_works:
         return "podman", True
-    docker_found = which("docker") is not None
-    if docker_found and _probe_works(DOCKER_PROBE, run):
-        return "docker", True
 
+    docker_found = which("docker") is not None
     if docker_found:
-        # Docker exists but its probe failed; the daemon probe only
-        # fails without daemon access, so that is the cause to report.
-        raise BuildEngineError(_DOCKER_NO_DAEMON_MESSAGE)
-    if podman_found:
-        raise BuildEngineError(_PODMAN_BROKEN_MESSAGE)
-    raise BuildEngineError(_NO_ENGINE_MESSAGE)
+        docker_works, docker_detail = _run_probe(DOCKER_PROBE, run)
+        if docker_works:
+            return "docker", True
+        # docker info needs the daemon, so it fails both without daemon
+        # access and without a running daemon; only the first case is
+        # fixed by the docker group.
+        message = _docker_failure_message(docker_detail)
+    else:
+        message = _NO_ENGINE_MESSAGE
+
+    prefix = (
+        f'podman is installed, but "podman version" failed: {podman_detail}. '
+        if podman_found
+        else ""
+    )
+    raise BuildEngineError(prefix + message)
