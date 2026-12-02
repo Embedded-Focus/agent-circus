@@ -10,7 +10,12 @@ from typer.testing import CliRunner
 import agent_circus.cli as cli_module
 from agent_circus.cli import app
 from agent_circus.exceptions import BuildEngineError
-from agent_circus.images import build_image_inspect_args, bundled_dockerfile_path
+from agent_circus.images import (
+    IMAGE_API_LABEL,
+    IMAGE_API_VERSION,
+    build_image_inspect_args,
+    bundled_dockerfile_path,
+)
 
 runner = CliRunner()
 
@@ -275,6 +280,14 @@ def test_dockerfile_installs_search_tools_for_pi():
     assert "fd-find" in content
     assert "ripgrep" in content
     assert "ln -s /usr/bin/fdfind /usr/local/bin/fd" in content
+
+
+def test_dockerfile_labels_base_stage_with_image_api():
+    """The base stage carries the contract label, so every stage inherits it."""
+    content = bundled_dockerfile_path().read_text()
+    label_line = f'LABEL {IMAGE_API_LABEL}="{IMAGE_API_VERSION}"'
+    assert label_line in content
+    assert content.index(label_line) < content.index("FROM base AS agents")
 
 
 def test_dockerfile_defines_s6_services():

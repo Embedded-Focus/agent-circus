@@ -16,6 +16,17 @@ DEFAULT_TAR_NAME = "msb-agents.tar"
 DEFAULT_CONTEXT = "."
 DEFAULT_ENGINE = "podman"
 
+#: Version of the image contract between agent-circus and the sandbox
+#: image: ``/init`` from s6-overlay as PID 1, the services
+#: ``circus-dockerd``, ``circus-ssh-agent-bridge``, and
+#: ``circus-ca-import``, and the guest paths and environment variables
+#: the code uses. The version changes only when this contract changes;
+#: a later check at boot reads it from the image label
+#: :data:`IMAGE_API_LABEL` and treats a missing label as a version
+#: before "1".
+IMAGE_API_LABEL = "io.agent-circus.image-api"
+IMAGE_API_VERSION = "1"
+
 
 def bundled_dockerfile_path() -> Path:
     """Return the path of the bundled ``Dockerfile.msb-agents`` template.

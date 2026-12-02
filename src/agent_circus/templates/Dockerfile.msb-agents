@@ -204,6 +204,10 @@ RUN set -eu; \
 # Never fail the boot because a service is slow to come up.
 ENV S6_CMD_WAIT_FOR_SERVICES_MAXTIME=0
 
+# The label names the version of the contract between agent-circus and
+# the image; it must change when that contract changes.
+LABEL io.agent-circus.image-api="1"
+
 # s6-overlay's /init becomes PID 1 via `msb run --init auto`.
 ENTRYPOINT ["/init"]
 
