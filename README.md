@@ -29,10 +29,6 @@
 
 </div>
 
-> [!NOTE]
-> Looking for the Docker/Podman version? See the
-> [`v1` branch](https://github.com/Embedded-Focus/agent-circus/tree/v1).
-
 ## Overview
 
 Coding agents run shell commands with the rights of your user account.
@@ -45,6 +41,12 @@ The virtual machines come from [Microsandbox](https://microsandbox.dev/)
 image, the same image format that Docker and Podman use. The image contains
 the agent harnesses and a Docker engine. The Docker or Podman installation
 on your host only builds the sandbox image. It never runs agent workloads.
+
+agent-circus 2 builds on Microsandbox. Version 1 ran the agents in
+Docker or Podman containers. To move a project from version 1, read
+[Migrating from 1.x](MIGRATING.md). Version 1 stays on the
+[`v1` branch](https://github.com/Embedded-Focus/agent-circus/tree/v1)
+and gets security updates only.
 
 ## Features
 
