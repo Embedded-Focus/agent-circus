@@ -8,6 +8,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
+from .engines import BUILD_ENGINES
+
 DEFAULT_BUILD_TARGET = "agents"
 DEFAULT_SAVE_FORMAT = "docker-archive"
 DEFAULT_TAR_NAME = "msb-agents.tar"
@@ -57,9 +59,9 @@ def build_podman_build_args(
     :param context: Build context directory.
     :param engine: Host container engine (``podman`` or ``docker``).
     :returns: Argv list.
-    :raises ValueError: If *engine* is not ``podman`` or ``docker``.
+    :raises ValueError: If *engine* is not in :data:`BUILD_ENGINES`.
     """
-    if engine not in ("podman", "docker"):
+    if engine not in BUILD_ENGINES:
         raise ValueError(f"Unsupported engine {engine!r}")
     args = [
         engine,
@@ -84,9 +86,9 @@ def build_podman_save_args(
     :param tar_path: Output tar path.
     :param engine: Host container engine (``podman`` or ``docker``).
     :returns: Argv list.
-    :raises ValueError: If *engine* is not ``podman`` or ``docker``.
+    :raises ValueError: If *engine* is not in :data:`BUILD_ENGINES`.
     """
-    if engine not in ("podman", "docker"):
+    if engine not in BUILD_ENGINES:
         raise ValueError(f"Unsupported engine {engine!r}")
     return [
         engine,

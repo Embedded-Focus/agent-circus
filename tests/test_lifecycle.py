@@ -376,6 +376,19 @@ def test_up_reports_reused_project_and_next_step(tmp_path, fake_msb):
     assert not [c for c in fake_msb["calls"] if c[0] in ("run", "start")]
 
 
+def test_up_without_build_does_not_resolve_engine(tmp_path, fake_msb, monkeypatch):
+    """A cached image and no --build must not probe any engine."""
+    calls: list[str | None] = []
+    monkeypatch.setattr(
+        cli_module,
+        "resolve_build_engine",
+        lambda requested, **kwargs: calls.append(requested) or ("podman", True),
+    )
+    result = runner.invoke(app, ["up", "--workspace", str(tmp_path)])
+    assert result.exit_code == 0
+    assert calls == []
+
+
 def test_start_reports_project_name(tmp_path, fake_msb):
     name = sandbox_name_for_workspace(tmp_path)
     project = name.removeprefix("agents-")

@@ -84,8 +84,14 @@ from .drift import (
     port_forwards_match,
     worktree_mirror_mount_missing,
 )
+from .engines import resolve_build_engine
 from .envs import merged_env, parse_env_assignments, uv_project_environment
-from .exceptions import AgentCircusError, ConfigurationError, MsbCommandError
+from .exceptions import (
+    AgentCircusError,
+    BuildEngineError,
+    ConfigurationError,
+    MsbCommandError,
+)
 from .exec_ import (
     S6_PID1_COMM,
     build_exec_args,
@@ -1021,6 +1027,25 @@ def _run_host(args: list[str]) -> None:
         raise typer.Exit(code=1)
 
 
+def _resolve_build_engine(requested: str | None) -> str:
+    """Resolve the build engine, probing candidates when not requested.
+
+    :param requested: Engine from ``--engine``, or ``None`` to test
+        Podman first, then Docker, and use the first one that works.
+    :returns: Name of the engine to build with.
+    :raises typer.Exit: If *requested* is unsupported or no engine
+        works; the error names the cause and the fix.
+    """
+    try:
+        engine, automatic = resolve_build_engine(requested)
+    except BuildEngineError as e:
+        typer.echo(f"Error: {e}", err=True)
+        raise typer.Exit(code=1) from e
+    if automatic:
+        logger.info("Building the image with %s (selected automatically).", engine)
+    return engine
+
+
 @app.command()
 def build(
     workspace: Annotated[
@@ -1043,12 +1068,16 @@ def build(
         ),
     ] = False,
     engine: Annotated[
-        str,
+        str | None,
         typer.Option(
             "--engine",
-            help="Host container engine used to build the image: podman or docker.",
+            help=(
+                "Container engine on the host that builds the image: "
+                "podman or docker. Default: the first one that works, "
+                "podman first."
+            ),
         ),
-    ] = "podman",
+    ] = None,
     dockerfile: Annotated[
         Path | None,
         typer.Option(
@@ -1132,6 +1161,7 @@ def build(
             )
             return
 
+    engine = _resolve_build_engine(engine)
     typer.echo(
         f"Building {image_tag} ({engine}; dockerfile: {dockerfile_path}; "
         f"context: {build_context})..."
@@ -1426,12 +1456,16 @@ def up(
         ),
     ] = False,
     engine: Annotated[
-        str,
+        str | None,
         typer.Option(
             "--engine",
-            help="Host container engine used with --build: podman or docker.",
+            help=(
+                "Container engine on the host that builds the image: "
+                "podman or docker. Default: the first one that works, "
+                "podman first."
+            ),
         ),
-    ] = "podman",
+    ] = None,
     tar_dir: Annotated[
         Path | None,
         typer.Option(
@@ -3131,7 +3165,7 @@ def _ensure_sandbox_running(
     *,
     target: ProjectTarget | None = None,
     allow_build: bool = False,
-    engine: str = "podman",
+    engine: str | None = None,
     sync_daemons: bool = False,
     quiet: bool = False,
     tar_dir: Path | None = None,
@@ -3152,7 +3186,8 @@ def _ensure_sandbox_running(
         discovery round).
     :param allow_build: Build and import the image when it is missing
         instead of failing.
-    :param engine: Host engine used when building.
+    :param engine: Host engine used when building, or ``None`` to probe
+        Podman first, then Docker. Resolved only when an image is built.
     :param sync_daemons: Also register daemons in an already-running
         sandbox, to apply config changes.
     :param quiet: Capture hook output (ACP mode).
@@ -3214,6 +3249,7 @@ def _ensure_sandbox_running(
             raise typer.Exit(code=1)
         # Check before the multi-minute image build, not after it.
         _fail_on_missing_kvm_access()
+        engine = _resolve_build_engine(engine)
         _build_and_import_image(
             invoker,
             engine=engine,

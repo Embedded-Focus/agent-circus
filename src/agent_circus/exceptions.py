@@ -71,3 +71,7 @@ class MsbCommandError(AgentCircusError):
         super().__init__(message)
         self.returncode = returncode
         self.stderr = stderr
+
+
+class BuildEngineError(AgentCircusError):
+    """Raised when no working container engine can be found for a build."""

@@ -249,6 +249,22 @@ not enabled for this sandbox. Add `docker_disk = "10G"` or
 `root_disk = "flat:32G"` under `[msb.sandbox]`, then remove and re-create
 the sandbox. See the Docker and Disks section.
 
+If `agent-circus build` reports that your account cannot use the Docker
+daemon, the `docker` command exists but the account has no access to the
+Docker daemon socket. agent-circus never runs `sudo`. Install Podman, which
+builds without root rights; that is the recommended fix. Membership in the
+`docker` group also works, but it gives root rights on the host. Build the
+image by hand only if neither is possible, then load the archive with
+`agent-circus import`. Replace `<Dockerfile>` with the path that
+`agent-circus build` prints in its "Building ..." line:
+
+``` shell
+sudo docker build -f <Dockerfile> --target agents -t docker.io/library/msb-agents:26 .
+sudo docker save -o msb-agents.tar docker.io/library/msb-agents:26
+sudo chown "$USER" msb-agents.tar
+agent-circus import msb-agents.tar
+```
+
 If a forwarded port answers with `Empty reply from server`, see the
 Port Forwarding section under Networking: the server inside the sandbox is
 bound to `127.0.0.1` in the guest and must be restarted on `0.0.0.0`.

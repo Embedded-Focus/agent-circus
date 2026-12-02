@@ -74,6 +74,25 @@ def usable_kvm(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.fixture(autouse=True)
+def explicit_build_engine(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Resolve the build engine without probing the host engines.
+
+    The build tests record every ``subprocess.run`` call of the host and
+    read the save call by its index. A real engine probe would add calls
+    and move those indexes. Tests of the engine selection patch
+    ``agent_circus.cli.resolve_build_engine`` again inside the test.
+
+    :param monkeypatch: Pytest environment patch helper.
+    :returns: None.
+    """
+    monkeypatch.setattr(
+        cli_module,
+        "resolve_build_engine",
+        lambda requested, **kwargs: (requested or "podman", requested is None),
+    )
+
+
+@pytest.fixture(autouse=True)
 def isolate_user_data(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Keep tests independent of the invoking user's Agent Circus state.
 

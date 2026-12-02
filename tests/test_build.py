@@ -9,6 +9,7 @@ from typer.testing import CliRunner
 
 import agent_circus.cli as cli_module
 from agent_circus.cli import app
+from agent_circus.exceptions import BuildEngineError
 from agent_circus.images import build_image_inspect_args, bundled_dockerfile_path
 
 runner = CliRunner()
@@ -118,6 +119,60 @@ def test_build_writes_temp_tar_to_tar_dir_option(tmp_path, fake_msb):
     save_call = fake_msb["host_calls"][1]
     tar_path = Path(save_call[save_call.index("--output") + 1])
     assert tar_path.parent == tar_dir
+
+
+def test_build_resolves_engine_when_not_given(tmp_path, fake_msb, monkeypatch):
+    requested: list[str | None] = []
+
+    def fake_resolve(requested_engine, **kwargs):
+        requested.append(requested_engine)
+        return "docker", True
+
+    monkeypatch.setattr(cli_module, "resolve_build_engine", fake_resolve)
+    result = runner.invoke(app, ["build", "--workspace", str(tmp_path)])
+    assert result.exit_code == 0
+    assert requested == [None]
+    assert fake_msb["host_calls"][0][0] == "docker"
+
+
+def test_build_passes_explicit_engine_to_resolver(tmp_path, fake_msb, monkeypatch):
+    requested: list[str | None] = []
+
+    def fake_resolve(requested_engine, **kwargs):
+        requested.append(requested_engine)
+        return requested_engine or "podman", requested_engine is None
+
+    monkeypatch.setattr(cli_module, "resolve_build_engine", fake_resolve)
+    result = runner.invoke(
+        app, ["build", "--workspace", str(tmp_path), "--engine", "docker"]
+    )
+    assert result.exit_code == 0
+    assert requested == ["docker"]
+
+
+def test_build_does_not_resolve_engine_for_cached_image(
+    tmp_path, fake_msb, monkeypatch
+):
+    fake_msb["inspect_rc"] = 0
+    calls: list[str | None] = []
+    monkeypatch.setattr(
+        cli_module,
+        "resolve_build_engine",
+        lambda requested, **kwargs: calls.append(requested) or ("podman", True),
+    )
+    result = runner.invoke(app, ["build", "--workspace", str(tmp_path)])
+    assert result.exit_code == 0
+    assert calls == []
+
+
+def test_build_reports_engine_error(tmp_path, fake_msb, monkeypatch):
+    def failing_resolve(requested, **kwargs):
+        raise BuildEngineError("No container engine found to build the sandbox image.")
+
+    monkeypatch.setattr(cli_module, "resolve_build_engine", failing_resolve)
+    result = runner.invoke(app, ["build", "--workspace", str(tmp_path)])
+    assert result.exit_code == 1
+    assert "Error: No container engine found" in result.output
 
 
 def test_build_writes_temp_tar_to_cache_dir_by_default(tmp_path, fake_msb, monkeypatch):

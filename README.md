@@ -101,8 +101,7 @@ You need these on the host:
 - Linux with KVM, the virtual machine feature of the Linux kernel
 - Read and write access to `/dev/kvm` for your account
 - [uv](https://docs.astral.sh/uv/getting-started/installation/)
-- Podman or Docker to build the sandbox image (agent-circus uses
-  Podman by default)
+- Podman or Docker to build the sandbox image
 - About 7 GB of free disk space for the first image build
 
 On Debian and Ubuntu, `/dev/kvm` belongs to the `kvm` group. A local
@@ -129,8 +128,7 @@ uvx agent-circus up --build
 ```
 
 `uvx` is part of uv. It downloads agent-circus and runs it without a
-permanent installation. If you build with Docker instead of Podman, add
-`--engine docker`.
+permanent installation.
 
 The first `up --build` builds the sandbox image on the host and imports
 it into the msb image cache. This takes a few minutes, for example about
