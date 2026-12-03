@@ -11,6 +11,7 @@ BUNDLED_TEMPLATES = (
     "Dockerfile.msb-agents",
     "circus_router.py",
     "git-wrapper.sh",
+    "project-config.toml",
     "dashboard/index.html",
     "dashboard/dashboard.js",
     "dashboard/dashboard.css",

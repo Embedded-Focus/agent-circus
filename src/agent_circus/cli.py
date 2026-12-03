@@ -175,6 +175,7 @@ from .msb import (
     probe_version,
     resolve_msb_binary,
 )
+from .project_init import write_project_config
 from .projects import (
     ProjectIdentity,
     ProjectTarget,
@@ -357,6 +358,44 @@ def main(
     # Resolved settings for commands that must reconfigure logging
     # (exec --acp switches to file-only); obj propagates to subcommands.
     ctx.obj = {"log_level": log_level or "INFO", "log_file": log_file}
+
+
+@app.command()
+def init(
+    workspace: Annotated[
+        Path,
+        typer.Option(
+            "--workspace",
+            "-w",
+            help="Workspace directory path.",
+            exists=True,
+            file_okay=False,
+            resolve_path=True,
+        ),
+    ] = Path("."),
+    name: Annotated[
+        str | None,
+        typer.Option(
+            "--name",
+            help="Project name. Default: the sanitized directory name.",
+        ),
+    ] = None,
+    force: Annotated[
+        bool,
+        typer.Option(
+            "--force",
+            help="Replace an existing .agent-circus/config.toml.",
+        ),
+    ] = False,
+) -> None:
+    """Write a starter .agent-circus/config.toml into the project."""
+    try:
+        config_path, project_name = write_project_config(workspace, name, force)
+    except ConfigurationError as e:
+        print(f"Error: {e}")
+        raise typer.Exit(code=1) from e
+    print(f"Created {config_path.resolve()} with project name {project_name}.")
+    print("Edit the file, then run: agent-circus up")
 
 
 @app.command()
