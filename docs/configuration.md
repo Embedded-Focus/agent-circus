@@ -10,6 +10,14 @@ The two files merge key by key: tables merge recursively and the
 project value wins; arrays (for example `[[daemons]]` or
 `env_passthrough`) are replaced as a whole by the project value.
 
+`agent-circus init` writes a starter `.agent-circus/config.toml` in
+the project. Only `[project] name` is active. The other keys are
+commented-out samples. Pass `--force` to replace an existing file.
+
+``` shell
+agent-circus init
+```
+
 agent-circus applies its own `[msb]` table, plus the top-level tables
 `[project]`, `[image]`, `[agent]`, `[tracing]`, `[skills]`,
 `[[daemons]]`, `[hooks]`, `[env]`, `logging`, `env_passthrough`,

@@ -141,6 +141,10 @@ about 2 seconds. When the sandbox runs, `up` ends with this line:
 ```
 
 The project name `demo` comes from the name of the project directory.
+Run `uvx agent-circus init` to write `.agent-circus/config.toml`. The
+file fixes the project name and holds commented-out samples for other
+settings. The sandbox keeps its name when you rename the directory.
+
 Then start Pi, the default agent harness. A harness is the CLI tool
 that drives an agent.
 
