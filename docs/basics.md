@@ -35,13 +35,13 @@ msb commands use the internal sandbox name `agents-<project>`.
 
 ### Installing a Pre-release
 
-Pre-releases (for example `2.0.0rc5`) are on PyPI. `uv`, `pip`, and
+Pre-releases (for example `2.0.0rc6`) are on PyPI. `uv`, `pip`, and
 `pipx` do not install them unless you ask for the exact version, so a
 normal upgrade keeps you on the latest stable version:
 
 ``` shell
-uv tool install agent-circus==2.0.0rc5
-uvx agent-circus@2.0.0rc5 version
+uv tool install agent-circus==2.0.0rc6
+uvx agent-circus@2.0.0rc6 version
 ```
 
 ## How It Works
