@@ -263,13 +263,13 @@ ENV NODE_OPTIONS=--max-old-space-size=4096
 RUN --mount=type=cache,target=/root/.npm \
     npm install --global \
         --allow-scripts=@opencode/cli,@anthropic-ai/claude-code \
-        @opencode/cli@2.4.3 \
-        @anthropic-ai/claude-code@2.1.334 \
+        @opencode/cli@2.4.4 \
+        @anthropic-ai/claude-code@2.1.335 \
         @agentclientprotocol/claude-agent-acp@0.114.0 \
-        @openai/codex@0.172.0 \
-        @agentclientprotocol/codex-acp@2.12.1 \
-        @earendil-works/pi-coding-agent@1.7.0 pi-acp@0.0.35 \
-        skills@1.9.1 \
+        @openai/codex@0.173.0 \
+        @agentclientprotocol/codex-acp@2.13.0 \
+        @earendil-works/pi-coding-agent@1.8.0 pi-acp@0.0.35 \
+        skills@1.10.0 \
     && g=/usr/local/lib/node_modules \
     && rm -rf "$g"/@opencode/cli/node_modules/@opencode/cli-* \
     && opencode --version >/dev/null \
