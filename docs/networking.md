@@ -554,6 +554,326 @@ white text (pick Modus Operandi for a light theme with tuned ANSI
 colors); Solarized has a lower text contrast (about 4.1:1 in Solarized
 Light) by design.
 
+### Remote Access Through a Reverse Proxy
+
+The `agent-circus proxy` command has a `--public-url` option. The option
+names the address under which a reverse proxy on the same host serves
+the proxy. Example: `https://circus.example.ts.net`. The proxy then
+also answers to this host name for the dashboard and the shell. The
+option `--public-daemons` also publishes the daemon names
+`<daemon>.<sandbox>.<public host name>`. Use `--public-daemons` only
+with a reverse proxy that serves these names. That needs wildcard DNS
+and certificates. The proxy itself still listens on the loopback only.
+The reverse proxy on the same host does TLS and authenticates every
+request. agent-circus does no authentication.
+
+> **Warning:** Everyone who passes the reverse proxy can read all
+> sandbox logs and use every exposed daemon. With `--shell` and the
+> token, they can run commands in every running sandbox. Do not use a
+> reverse proxy without authentication. Do not turn on Tailscale
+> Funnel for this host name. Funnel makes the name public on the
+> internet.
+
+#### Dashboard and shell with tailscale serve
+
+Do these steps on the host that runs agent-circus:
+
+1. Turn on HTTPS certificates for your tailnet. Open the admin console
+   of Tailscale, go to the DNS page, and turn on "HTTPS
+   Certificates". Turn on MagicDNS too.
+2. Run `sudo tailscale set --operator=$USER` one time. After this,
+   `tailscale serve` needs no `sudo`.
+3. Print the public URL:
+
+   ```shell
+   echo "https://$(tailscale status --json | jq -r '.Self.DNSName' | sed 's/\.$//')"
+   ```
+
+   The command needs `jq`. It removes the trailing dot of the DNS
+   name, because `--public-url` does not accept a trailing dot.
+4. Start the proxy. Replace `<URL>` with the URL from step 3:
+
+   ```shell
+   agent-circus proxy --shell --public-url "<URL>"
+   ```
+
+5. Serve the proxy port:
+
+   ```shell
+   tailscale serve --bg 7700
+   ```
+
+6. Make sure that the setup works: `tailscale serve status`.
+
+If the browser shows "Secure Connection Failed", the tailnet has no
+HTTPS certificates yet. In that case, `tailscale cert <name>` reports
+"your Tailscale account does not support getting TLS certs". The first
+certificate can take a short time.
+
+`tailscale serve status` shows the current configuration. The command
+`tailscale serve --https=443 off` removes the entry for port 443.
+`tailscale serve reset` removes every entry.
+
+Enabling HTTPS certificates puts the machine name and the tailnet name
+into the public Certificate Transparency logs.
+
+`tailscale serve` gives a certificate for the machine name only.
+Daemon names need a wildcard name, so `--public-daemons` does not work
+with `tailscale serve` alone. Without `--public-daemons`, a remote
+browser sees no "open" link for daemons. The footer of the dashboard
+shows `public: <public URL>`. The access rules of the tailnet decide
+who can connect. For daemon names, use Caddy or Traefik (see the
+subsections "Caddy" and "Traefik" below). Or run a daemon on its own
+port (see the next subsection).
+
+#### Daemons on their own port with tailscale serve
+
+A daemon can also run on its own host port, and `tailscale serve` can
+publish that port alone. This section describes the tested recipe for
+the OpenCode web interface. The section "OpenCode Web Interface"
+explains the password handling.
+
+Put this into `.agent-circus/config.toml`:
+
+```toml
+[[daemons]]
+name = "opencode-web"
+command = ["opencode", "serve", "--hostname", "0.0.0.0", "--port", "4096"]
+port = 4096
+env_passthrough = ["OPENCODE_PASSWORD"]
+
+[[port_forwards]]
+container_port = 4096
+host_port = 4096
+```
+
+A new port forward needs a re-created sandbox. Run
+`agent-circus rm -f && agent-circus up`.
+
+Then publish the port:
+
+```shell
+tailscale serve --bg --https=8443 http://127.0.0.1:4096
+```
+
+Open `https://<machine>.<tailnet>.ts.net:8443/` and log in as user
+`opencode` with the password in `OPENCODE_PASSWORD`.
+
+Know these limits:
+
+- The traffic does not pass the agent-circus proxy. Its host and
+  origin checks do not apply. The port is reachable only in the
+  tailnet, and OpenCode asks for its own password. So the password
+  must be strong.
+- Each daemon needs its own host port and its own `tailscale serve`
+  entry. Two projects cannot use the same host port.
+- The dashboard shows no "open" link for this daemon. The forward
+  shows as `127.0.0.1:4096->4096/tcp` in the sandbox card.
+
+#### Certificates for daemon names
+
+A TLS wildcard name covers exactly one label. The name
+`*.circus.example.com` covers `agents-foo.circus.example.com`, but not
+`web.agents-foo.circus.example.com`. A daemon URL has two labels in
+front of the public host name. So each sandbox needs its own wildcard
+name: `*.agents-<project>.circus.example.com`.
+
+There are two ways to get the certificates.
+
+A private certificate authority (CA) issues the certificates. Examples
+are the internal CA of Caddy, or `mkcert`. No name leaves your
+network. Each device that opens the dashboard must trust the root
+certificate of the CA.
+
+A public CA issues the certificates through ACME, the protocol of
+Let's Encrypt. A wildcard name needs the DNS challenge. In the DNS
+challenge, the reverse proxy proves control of the domain with a DNS
+record. The host does not have to be reachable from the internet. The
+reverse proxy needs an API token of the DNS provider. Every name in a
+public certificate goes into the public Certificate Transparency
+logs. So each sandbox name, and with it each project name, becomes
+public.
+
+The public host name and the wildcard names must resolve to the
+Tailscale address of the host. Use a DNS record in your own domain, or
+the split DNS feature of Tailscale.
+
+Use a private CA. Use a public CA only if a device cannot trust a
+private root certificate and the project names are not secret.
+
+#### Caddy
+
+These examples are a starting point. Adapt the names, the addresses,
+and the authentication to your network.
+
+The private CA variant:
+
+```caddyfile
+circus.example.internal, *.agents-myproject.circus.example.internal {
+    bind 100.64.0.10
+    tls internal
+    reverse_proxy 127.0.0.1:7700
+}
+```
+
+- `100.64.0.10` is the Tailscale address of the host. `bind` keeps
+  Caddy off the other networks.
+- Add one `*.agents-<project>.circus.example.internal` name for each
+  sandbox with daemons.
+- `tls internal` makes Caddy issue the certificates from its own CA.
+  The root certificate is in
+  `~/.local/share/caddy/pki/authorities/local/root.crt` of the user
+  that runs Caddy. Install this file as a trusted root on each device.
+
+The public CA variant:
+
+```caddyfile
+circus.example.com, *.agents-myproject.circus.example.com {
+    bind 100.64.0.10
+    tls {
+        dns cloudflare {env.CLOUDFLARE_API_TOKEN}
+    }
+    reverse_proxy 127.0.0.1:7700
+}
+```
+
+- The `dns` line turns on the DNS challenge. The DNS provider module
+  (here `cloudflare`) is not in the standard Caddy program. Build
+  Caddy with the module of your DNS provider, for example with
+  `xcaddy build --with github.com/caddy-dns/cloudflare`.
+- Every name in the certificate goes into the public Certificate
+  Transparency logs. See "Certificates for daemon names".
+
+Then start the proxy with
+`agent-circus proxy --public-url https://circus.example.internal --public-daemons`
+(or `.com` for the public variant).
+
+#### Traefik
+
+These examples are a starting point. Adapt the names, the addresses,
+and the authentication to your network. The examples use Traefik v3
+and the file provider.
+
+The static configuration:
+
+```yaml
+# traefik.yml (static configuration)
+entryPoints:
+  websecure:
+    address: "100.64.0.10:443"
+providers:
+  file:
+    filename: /etc/traefik/dynamic.yml
+certificatesResolvers:
+  public:
+    acme:
+      email: admin@example.com
+      storage: /var/lib/traefik/acme.json
+      dnsChallenge:
+        provider: cloudflare
+```
+
+The dynamic configuration:
+
+```yaml
+# dynamic.yml (dynamic configuration)
+http:
+  routers:
+    circus:
+      rule: 'Host(`circus.example.com`) || HostRegexp(`^[a-z0-9-]+\.[a-z0-9-]+\.circus\.example\.com$`)'
+      entryPoints: [websecure]
+      service: circus
+      tls:
+        certResolver: public
+        domains:
+          - main: circus.example.com
+            sans:
+              - "*.agents-myproject.circus.example.com"
+  services:
+    circus:
+      loadBalancer:
+        servers:
+          - url: "http://127.0.0.1:7700"
+```
+
+- The entry point listens only on the Tailscale address `100.64.0.10`.
+- `certificatesResolvers.public` gets certificates from Let's Encrypt
+  through the DNS challenge. Traefik reads the API token of the DNS
+  provider from an environment variable, for Cloudflare
+  `CF_DNS_API_TOKEN`.
+- `domains` lists the names of the certificate. Add one
+  `*.agents-<project>.circus.example.com` name for each sandbox with
+  daemons.
+- The `rule` sends the public host name and all daemon names to the
+  agent-circus proxy.
+- Every name in the certificate goes into the public Certificate
+  Transparency logs. See "Certificates for daemon names".
+
+Traefik has no CA of its own. For a private CA, make a certificate
+with a private CA, for example with `mkcert`:
+
+```shell
+mkcert -cert-file circus.crt -key-file circus.key \
+  circus.example.internal '*.agents-myproject.circus.example.internal'
+```
+
+Then remove the `certificatesResolvers` block from the static
+configuration. In the dynamic configuration, remove `certResolver` and
+`domains` (keep `tls: {}`), use the `.internal` names in the `rule`,
+and add:
+
+```yaml
+tls:
+  certificates:
+    - certFile: /etc/traefik/certs/circus.crt
+      keyFile: /etc/traefik/certs/circus.key
+```
+
+`mkcert -CAROOT` prints the directory of the root certificate
+(`rootCA.pem`). Install this file as a trusted root on each device. Do
+not copy `rootCA-key.pem` to other devices. With this key, anyone can
+make certificates that the devices trust.
+
+Then start the proxy with
+`agent-circus proxy --public-url https://circus.example.com --public-daemons`
+(or the `.internal` names for the private CA variant).
+
+To add a login in front of agent-circus, use the `forward_auth`
+directive of Caddy or the `forwardAuth` middleware of Traefik with an
+authentication server, for example Authelia.
+
+#### Rules
+
+- The reverse proxy must keep the `Host` header. If it sends
+  `127.0.0.1:7700`, the dashboard and the shell still work, but daemon
+  URLs do not. Remote browsers then also get the `localhost` links of
+  the daemons, which do not work on their device.
+- The public URL has no path. `https://host/agent-circus/` does not
+  work.
+- The shell still needs the token. The proxy prints a URL with the
+  token as `Public dashboard: https://.../#token=...`.
+- Shell audit lines show the address of the reverse proxy, not the
+  address of the remote browser.
+- Dev servers with a strict host allow-list (for example Vite
+  `server.allowedHosts`) must allow the public daemon names.
+- Use `--public-daemons` only if the reverse proxy serves the daemon
+  names. Otherwise the proxy accepts names that nobody can reach, and
+  the dashboard shows links that do not work.
+- The proxy routes per connection. A reverse proxy keeps idle
+  connections to the proxy and reuses them for other host names. So
+  the proxy adds `Connection: close` to the first response on each
+  connection for a public daemon name. The reverse proxy must obey
+  this header. Caddy, Traefik, and `tailscale serve` obey it.
+- Daemon pages run code from the guest on subdomains of the public
+  host name. Such a page can set cookies for the public host name and
+  its subdomains. If the reverse proxy uses a login cookie, make sure
+  that a cookie from a daemon page cannot replace it. For example,
+  give the login server its own host name outside the public host
+  name.
+- There is no configuration key and no environment variable for
+  `--public-url`. Add the option to the `ExecStart` line of the
+  systemd service (see "Run as a systemd user service").
+
 ### Known limits
 
 - Routing happens per connection, not per request. After the first
@@ -561,8 +881,13 @@ Light) by design.
   makes WebSockets, SSE and streaming responses work). A client that
   reuses one keep-alive connection for a different host name stays on
   the first backend; browsers do not do this over plain HTTP/1.1.
-- HTTP/1.x only. No TLS and no HTTP/2 on the proxy port. Non-HTTP
-  protocols still need `[[port_forwards]]`.
+  Reverse proxies do this. For this reason, a response for a public
+  daemon name always closes its connection (see
+  [Remote Access Through a Reverse Proxy](#remote-access-through-a-reverse-proxy)).
+- HTTP/1.x only. No TLS and no HTTP/2 on the proxy port. For TLS, use a
+  reverse proxy (see
+  [Remote Access Through a Reverse Proxy](#remote-access-through-a-reverse-proxy)).
+  Non-HTTP protocols still need `[[port_forwards]]`.
 - The proxy is a foreground process. It does not auto-start; run it in a
   terminal, or wrap it in a
   [systemd user service](#run-as-a-systemd-user-service).
@@ -593,7 +918,10 @@ Light) by design.
   allow-lists may reject `*.localhost` names; Vite allows `.localhost`
   subdomains by default.
 - Every local process can reach every exposed daemon through the proxy.
-  This is the same exposure as loopback port forwards today.
+  This is the same exposure as loopback port forwards today. With
+  `--public-url`, every client that passes the reverse proxy can
+  reach them too (see
+  [Remote Access Through a Reverse Proxy](#remote-access-through-a-reverse-proxy)).
 
 ## Host Entries
 

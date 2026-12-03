@@ -33,6 +33,12 @@ from .browser_protocol import (
 from .dashboard_history import OVERVIEW_LIMIT, RETENTION_S
 from .exceptions import MsbCommandError
 from .proxy_stats import parse_request_line
+from .public_url import (
+    PublicUrl,
+    host_without_port,
+    is_public_host,
+    public_daemon_url,
+)
 from .webshell import ShellManager, origin_allowed
 from .websocket import (
     HandshakeError,
@@ -141,21 +147,6 @@ LOG_LINES_DEFAULT = 200
 LOG_LINES_MAX = 1000
 
 
-def _host_without_port(host: str) -> str:
-    """Return the host part of a Host header value.
-
-    Handles bracketed IPv6 (``[::1]:7700``), which a plain split at the
-    first colon would cut wrongly.
-
-    :param host: Host header value.
-    :returns: The host part, lowercased.
-    """
-    host = host.lower()
-    if host.startswith("["):
-        return host.partition("]")[0] + "]"
-    return host.split(":", 1)[0]
-
-
 def is_dashboard_host(host: str | None) -> bool:
     """Return whether *host* names the dashboard.
 
@@ -168,7 +159,7 @@ def is_dashboard_host(host: str | None) -> bool:
     """
     if host is None:
         return False
-    return _host_without_port(host) in _LOOPBACK_NAMES
+    return host_without_port(host) in _LOOPBACK_NAMES
 
 
 def http_response(
@@ -248,6 +239,37 @@ def _negotiate_subprotocol(head: bytes) -> tuple[str | None, bool]:
     return None, True
 
 
+def with_public_urls(views: list[dict], public_url: PublicUrl) -> list[dict]:
+    """Return copies of *views* with daemon URLs for remote browsers.
+
+    The collector caches its views and serves the same objects to
+    local browsers, so this function copies each changed dict and
+    never changes *views*.
+
+    :param views: Sandbox views from the collector.
+    :param public_url: The public URL of the proxy.
+    :returns: New views. Exposed daemons get their public URL, or
+        ``None`` when the reverse proxy does not serve daemon names
+        (the dashboard then shows no link). Daemons without a URL (not
+        exposed) keep ``None``.
+    """
+    result: list[dict] = []
+    for view in views:
+        daemons = [
+            {
+                **daemon,
+                "url": public_daemon_url(daemon["name"], view["name"], public_url)
+                if public_url.daemons
+                else None,
+            }
+            if daemon.get("url")
+            else daemon
+            for daemon in view.get("daemons", [])
+        ]
+        result.append({**view, "daemons": daemons})
+    return result
+
+
 class DashboardApp:
     """Answer dashboard requests on behalf of the proxy.
 
@@ -263,6 +285,7 @@ class DashboardApp:
         *,
         shells: ShellManager,
         clock: Callable[[], float] = time.time,
+        public_url: PublicUrl | None = None,
     ) -> None:
         """Store the collaborators and the proxy start time.
 
@@ -272,12 +295,14 @@ class DashboardApp:
         :param shells: The shell session manager (a manager without a
             token answers every shell request with close 4503).
         :param clock: Epoch-seconds callable (injected for tests).
+        :param public_url: The public URL of the proxy, if configured.
         """
         self.collector = collector
         self.tracker = tracker
         self.proxy_port = proxy_port
         self.shells = shells
         self.clock = clock
+        self.public_url = public_url
         self.started_at = clock()
         self._static: dict[str, bytes] = {}
         # Background collection task; owned by start()/close().
@@ -363,11 +388,17 @@ class DashboardApp:
             if file_name == "index.html":
                 csp = DASHBOARD_CSP
             elif file_name == "shell.html":
+                public_ws = (
+                    f" {self.public_url.websocket_origin}"
+                    if self.public_url is not None
+                    else ""
+                )
                 csp = (
                     "default-src 'self'; script-src 'self'; "
                     "style-src 'self' 'unsafe-inline'; img-src 'self' data:; "
                     f"connect-src 'self' ws://localhost:{self.proxy_port} "
-                    f"ws://127.0.0.1:{self.proxy_port} ws://[::1]:{self.proxy_port}; "
+                    f"ws://127.0.0.1:{self.proxy_port} ws://[::1]:{self.proxy_port}"
+                    f"{public_ws}; "
                     "frame-ancestors 'none'; base-uri 'none'; form-action 'none'"
                 )
             self._static[path] = http_response(
@@ -393,7 +424,7 @@ class DashboardApp:
         :param writer: Client-side stream writer.
         """
         origin = parse_headers(head).get("origin")
-        if not origin_allowed(origin, self.proxy_port):
+        if not origin_allowed(origin, self.proxy_port, self.public_url):
             writer.write(
                 http_response(
                     403,
@@ -485,6 +516,18 @@ class DashboardApp:
             refresh_error,
             metrics_error,
         ) = await self.collector.sandboxes()
+        url_pattern = f"http://<daemon>.<sandbox>.localhost:{self.proxy_port}/"
+        public_url = self.public_url
+        if public_url is not None and is_public_host(
+            parse_headers(head).get("host"), public_url
+        ):
+            # The browser came through the reverse proxy; links to
+            # localhost would point at the device of the browser.
+            views = with_public_urls(views, public_url)
+            if public_url.daemons:
+                url_pattern = (
+                    f"{public_url.scheme}://<daemon>.<sandbox>.{public_url.netloc}/"
+                )
         # Overview responses carry the newest OVERVIEW_LIMIT samples of
         # every retained sandbox; a scoped response carries the full
         # retained window of that sandbox only.
@@ -507,8 +550,9 @@ class DashboardApp:
                 "port": self.proxy_port,
                 "started_at": self.started_at,
                 "version": __version__,
-                "url_pattern": (
-                    f"http://<daemon>.<sandbox>.localhost:{self.proxy_port}/"
+                "url_pattern": url_pattern,
+                "public_url": (
+                    self.public_url.origin if self.public_url is not None else None
                 ),
                 "shell": {
                     "enabled": self.shells.enabled,

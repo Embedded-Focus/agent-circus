@@ -24,6 +24,7 @@ from agent_circus.proxy import (
     handle,
     parse_proxy_host,
 )
+from agent_circus.public_url import PublicUrl
 
 runner = CliRunner()
 
@@ -70,6 +71,40 @@ def test_parse_proxy_host_accepts_daemon_sandbox_localhost(host, expected):
 )
 def test_parse_proxy_host_rejects_foreign_domains(host):
     assert parse_proxy_host(host) is None
+
+
+PUBLIC = PublicUrl("https", "circus.example", None, daemons=True)
+
+
+@pytest.mark.parametrize(
+    ("host", "expected"),
+    [
+        ("web.agents-foo.circus.example", ("web", "agents-foo")),
+        ("Web.Agents-Foo.Circus.Example:443", ("web", "agents-foo")),
+        ("web.agents-foo.localhost:7700", ("web", "agents-foo")),
+    ],
+)
+def test_parse_proxy_host_accepts_public_daemon_hosts(host, expected):
+    assert parse_proxy_host(host, PUBLIC) == expected
+
+
+@pytest.mark.parametrize(
+    "host",
+    [
+        "circus.example",
+        "agents-foo.circus.example",
+        "a.web.agents-foo.circus.example",
+        "web.agents-foo.evilcircus.example",
+        "web.agents_foo.circus.example",
+        "web.agents-foo.circus.example.evil.com",
+    ],
+)
+def test_parse_proxy_host_rejects_other_public_names(host):
+    assert parse_proxy_host(host, PUBLIC) is None
+
+
+def test_parse_proxy_host_ignores_public_names_without_public_url():
+    assert parse_proxy_host("web.agents-foo.circus.example") is None
 
 
 class FakeInvoker:
@@ -174,7 +209,12 @@ async def _read_all(reader: asyncio.StreamReader) -> bytes:
     return b"".join(chunks)
 
 
-def _proxy_scenario(lookup: RouterLookup, host: str, tmp_path: Path):
+def _proxy_scenario(
+    lookup: RouterLookup,
+    host: str,
+    tmp_path: Path,
+    public_url: PublicUrl | None = None,
+):
     """Run a full proxy + guest-router + backend chain; return response bytes."""
 
     async def scenario():
@@ -217,7 +257,9 @@ def _proxy_scenario(lookup: RouterLookup, host: str, tmp_path: Path):
                 return effective
 
         proxy_server = await asyncio.start_server(
-            lambda r, w: handle(r, w, StubResolver()),  # type: ignore[arg-type]
+            lambda r, w: handle(  # type: ignore[arg-type]
+                r, w, StubResolver(), public_url=public_url
+            ),
             "127.0.0.1",
             0,
         )
@@ -245,6 +287,26 @@ def test_proxy_routes_through_router_to_daemon(tmp_path):
     )
     assert data.startswith(b"HTTP/1.1 200 OK")
     assert b"backend-ok" in data
+
+
+def test_proxy_routes_public_daemon_host_through_router(tmp_path):
+    data = _proxy_scenario(
+        RouterLookup("ok", ("127.0.0.1", 0)),
+        "web.agents-foo.circus.example",
+        tmp_path,
+        public_url=PUBLIC,
+    )
+    assert data.startswith(b"HTTP/1.1 200 OK")
+    assert b"backend-ok" in data
+
+
+def test_proxy_rejects_public_daemon_host_without_public_url(tmp_path):
+    data = _proxy_scenario(
+        RouterLookup("ok", ("127.0.0.1", 0)),
+        "web.agents-foo.circus.example",
+        tmp_path,
+    )
+    assert data.startswith(b"HTTP/1.1 421")
 
 
 def test_proxy_rejects_foreign_host_with_421(tmp_path):
@@ -373,3 +435,213 @@ class _FakeInvoker:
         from types import SimpleNamespace
 
         return SimpleNamespace(returncode=0, stdout="[]", stderr="")
+
+
+# ---- one response per connection on public daemon hosts --------------------
+
+from agent_circus.proxy import close_after_response, response_status
+
+
+@pytest.mark.parametrize(
+    ("head", "expected"),
+    [
+        (b"HTTP/1.1 200 OK\r\n\r\n", 200),
+        (b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n\r\n", 101),
+        (b"HTTP/1.0 404\r\n\r\n", 404),
+        (b"garbage\r\n\r\n", None),
+        (b"HTTP/1.1 abc OK\r\n\r\n", None),
+    ],
+)
+def test_response_status_reads_the_status_line(head, expected):
+    assert response_status(head) == expected
+
+
+def test_close_after_response_replaces_keep_alive_headers():
+    head = (
+        b"HTTP/1.1 200 OK\r\n"
+        b"Content-Length: 2\r\n"
+        b"connection: keep-alive\r\n"
+        b"Keep-Alive: timeout=5\r\n"
+        b"X-Test: 1\r\n\r\n"
+    )
+    assert close_after_response(head) == (
+        b"HTTP/1.1 200 OK\r\n"
+        b"Content-Length: 2\r\n"
+        b"X-Test: 1\r\n"
+        b"Connection: close\r\n\r\n"
+    )
+
+
+def _keep_alive_scenario(
+    host: str, requests: list[bytes], responses: list[bytes]
+) -> tuple[list[bytes], list[bytes]]:
+    """Send *requests* on one client connection through the proxy.
+
+    A keep-alive daemon answers each request head with the next entry
+    of *responses* (a request with ``Content-Length`` is read with its
+    body first).
+
+    :returns: ``(heads the daemon received, raw data the client
+        received after each request)``.
+    """
+    seen: list[bytes] = []
+
+    async def scenario():
+        async def daemon(reader, writer):
+            for response in responses:
+                try:
+                    head = await reader.readuntil(b"\r\n\r\n")
+                except (asyncio.IncompleteReadError, ConnectionError):
+                    break
+                seen.append(head)
+                for line in head.split(b"\r\n"):
+                    name, _, value = line.partition(b":")
+                    if name.strip().lower() == b"content-length":
+                        await reader.readexactly(int(value))
+                writer.write(response)
+                await writer.drain()
+            writer.close()
+
+        daemon_server = await asyncio.start_server(daemon, "127.0.0.1", 0)
+        daemon_port = daemon_server.sockets[0].getsockname()[1]
+
+        class StubResolver:
+            async def resolve(self, sandbox: str) -> RouterLookup:
+                return RouterLookup("ok", ("127.0.0.1", daemon_port))
+
+        proxy_server = await asyncio.start_server(
+            lambda r, w: handle(  # type: ignore[arg-type]
+                r, w, StubResolver(), public_url=PUBLIC
+            ),
+            "127.0.0.1",
+            0,
+        )
+        proxy_port = proxy_server.sockets[0].getsockname()[1]
+        received: list[bytes] = []
+        try:
+            cr, cw = await asyncio.open_connection("127.0.0.1", proxy_port)
+            for request in requests:
+                cw.write(request.replace(b"{host}", host.encode()))
+                await cw.drain()
+                received.append(await _read_all(cr))
+            cw.close()
+            return seen, received
+        finally:
+            for server in (daemon_server, proxy_server):
+                server.close()
+                await server.wait_closed()
+
+    return asyncio.run(scenario())
+
+
+_OK = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: keep-alive\r\n\r\nok"
+
+
+def test_public_daemon_response_tells_the_client_to_close():
+    seen, received = _keep_alive_scenario(
+        "web.agents-foo.circus.example",
+        [b"GET / HTTP/1.1\r\nHost: {host}\r\n\r\n"],
+        [_OK],
+    )
+    # A reverse proxy closes the connection after this response, so it
+    # cannot reuse the connection for a request to another host.
+    assert received[0].startswith(b"HTTP/1.1 200 OK\r\n")
+    assert b"\r\nConnection: close\r\n" in received[0]
+    assert b"keep-alive" not in received[0]
+    assert received[0].endswith(b"\r\n\r\nok")
+    assert len(seen) == 1
+
+
+def test_localhost_daemon_connection_keeps_keep_alive():
+    seen, received = _keep_alive_scenario(
+        "web.agents-foo.localhost:7700",
+        [
+            b"GET / HTTP/1.1\r\nHost: {host}\r\n\r\n",
+            b"GET /two HTTP/1.1\r\nHost: {host}\r\n\r\n",
+        ],
+        [_OK, _OK],
+    )
+    assert received[0] == _OK
+    assert len(seen) == 2
+
+
+def test_public_daemon_post_body_reaches_the_daemon():
+    seen, received = _keep_alive_scenario(
+        "web.agents-foo.circus.example",
+        [b"POST / HTTP/1.1\r\nHost: {host}\r\nContent-Length: 5\r\n\r\nhello"],
+        [_OK],
+    )
+    assert received[0].startswith(b"HTTP/1.1 200 OK\r\n")
+    assert len(seen) == 1
+
+
+def test_public_daemon_interim_and_upgrade_responses_pass_unchanged():
+    upgrade = (
+        b"HTTP/1.1 101 Switching Protocols\r\n"
+        b"Upgrade: websocket\r\nConnection: Upgrade\r\n\r\n"
+    )
+    _seen, received = _keep_alive_scenario(
+        "web.agents-foo.circus.example",
+        [b"GET /ws HTTP/1.1\r\nHost: {host}\r\nUpgrade: websocket\r\n\r\n"],
+        [b"HTTP/1.1 103 Early Hints\r\nLink: </a.css>\r\n\r\n" + upgrade],
+    )
+    assert received[0] == (
+        b"HTTP/1.1 103 Early Hints\r\nLink: </a.css>\r\n\r\n" + upgrade
+    )
+
+
+def test_public_daemon_interim_response_then_final_gets_close():
+    _seen, received = _keep_alive_scenario(
+        "web.agents-foo.circus.example",
+        [b"GET / HTTP/1.1\r\nHost: {host}\r\n\r\n"],
+        [b"HTTP/1.1 100 Continue\r\n\r\n" + _OK],
+    )
+    assert received[0].startswith(b"HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\n")
+    assert b"\r\nConnection: close\r\n" in received[0]
+
+
+def test_public_daemon_without_response_closes_the_client_connection():
+    async def scenario():
+        async def daemon(reader, writer):
+            await reader.readuntil(b"\r\n\r\n")
+            writer.close()
+
+        daemon_server = await asyncio.start_server(daemon, "127.0.0.1", 0)
+        daemon_port = daemon_server.sockets[0].getsockname()[1]
+
+        class StubResolver:
+            async def resolve(self, sandbox: str) -> RouterLookup:
+                return RouterLookup("ok", ("127.0.0.1", daemon_port))
+
+        proxy_server = await asyncio.start_server(
+            lambda r, w: handle(  # type: ignore[arg-type]
+                r, w, StubResolver(), public_url=PUBLIC
+            ),
+            "127.0.0.1",
+            0,
+        )
+        proxy_port = proxy_server.sockets[0].getsockname()[1]
+        cr, cw = await asyncio.open_connection("127.0.0.1", proxy_port)
+        try:
+            cw.write(b"GET / HTTP/1.1\r\nHost: web.agents-foo.circus.example\r\n\r\n")
+            await cw.drain()
+            # The client gets EOF instead of waiting for a response that
+            # never comes.
+            return await asyncio.wait_for(cr.read(), 2)
+        finally:
+            cw.close()
+            for server in (daemon_server, proxy_server):
+                server.close()
+                await server.wait_closed()
+
+    assert asyncio.run(scenario()) == b""
+
+
+def test_proxy_rejects_public_daemon_host_without_public_daemons(tmp_path):
+    data = _proxy_scenario(
+        RouterLookup("ok", ("127.0.0.1", 0)),
+        "web.agents-foo.circus.example",
+        tmp_path,
+        public_url=PublicUrl("https", "circus.example", None),
+    )
+    assert data.startswith(b"HTTP/1.1 421")

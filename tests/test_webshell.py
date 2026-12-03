@@ -15,6 +15,7 @@ from agent_circus.browser_protocol import BROWSER_PROTOCOL_VERSION
 from agent_circus.config import ConfigurationError, parse_config
 from agent_circus.envs import merged_env
 from agent_circus.exec_ import build_exec_args
+from agent_circus.public_url import PublicUrl
 from agent_circus.webshell import (
     SHELL_SCRIPT,
     TERMINAL_ENV,
@@ -385,6 +386,25 @@ def test_read_shell_token_none_when_unsafe(tmp_path):
 )
 def test_origin_allowed_matrix(origin, allowed):
     assert origin_allowed(origin, 7700) is allowed
+
+
+@pytest.mark.parametrize(
+    ("origin", "allowed"),
+    [
+        ("https://circus.example", True),
+        ("HTTPS://Circus.Example", True),
+        ("http://localhost:7700", True),
+        ("http://circus.example", False),
+        ("https://circus.example:8443", False),
+        ("https://web.agents-foo.circus.example", False),
+        ("https://evilcircus.example", False),
+        ("null", False),
+        (None, False),
+    ],
+)
+def test_origin_allowed_accepts_exactly_the_public_origin(origin, allowed):
+    public = PublicUrl("https", "circus.example", None)
+    assert origin_allowed(origin, 7700, public) is allowed
 
 
 # ---- ShellManager over a real WebSocket ------------------------------------
