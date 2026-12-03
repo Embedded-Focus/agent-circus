@@ -589,8 +589,8 @@ Do these steps on the host that runs agent-circus:
    echo "https://$(tailscale status --json | jq -r '.Self.DNSName' | sed 's/\.$//')"
    ```
 
-   The command removes the trailing dot of the DNS name.
-   `--public-url` does not accept a trailing dot.
+   The command needs `jq`. It removes the trailing dot of the DNS
+   name, because `--public-url` does not accept a trailing dot.
 4. Start the proxy. Replace `<URL>` with the URL from step 3:
 
    ```shell
@@ -622,8 +622,9 @@ Daemon names need a wildcard name, so `--public-daemons` does not work
 with `tailscale serve` alone. Without `--public-daemons`, a remote
 browser sees no "open" link for daemons. The footer of the dashboard
 shows `public: <public URL>`. The access rules of the tailnet decide
-who can connect. For daemon names, use Caddy or Traefik (see the next
-subsections), or run a daemon on its own port (see the next section).
+who can connect. For daemon names, use Caddy or Traefik (see the
+subsections "Caddy" and "Traefik" below). Or run a daemon on its own
+port (see the next subsection).
 
 #### Daemons on their own port with tailscale serve
 
@@ -833,19 +834,20 @@ tls:
 not copy `rootCA-key.pem` to other devices. With this key, anyone can
 make certificates that the devices trust.
 
-To add a login in front of agent-circus, use the `forward_auth`
-directive of Caddy or the `forwardAuth` middleware of Traefik with an
-authentication server, for example Authelia.
-
 Then start the proxy with
 `agent-circus proxy --public-url https://circus.example.com --public-daemons`
 (or the `.internal` names for the private CA variant).
+
+To add a login in front of agent-circus, use the `forward_auth`
+directive of Caddy or the `forwardAuth` middleware of Traefik with an
+authentication server, for example Authelia.
 
 #### Rules
 
 - The reverse proxy must keep the `Host` header. If it sends
   `127.0.0.1:7700`, the dashboard and the shell still work, but daemon
-  URLs do not.
+  URLs do not. Remote browsers then also get the `localhost` links of
+  the daemons, which do not work on their device.
 - The public URL has no path. `https://host/agent-circus/` does not
   work.
 - The shell still needs the token. The proxy prints a URL with the
