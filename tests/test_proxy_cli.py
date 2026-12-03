@@ -174,14 +174,13 @@ def test_proxy_with_public_url_prints_it_and_passes_it_on(
     )
     assert result.exit_code == 0, result.output
     assert "Public dashboard: https://circus.example.ts.net/" in result.output
-    assert (
-        "Public URL pattern: https://<daemon>.<sandbox>.circus.example.ts.net/"
-        in result.output
-    )
+    assert "Public daemon URLs: off" in result.output
+    assert "Public URL pattern" not in result.output
     assert "must authenticate every request" in result.output
     public = captured["public_url"]
     assert public is not None
     assert public.hostname == "circus.example.ts.net"
+    assert public.daemons is False
     assert captured["dashboard"].public_url == public
 
 
@@ -225,3 +224,35 @@ def test_proxy_without_public_url_passes_none(tmp_path, fake_proxy, monkeypatch)
     assert result.exit_code == 0, result.output
     assert captured["public_url"] is None
     assert "Public" not in result.output
+
+
+def test_proxy_with_public_daemons_prints_the_public_pattern(
+    tmp_path, fake_proxy, monkeypatch
+):
+    captured, _tmp = fake_proxy
+    monkeypatch.setattr(cli_module.asyncio, "run", lambda coro: _drain(coro, captured))
+    result = runner.invoke(
+        app,
+        [
+            "proxy",
+            "--public-url",
+            "https://circus.example.com",
+            "--public-daemons",
+            "-w",
+            str(tmp_path),
+        ],
+    )
+    assert result.exit_code == 0, result.output
+    assert (
+        "Public URL pattern: https://<daemon>.<sandbox>.circus.example.com/"
+        in result.output
+    )
+    assert "Public daemon URLs: off" not in result.output
+    assert captured["public_url"].daemons is True
+    assert captured["dashboard"].public_url.daemons is True
+
+
+def test_proxy_rejects_public_daemons_without_public_url(tmp_path, fake_proxy):
+    result = runner.invoke(app, ["proxy", "--public-daemons", "-w", str(tmp_path)])
+    assert result.exit_code == 1
+    assert "--public-daemons needs --public-url" in result.output

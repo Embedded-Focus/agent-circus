@@ -240,7 +240,7 @@ def _negotiate_subprotocol(head: bytes) -> tuple[str | None, bool]:
 
 
 def with_public_urls(views: list[dict], public_url: PublicUrl) -> list[dict]:
-    """Return copies of *views* whose daemon URLs use the public URL.
+    """Return copies of *views* with daemon URLs for remote browsers.
 
     The collector caches its views and serves the same objects to
     local browsers, so this function copies each changed dict and
@@ -248,15 +248,19 @@ def with_public_urls(views: list[dict], public_url: PublicUrl) -> list[dict]:
 
     :param views: Sandbox views from the collector.
     :param public_url: The public URL of the proxy.
-    :returns: New views. Daemons without a URL (not exposed) keep
-        ``None``.
+    :returns: New views. Exposed daemons get their public URL, or
+        ``None`` when the reverse proxy does not serve daemon names
+        (the dashboard then shows no link). Daemons without a URL (not
+        exposed) keep ``None``.
     """
     result: list[dict] = []
     for view in views:
         daemons = [
             {
                 **daemon,
-                "url": public_daemon_url(daemon["name"], view["name"], public_url),
+                "url": public_daemon_url(daemon["name"], view["name"], public_url)
+                if public_url.daemons
+                else None,
             }
             if daemon.get("url")
             else daemon
@@ -520,9 +524,10 @@ class DashboardApp:
             # The browser came through the reverse proxy; links to
             # localhost would point at the device of the browser.
             views = with_public_urls(views, public_url)
-            url_pattern = (
-                f"{public_url.scheme}://<daemon>.<sandbox>.{public_url.netloc}/"
-            )
+            if public_url.daemons:
+                url_pattern = (
+                    f"{public_url.scheme}://<daemon>.<sandbox>.{public_url.netloc}/"
+                )
         # Overview responses carry the newest OVERVIEW_LIMIT samples of
         # every retained sandbox; a scoped response carries the full
         # retained window of that sandbox only.
@@ -546,6 +551,9 @@ class DashboardApp:
                 "started_at": self.started_at,
                 "version": __version__,
                 "url_pattern": url_pattern,
+                "public_url": (
+                    self.public_url.origin if self.public_url is not None else None
+                ),
                 "shell": {
                     "enabled": self.shells.enabled,
                     "sessions": self.shells.sessions(),

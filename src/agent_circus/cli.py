@@ -4990,13 +4990,27 @@ def proxy(
             ),
         ),
     ] = None,
+    public_daemons: Annotated[
+        bool,
+        typer.Option(
+            "--public-daemons",
+            help=(
+                "Also serve daemons at <daemon>.<sandbox>.<public host>. "
+                "Needs --public-url and a reverse proxy with wildcard names."
+            ),
+        ),
+    ] = False,
 ) -> None:
     """Serve all exposed daemons of all sandboxes on one local port."""
     _config, invoker = _resolve_invoker(workspace)
     try:
         resolved_port = resolve_proxy_port(port)
+        if public_daemons and public_url is None:
+            raise ConfigurationError("--public-daemons needs --public-url")
         public: PublicUrl | None = (
-            parse_public_url(public_url) if public_url is not None else None
+            parse_public_url(public_url, daemons=public_daemons)
+            if public_url is not None
+            else None
         )
     except ConfigurationError as e:
         typer.echo(f"Error: {e}", err=True)
@@ -5008,10 +5022,13 @@ def proxy(
     typer.echo(
         f"URL pattern: http://<daemon>.<sandbox>.{PROXY_DOMAIN}:{resolved_port}/"
     )
-    if public is not None:
+    if public is not None and public.daemons:
         typer.echo(
             f"Public URL pattern: {public.scheme}://<daemon>.<sandbox>.{public.netloc}/"
         )
+    elif public is not None:
+        typer.echo("Public daemon URLs: off (start with --public-daemons to enable)")
+    if public is not None:
         typer.echo(
             "Warning: agent-circus does not authenticate requests. The "
             f"reverse proxy for {public.origin} must authenticate every "

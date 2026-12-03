@@ -8,6 +8,7 @@
     "started_at": 1763379000.0,
     "version": "0.1.0",
     "url_pattern": "http://<daemon>.<sandbox>.localhost:7700/",
+    "public_url": null,
     "shell": {
       "enabled": true,
       "sessions": []

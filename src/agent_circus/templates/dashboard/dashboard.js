@@ -1259,7 +1259,11 @@
     el("footer").replaceChildren(
       make("span", "mono", data.proxy.url_pattern),
       make("span", null, "v" + data.proxy.version),
-      make("span", null, "local only")
+      make(
+        "span",
+        null,
+        data.proxy.public_url ? "public: " + data.proxy.public_url : "local only"
+      )
     );
     el("proxy-label").textContent = "proxy :" + data.proxy.port;
   }

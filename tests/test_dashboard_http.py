@@ -1316,8 +1316,11 @@ def _api_get_on(path: str, host: str) -> bytes:
     return _api_get(path).replace(b"Host: localhost", f"Host: {host}".encode())
 
 
+PUBLIC_DAEMONS = PublicUrl("https", "circus.example", None, daemons=True)
+
+
 def test_api_state_on_public_host_returns_public_daemon_urls():
-    app = _app(FakeCollector(_view_with_daemon()), public_url=PUBLIC)
+    app = _app(FakeCollector(_view_with_daemon()), public_url=PUBLIC_DAEMONS)
     response = _respond(_api_get_on("/api/state", "circus.example"), app)
     body = json.loads(response.split(b"\r\n\r\n", 1)[1])
     daemons = body["sandboxes"][0]["daemons"]
@@ -1393,3 +1396,31 @@ def test_public_host_is_rejected_without_public_url():
     )
     data = _raw_exchange(b"GET /healthz HTTP/1.1\r\nHost: circus.example\r\n\r\n", app)
     assert data.startswith(b"HTTP/1.1 421")
+
+
+def test_api_state_on_public_host_hides_daemon_urls_without_public_daemons():
+    collector = FakeCollector(_view_with_daemon())
+    app = _app(collector, public_url=PUBLIC)
+    response = _respond(_api_get_on("/api/state", "circus.example"), app)
+    body = json.loads(response.split(b"\r\n\r\n", 1)[1])
+    daemons = body["sandboxes"][0]["daemons"]
+    # No link: the reverse proxy does not serve daemon names.
+    assert daemons[0]["url"] is None
+    assert daemons[0]["exposed"] is True
+    assert collector.view["daemons"][0]["url"] == (
+        "http://web.agents-foo.localhost:7700/"
+    )
+    assert body["proxy"]["url_pattern"] == ("http://<daemon>.<sandbox>.localhost:7700/")
+
+
+def test_api_state_reports_the_public_url():
+    app = _app(public_url=PUBLIC)
+    response = _respond(_api_get("/api/state"), app)
+    body = json.loads(response.split(b"\r\n\r\n", 1)[1])
+    assert body["proxy"]["public_url"] == "https://circus.example"
+
+
+def test_api_state_reports_no_public_url_by_default():
+    response = _respond(_api_get("/api/state"))
+    body = json.loads(response.split(b"\r\n\r\n", 1)[1])
+    assert body["proxy"]["public_url"] is None

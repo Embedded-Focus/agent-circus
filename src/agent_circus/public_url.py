@@ -37,11 +37,15 @@ class PublicUrl:
     :ivar hostname: Lowercase DNS host name without port.
     :ivar port: Explicit port, or ``None`` for the default port of the
         scheme.
+    :ivar daemons: Whether the reverse proxy also serves the daemon
+        names ``<daemon>.<sandbox>.<hostname>`` (``--public-daemons``).
+        Only a reverse proxy with wildcard names and certificates can.
     """
 
     scheme: str
     hostname: str
     port: int | None = None
+    daemons: bool = False
 
     @property
     def netloc(self) -> str:
@@ -69,10 +73,12 @@ class PublicUrl:
         return f"{ws_scheme}://{self.netloc}"
 
 
-def parse_public_url(raw: str) -> PublicUrl:
+def parse_public_url(raw: str, *, daemons: bool = False) -> PublicUrl:
     """Parse and validate the value of ``--public-url``.
 
     :param raw: URL such as ``https://circus.example.ts.net``.
+    :param daemons: Whether the reverse proxy also serves the daemon
+        names below the host name (``--public-daemons``).
     :returns: The validated public URL. A default port (443 for
         ``https``, 80 for ``http``) is dropped, so
         :attr:`PublicUrl.origin` matches the ``Origin`` header that
@@ -117,7 +123,7 @@ def parse_public_url(raw: str) -> PublicUrl:
         raise ConfigurationError(f"--public-url has an invalid port: {raw!r}")
     if port == _DEFAULT_PORTS[scheme]:
         port = None
-    return PublicUrl(scheme=scheme, hostname=hostname, port=port)
+    return PublicUrl(scheme=scheme, hostname=hostname, port=port, daemons=daemons)
 
 
 def host_without_port(host: str) -> str:
@@ -164,9 +170,10 @@ def split_public_daemon_host(
     :param public_url: The public URL, or ``None`` when not configured.
     :returns: For example ``web.agents-foo`` for
         ``web.agents-foo.circus.example:443``; ``None`` when *host* is
-        not below the public host name.
+        not below the public host name, or when the public URL does not
+        serve daemons (:attr:`PublicUrl.daemons`).
     """
-    if host is None or public_url is None:
+    if host is None or public_url is None or not public_url.daemons:
         return None
     name = host_without_port(host)
     suffix = "." + public_url.hostname

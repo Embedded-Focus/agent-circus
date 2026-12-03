@@ -73,7 +73,7 @@ def test_parse_proxy_host_rejects_foreign_domains(host):
     assert parse_proxy_host(host) is None
 
 
-PUBLIC = PublicUrl("https", "circus.example", None)
+PUBLIC = PublicUrl("https", "circus.example", None, daemons=True)
 
 
 @pytest.mark.parametrize(
@@ -635,3 +635,13 @@ def test_public_daemon_without_response_closes_the_client_connection():
                 await server.wait_closed()
 
     assert asyncio.run(scenario()) == b""
+
+
+def test_proxy_rejects_public_daemon_host_without_public_daemons(tmp_path):
+    data = _proxy_scenario(
+        RouterLookup("ok", ("127.0.0.1", 0)),
+        "web.agents-foo.circus.example",
+        tmp_path,
+        public_url=PublicUrl("https", "circus.example", None),
+    )
+    assert data.startswith(b"HTTP/1.1 421")

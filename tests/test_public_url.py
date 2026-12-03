@@ -87,7 +87,7 @@ def test_parse_public_url_rejects_invalid_values(raw):
         parse_public_url(raw)
 
 
-PUBLIC = PublicUrl("https", "circus.example", None)
+PUBLIC = PublicUrl("https", "circus.example", None, daemons=True)
 
 
 @pytest.mark.parametrize(
@@ -136,3 +136,18 @@ def test_public_daemon_url_keeps_scheme_and_port():
         public_daemon_url("web", "agents-foo", public)
         == "https://web.agents-foo.circus.example:8443/"
     )
+
+
+def test_parse_public_url_sets_daemons_only_when_asked():
+    assert parse_public_url("https://circus.example").daemons is False
+    assert parse_public_url("https://circus.example", daemons=True).daemons is True
+
+
+def test_split_public_daemon_host_is_none_without_public_daemons():
+    public = PublicUrl("https", "circus.example", None)
+    assert split_public_daemon_host("web.agents-foo.circus.example", public) is None
+
+
+def test_is_public_host_does_not_need_public_daemons():
+    public = PublicUrl("https", "circus.example", None)
+    assert is_public_host("circus.example", public) is True
