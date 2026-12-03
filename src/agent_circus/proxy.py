@@ -73,12 +73,14 @@ HEAD_TIMEOUT_S = 10.0
 #: Copy buffer size for the byte splice.
 CHUNK = 64 * 1024
 
-#: Strict ``<daemon>.<sandbox>.localhost[:port]`` grammar. The check is
-#: the DNS rebinding guard: a foreign domain that resolves to 127.0.0.1
-#: still sends its own name in Host and is rejected here.
+#: ``<daemon>.<sandbox>`` labels, shared by the localhost and the
+#: public host name grammar.
 _DAEMON_SANDBOX = (
     r"(?P<daemon>[a-z0-9][a-z0-9-]{0,39})\.(?P<sandbox>[a-z0-9][a-z0-9-]*)"
 )
+#: Strict ``<daemon>.<sandbox>.localhost[:port]`` grammar. The check is
+#: the DNS rebinding guard: a foreign domain that resolves to 127.0.0.1
+#: still sends its own name in Host and is rejected here.
 _PROXY_HOST = re.compile(
     "^" + _DAEMON_SANDBOX + r"\.localhost(?::\d{1,5})?$",
     re.IGNORECASE,
