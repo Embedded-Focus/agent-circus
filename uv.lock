@@ -10,7 +10,6 @@ dependencies = [
     { name = "importlib-resources", marker = "python_full_version < '3.12'" },
     { name = "microsandbox" },
     { name = "packaging" },
-    { name = "pygithub" },
     { name = "tomli-w" },
     { name = "typer" },
 ]
@@ -20,6 +19,7 @@ dev = [
     { name = "hatchling" },
     { name = "importlib-resources" },
     { name = "pre-commit" },
+    { name = "pygithub" },
     { name = "pytest" },
     { name = "ruff" },
     { name = "ty" },
@@ -31,7 +31,6 @@ requires-dist = [
     { name = "importlib-resources", marker = "python_full_version < '3.12'", specifier = ">=5.10" },
     { name = "microsandbox", specifier = ">=0.7.8" },
     { name = "packaging", specifier = ">=24.0" },
-    { name = "pygithub", specifier = ">=2.9.1" },
     { name = "tomli-w", specifier = ">=1.2.0" },
     { name = "typer", specifier = ">=0.29.2" },
 ]
@@ -41,6 +40,7 @@ dev = [
     { name = "hatchling", specifier = ">=1.28.0" },
     { name = "importlib-resources", specifier = ">=5.10" },
     { name = "pre-commit", specifier = ">=4.5.1" },
+    { name = "pygithub", specifier = ">=2.9.1" },
     { name = "pytest", specifier = ">=9.0" },
     { name = "ruff", specifier = ">=0.17.6" },
     { name = "ty", specifier = ">=0.0.108" },

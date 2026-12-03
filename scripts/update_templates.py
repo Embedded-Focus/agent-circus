@@ -7,14 +7,13 @@ components (npm itself, the OpenCode CLI) are resolved from the npm registry;
 container image pins are resolved through the registry API, so a new tag is
 always accompanied by its fresh multi-arch manifest-list digest.
 
-Installed as its own console script (``agent-circus-update-templates``),
-separate from the ``agent-circus`` CLI, since it edits the Dockerfile
-*source* rather than acting on a deployed workspace.
+A maintainer script, not part of the wheel: it edits the Dockerfile
+*source* in a repository checkout, so users never need it. Run it from
+the repository root with ``uv run python scripts/update_templates.py``
+(or ``make update-templates-dryrun`` / ``make update-templates``).
 
-Shortcomings: the Dockerfile is derived from this module's own file
-location, so it only resolves to the real template source when run against
-an editable/source checkout (e.g. via ``uv run``). Running it from an
-installed wheel would edit the installed copy, not the repository. The node
+Shortcomings: the Dockerfile path is derived from this script's location
+in the checkout (``scripts/`` next to ``src/``). The node
 base image in the msb-agents Dockerfile is digest-refreshed in place; its
 major tag (26-slim) is never bumped automatically. s6-overlay is tracked as
 four pins (release tag plus one sha256 per release asset); if the tag moves
@@ -39,7 +38,11 @@ from github import Auth, Github
 from github.GithubException import GithubException
 
 MSB_AGENTS_DOCKERFILE = (
-    Path(__file__).resolve().parent / "templates" / "Dockerfile.msb-agents"
+    Path(__file__).resolve().parent.parent
+    / "src"
+    / "agent_circus"
+    / "templates"
+    / "Dockerfile.msb-agents"
 )
 
 
@@ -580,7 +583,7 @@ def main(
 
 
 def run() -> None:
-    """Entry point for the ``agent-circus-update-templates`` console script."""
+    """Run the updater as a script."""
     typer.run(main)
 
 

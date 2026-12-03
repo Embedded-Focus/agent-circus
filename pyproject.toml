@@ -35,7 +35,6 @@ dependencies = [
     "importlib-resources>=5.10; python_version < '3.12'",
     "microsandbox>=0.7.8",
     "packaging>=24.0",
-    "pygithub>=2.9.1",
     "tomli-w>=1.2.0",
     "typer>=0.29.2",
 ]
@@ -47,7 +46,6 @@ Issues = "https://github.com/Embedded-Focus/agent-circus/issues"
 
 [project.scripts]
 agent-circus = "agent_circus.cli:run_cli"
-agent-circus-update-templates = "agent_circus.update_versions:run"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/agent_circus"]
@@ -70,6 +68,8 @@ dev = [
     # Type-check the Python 3.11 import branch even in newer development environments.
     "importlib-resources>=5.10",
     "pre-commit>=4.5.1",
+    # Used only by the maintainer script scripts/update_templates.py.
+    "pygithub>=2.9.1",
     "pytest>=9.0",
     "ruff>=0.17.6",
     "ty>=0.0.108",
@@ -78,6 +78,8 @@ dev = [
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+# Lets the tests import the maintainer scripts in scripts/.
+pythonpath = ["scripts"]
 python_files = ["test_*.py"]
 python_functions = ["test_*"]
 
@@ -87,6 +89,8 @@ extend-exclude = ["tasks"]
 
 [tool.ty.environment]
 python-version = "3.11"
+# The tests import the maintainer scripts in scripts/.
+extra-paths = ["scripts"]
 
 # tasks/ holds local helper scripts, not project code. It imports
 # packages (playwright) that are not project dependencies.

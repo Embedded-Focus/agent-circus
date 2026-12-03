@@ -30,10 +30,10 @@ pre-commit: ## Run pre-commit hooks on all tracked files
 	uv run pre-commit run --all-files
 
 update-templates-dryrun: ## Print current vs. latest pinned versions in the msb-agents template
-	uv run agent-circus-update-templates
+	uv run python scripts/update_templates.py
 
 update-templates: ## Write latest pinned versions into the msb-agents template
-	uv run agent-circus-update-templates --apply
+	uv run python scripts/update_templates.py --apply
 
 sops-edit: ## Edit a SOPS-encrypted file
 	sops edit $(DOTENV)

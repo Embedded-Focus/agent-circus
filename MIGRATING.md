@@ -152,8 +152,9 @@ for them and ignores them.
 - `config`: managed a key/value config store. 2.x reads plain
   `config.toml` files.
 - `deps`: pinned and updated container dependency snapshots. 2.x pins
-  the agent harness versions in the image; update them with
-  `agent-circus-update-templates` when you rebuild the image.
+  the agent harness versions in the image. A new agent-circus release
+  brings new versions. To use them, rebuild the image with
+  `agent-circus build --force`.
 
 ## Staying on 1.x
 

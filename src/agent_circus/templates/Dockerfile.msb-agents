@@ -222,7 +222,7 @@ ENV NODE_OPTIONS=--max-old-space-size=4096
 # Exact versions; npm enforces registry integrity hashes on install.
 # claude-code and @opencode/cli run install scripts and are allow-listed
 # explicitly (npm blocks lifecycle scripts otherwise). Versions are kept in
-# sync with the agent-circus template via agent-circus-update-templates.
+# sync with the agent-circus template via scripts/update_templates.py.
 #
 # The npm download cache (/root/.npm) lives in a build cache mount, so it
 # never ends up in the image (it held more than 1.2 GB of tarballs).

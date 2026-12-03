@@ -18,8 +18,9 @@ The repository ships one Python distribution (`agent-circus`, see
 |---|---|---|
 | `agent-circus` | One microVM per workspace, all harnesses inside | microsandbox (`msb` CLI, bundled in the `microsandbox` wheel) |
 
-A second entry point, `agent-circus-update-templates`, refreshes pinned
-tool versions in the bundled msb-agents Dockerfile.
+The maintainer script `scripts/update_templates.py` refreshes pinned
+tool versions in the bundled msb-agents Dockerfile. It is not part of
+the wheel.
 
 The CLI reads the project config file `.agent-circus/config.toml`, plus
 a user-global layer at `$XDG_CONFIG_HOME/agent-circus/config.toml`. It
@@ -53,7 +54,6 @@ flowchart LR
 
     subgraph pkg["Python distribution: agent-circus"]
         ac["agent-circus CLI<br/>(agent_circus)"]
-        upd["agent-circus-update-templates"]
         tpl_mc["Dockerfile.msb-agents"]
         msbwheel["microsandbox wheel<br/>(bundled msb binary)"]
     end
@@ -72,7 +72,6 @@ flowchart LR
 
     user --> ac
     cfg --> ac
-    upd --> tpl_mc
     ac --> tpl_mc
     ac --> builder
     ac --> msbwheel --> msb --> guest
