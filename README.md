@@ -27,7 +27,7 @@
 <br>
 <img src="assets/demo.gif" alt="Terminal recording: agent-circus up boots the sandbox of a project, Pi adds tests in the sandbox, and the new test file appears on the host" width="800">
 <br>
-<sub>agent-circus boots sandboxes for projects in about 2 seconds. Pi writes tests inside it, and the new test file appears on the host. The wait for the agent is cut.</sub>
+<sub>agent-circus boots sandboxes for projects in about 2 seconds. Pi writes tests inside the sandbox, and the new test file appears on the host. The wait for the agent is cut.</sub>
 
 </div>
 
