@@ -66,11 +66,15 @@ def test_pick_free_port_returns_bindable_port():
 
 
 def test_can_bind_detects_occupied_tcp_port():
-    from agent_circus.hostports import can_bind
+    from agent_circus.hostports import can_bind, pick_free_port
 
     sock, port = _bound_tcp_socket()
     try:
         assert not can_bind("127.0.0.1", port, "tcp")
-        assert can_bind("127.0.0.1", port + 1, "tcp")
+        # port + 1 can be taken by another ephemeral bind or process, so
+        # pick a port that is free right now instead.
+        free_port = pick_free_port()
+        assert free_port != port
+        assert can_bind("127.0.0.1", free_port, "tcp")
     finally:
         sock.close()
