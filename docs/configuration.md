@@ -82,13 +82,6 @@ env_passthrough = ["OPENAI_API_KEY", "ANTHROPIC_API_KEY"]
 [msb]
 # binary = "/usr/local/bin/msb"        # default: the bundled msb binary
 
-[msb.mounts]
-"." = "/workspace"                      # required: the guest project root is
-                                        # fixed at /workspace, not a default
-                                        # you can replace; extra mounts get
-                                        # their own entries, for example
-                                        # "/data" = "/data:ro"
-
 [image]
 tag = "docker.io/library/msb-agents:26"
 # dockerfile = "Dockerfile.msb-agents" # default: the bundled Dockerfile
