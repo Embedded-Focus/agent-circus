@@ -611,8 +611,8 @@ The public host name and the wildcard names must resolve to the
 Tailscale address of the host. Use a DNS record in your own domain, or
 the split DNS feature of Tailscale.
 
-Use a private CA, unless all devices cannot trust a private root
-certificate and the project names are not secret.
+Use a private CA. Use a public CA only if a device cannot trust a
+private root certificate and the project names are not secret.
 
 #### Caddy
 
@@ -655,7 +655,7 @@ circus.example.com, *.agents-myproject.circus.example.com {
   Caddy with the module of your DNS provider, for example with
   `xcaddy build --with github.com/caddy-dns/cloudflare`.
 - Every name in the certificate goes into the public Certificate
-  Transparency logs. See the warning above.
+  Transparency logs. See "Certificates for daemon names".
 
 Then start the proxy with
 `agent-circus proxy --public-url https://circus.example.internal`
@@ -720,7 +720,7 @@ http:
 - The `rule` sends the public host name and all daemon names to the
   agent-circus proxy.
 - Every name in the certificate goes into the public Certificate
-  Transparency logs. See the warning above.
+  Transparency logs. See "Certificates for daemon names".
 
 Traefik has no CA of its own. For a private CA, make a certificate
 with a private CA, for example with `mkcert`:
@@ -764,6 +764,11 @@ authentication server, for example Authelia.
   address of the remote browser.
 - Dev servers with a strict host allow-list (for example Vite
   `server.allowedHosts`) must allow the public daemon names.
+- The proxy routes per connection. A reverse proxy keeps idle
+  connections to the proxy and reuses them for other host names. So
+  the proxy adds `Connection: close` to the first response on each
+  connection for a public daemon name. The reverse proxy must obey
+  this header. Caddy, Traefik, and `tailscale serve` obey it.
 - Daemon pages run code from the guest on subdomains of the public
   host name. Such a page can set cookies for the public host name and
   its subdomains. If the reverse proxy uses a login cookie, make sure
@@ -781,6 +786,9 @@ authentication server, for example Authelia.
   makes WebSockets, SSE and streaming responses work). A client that
   reuses one keep-alive connection for a different host name stays on
   the first backend; browsers do not do this over plain HTTP/1.1.
+  Reverse proxies do this. For this reason, a response for a public
+  daemon name always closes its connection (see
+  [Remote Access Through a Reverse Proxy](#remote-access-through-a-reverse-proxy)).
 - HTTP/1.x only. No TLS and no HTTP/2 on the proxy port. For TLS, use a
   reverse proxy (see
   [Remote Access Through a Reverse Proxy](#remote-access-through-a-reverse-proxy)).
