@@ -583,6 +583,174 @@ URLs need a wildcard name, so they do not work with `tailscale serve`
 alone. The access rules of the tailnet decide who can connect. For
 daemon URLs, use Caddy or Traefik (see the next subsections).
 
+#### Certificates for daemon names
+
+A TLS wildcard name covers exactly one label. The name
+`*.circus.example.com` covers `agents-foo.circus.example.com`, but not
+`web.agents-foo.circus.example.com`. A daemon URL has two labels in
+front of the public host name. So each sandbox needs its own wildcard
+name: `*.agents-<project>.circus.example.com`.
+
+There are two ways to get the certificates.
+
+A private certificate authority (CA) issues the certificates. Examples
+are the internal CA of Caddy, or `mkcert`. No name leaves your
+network. Each device that opens the dashboard must trust the root
+certificate of the CA.
+
+A public CA issues the certificates through ACME, the protocol of
+Let's Encrypt. A wildcard name needs the DNS challenge. In the DNS
+challenge, the reverse proxy proves control of the domain with a DNS
+record. The host does not have to be reachable from the internet. The
+reverse proxy needs an API token of the DNS provider. Every name in a
+public certificate goes into the public Certificate Transparency
+logs. So each sandbox name, and with it each project name, becomes
+public.
+
+The public host name and the wildcard names must resolve to the
+Tailscale address of the host. Use a DNS record in your own domain, or
+the split DNS feature of Tailscale.
+
+Use a private CA, unless all devices cannot trust a private root
+certificate and the project names are not secret.
+
+#### Caddy
+
+These examples are a starting point. Adapt the names, the addresses,
+and the authentication to your network.
+
+The private CA variant:
+
+```caddyfile
+circus.example.internal, *.agents-myproject.circus.example.internal {
+    bind 100.64.0.10
+    tls internal
+    reverse_proxy 127.0.0.1:7700
+}
+```
+
+- `100.64.0.10` is the Tailscale address of the host. `bind` keeps
+  Caddy off the other networks.
+- Add one `*.agents-<project>.circus.example.internal` name for each
+  sandbox with daemons.
+- `tls internal` makes Caddy issue the certificates from its own CA.
+  The root certificate is in
+  `~/.local/share/caddy/pki/authorities/local/root.crt` of the user
+  that runs Caddy. Install this file as a trusted root on each device.
+
+The public CA variant:
+
+```caddyfile
+circus.example.com, *.agents-myproject.circus.example.com {
+    bind 100.64.0.10
+    tls {
+        dns cloudflare {env.CLOUDFLARE_API_TOKEN}
+    }
+    reverse_proxy 127.0.0.1:7700
+}
+```
+
+- The `dns` line turns on the DNS challenge. The DNS provider module
+  (here `cloudflare`) is not in the standard Caddy program. Build
+  Caddy with the module of your DNS provider, for example with
+  `xcaddy build --with github.com/caddy-dns/cloudflare`.
+- Every name in the certificate goes into the public Certificate
+  Transparency logs. See the warning above.
+
+Then start the proxy with
+`agent-circus proxy --public-url https://circus.example.internal`
+(or `.com` for the public variant).
+
+#### Traefik
+
+These examples are a starting point. Adapt the names, the addresses,
+and the authentication to your network. The examples use Traefik v3
+and the file provider.
+
+The static configuration:
+
+```yaml
+# traefik.yml (static configuration)
+entryPoints:
+  websecure:
+    address: "100.64.0.10:443"
+providers:
+  file:
+    filename: /etc/traefik/dynamic.yml
+certificatesResolvers:
+  public:
+    acme:
+      email: admin@example.com
+      storage: /var/lib/traefik/acme.json
+      dnsChallenge:
+        provider: cloudflare
+```
+
+The dynamic configuration:
+
+```yaml
+# dynamic.yml (dynamic configuration)
+http:
+  routers:
+    circus:
+      rule: 'Host(`circus.example.com`) || HostRegexp(`^[a-z0-9-]+\.[a-z0-9-]+\.circus\.example\.com$`)'
+      entryPoints: [websecure]
+      service: circus
+      tls:
+        certResolver: public
+        domains:
+          - main: circus.example.com
+            sans:
+              - "*.agents-myproject.circus.example.com"
+  services:
+    circus:
+      loadBalancer:
+        servers:
+          - url: "http://127.0.0.1:7700"
+```
+
+- The entry point listens only on the Tailscale address `100.64.0.10`.
+- `certificatesResolvers.public` gets certificates from Let's Encrypt
+  through the DNS challenge. Traefik reads the API token of the DNS
+  provider from an environment variable, for Cloudflare
+  `CF_DNS_API_TOKEN`.
+- `domains` lists the names of the certificate. Add one
+  `*.agents-<project>.circus.example.com` name for each sandbox with
+  daemons.
+- The `rule` sends the public host name and all daemon names to the
+  agent-circus proxy.
+- Every name in the certificate goes into the public Certificate
+  Transparency logs. See the warning above.
+
+Traefik has no CA of its own. For a private CA, make a certificate
+with a private CA, for example with `mkcert`:
+
+```shell
+mkcert -cert-file circus.crt -key-file circus.key \
+  circus.example.internal '*.agents-myproject.circus.example.internal'
+```
+
+Then remove the `certificatesResolvers` block from the static
+configuration. In the dynamic configuration, remove `certResolver` and
+`domains` (keep `tls: {}`), use the `.internal` names in the `rule`,
+and add:
+
+```yaml
+tls:
+  certificates:
+    - certFile: /etc/traefik/certs/circus.crt
+      keyFile: /etc/traefik/certs/circus.key
+```
+
+`mkcert -CAROOT` prints the directory of the root certificate
+(`rootCA.pem`). Install this file as a trusted root on each device. Do
+not copy `rootCA-key.pem` to other devices. With this key, anyone can
+make certificates that the devices trust.
+
+To add a login in front of agent-circus, use the `forward_auth`
+directive of Caddy or the `forwardAuth` middleware of Traefik with an
+authentication server, for example Authelia.
+
 #### Rules
 
 - The reverse proxy must keep the `Host` header. If it sends
