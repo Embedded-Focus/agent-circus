@@ -973,6 +973,19 @@ def test_shell_rejects_foreign_origin_with_403():
     assert data.startswith(b"HTTP/1.1 403 Forbidden")
 
 
+def test_shell_path_on_daemon_host_goes_to_the_daemon():
+    app = _shell_app(
+        ShellManager(token="t", argv_factory=lambda s, w: [], notify=lambda l: None)
+    )
+    head = _upgrade_head(7700).replace(
+        b"Host: localhost:7700", b"Host: web.agents-foo.localhost:7700"
+    )
+    data = _raw_exchange(head, app)
+    # The stub resolver knows no sandbox, so the daemon route answers
+    # 404. The shell would answer 101 or 403.
+    assert data.startswith(b"HTTP/1.1 404")
+
+
 def test_shell_rejects_missing_origin_with_403():
     app = _shell_app(
         ShellManager(token="t", argv_factory=lambda s, w: [], notify=lambda l: None)

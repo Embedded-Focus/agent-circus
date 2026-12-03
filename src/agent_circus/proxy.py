@@ -30,6 +30,7 @@ from .config import ConfigurationError
 from .dashboard_http import is_dashboard_host
 from .exceptions import MsbCommandError
 from .proxy_stats import parse_request_line
+from .public_url import PublicUrl, is_public_host, split_public_daemon_host
 from .sandbox import build_inspect_args, parse_inspect_ports_ordered, router_forward
 
 if TYPE_CHECKING:
@@ -75,17 +76,29 @@ CHUNK = 64 * 1024
 #: Strict ``<daemon>.<sandbox>.localhost[:port]`` grammar. The check is
 #: the DNS rebinding guard: a foreign domain that resolves to 127.0.0.1
 #: still sends its own name in Host and is rejected here.
+_DAEMON_SANDBOX = (
+    r"(?P<daemon>[a-z0-9][a-z0-9-]{0,39})\.(?P<sandbox>[a-z0-9][a-z0-9-]*)"
+)
 _PROXY_HOST = re.compile(
-    r"^(?P<daemon>[a-z0-9][a-z0-9-]{0,39})\.(?P<sandbox>[a-z0-9][a-z0-9-]*)"
-    r"\.localhost(?::\d{1,5})?$",
+    "^" + _DAEMON_SANDBOX + r"\.localhost(?::\d{1,5})?$",
     re.IGNORECASE,
 )
+#: The ``<daemon>.<sandbox>`` part in front of the public host name
+#: (already lowercased by :func:`split_public_daemon_host`).
+_PUBLIC_DAEMON_PREFIX = re.compile("^" + _DAEMON_SANDBOX + "$")
 
 
-def parse_proxy_host(host: str) -> tuple[str, str] | None:
-    """Split ``<daemon>.<sandbox>.localhost[:port]`` (case-insensitive).
+def parse_proxy_host(
+    host: str, public_url: PublicUrl | None = None
+) -> tuple[str, str] | None:
+    """Split a daemon host name into daemon and sandbox.
+
+    Accepts ``<daemon>.<sandbox>.localhost[:port]`` and, when
+    *public_url* is set, ``<daemon>.<sandbox>.<public host name>[:port]``
+    (both case-insensitive).
 
     :param host: Host header value.
+    :param public_url: The public URL of the proxy, if configured.
     :returns: ``(daemon, sandbox)`` (lowercased), or ``None`` for any
         other host. This strict check is the DNS rebinding guard: a
         foreign domain that resolves to 127.0.0.1 still sends its own
@@ -93,7 +106,12 @@ def parse_proxy_host(host: str) -> tuple[str, str] | None:
     """
     match = _PROXY_HOST.fullmatch(host.strip())
     if match is None:
-        return None
+        prefix = split_public_daemon_host(host, public_url)
+        if prefix is None:
+            return None
+        match = _PUBLIC_DAEMON_PREFIX.fullmatch(prefix)
+        if match is None:
+            return None
     return match.group("daemon").lower(), match.group("sandbox").lower()
 
 
@@ -275,27 +293,33 @@ async def handle(
     resolver: _RouterResolverLike,
     tracker: ConnectionTracker | None = None,
     dashboard: DashboardApp | None = None,
+    public_url: PublicUrl | None = None,
 ) -> None:
     """Forward one proxy connection to a sandbox router.
 
     Reads the request head, validates the Host, resolves the sandbox's
     router and splices the connection. The guest router answers 404 and
-    502 for unknown or down daemons itself. Connections addressed to
-    the loopback names are answered by the dashboard and not tracked.
+    502 for unknown or down daemons itself. Connections addressed to a
+    dashboard host (a loopback name or the public host name) are
+    answered by the dashboard and not tracked.
 
     :param reader: Client-side stream reader.
     :param writer: Client-side stream writer.
     :param resolver: Sandbox-to-router resolver.
     :param tracker: Optional connection tracker for dashboard accounting.
     :param dashboard: Optional dashboard app for loopback hosts.
+    :param public_url: The public URL of the proxy, if configured.
     """
     head = await read_head(reader)
     if head is not None and dashboard is not None:
         _method, path = parse_request_line(head)
-        if path == "/api/shell":
-            await dashboard.handle_shell(head, reader, writer)
-            return
-        if is_dashboard_host(extract_host(head)):
+        request_host = extract_host(head)
+        if is_dashboard_host(request_host) or is_public_host(request_host, public_url):
+            # The shell is a dashboard feature: on a daemon host,
+            # /api/shell belongs to the daemon.
+            if path == "/api/shell":
+                await dashboard.handle_shell(head, reader, writer)
+                return
             writer.write(await dashboard.respond(head))
             await writer.drain()
             writer.close()
@@ -308,7 +332,9 @@ async def handle(
     host = extract_host(head) if head is not None else None
     if tracker is not None:
         host_hint = host
-        parsed_hint = parse_proxy_host(host_hint) if host_hint is not None else None
+        parsed_hint = (
+            parse_proxy_host(host_hint, public_url) if host_hint is not None else None
+        )
         record = tracker.open(
             client=client,
             head=head,
@@ -335,7 +361,7 @@ async def handle(
         await finish()
         return
     host = extract_host(head)
-    parsed = parse_proxy_host(host) if host is not None else None
+    parsed = parse_proxy_host(host, public_url) if host is not None else None
     if parsed is None:
         fail(
             421,
@@ -394,6 +420,7 @@ async def serve(
     *,
     tracker: ConnectionTracker | None = None,
     dashboard: DashboardApp | None = None,
+    public_url: PublicUrl | None = None,
 ) -> None:
     """Run the proxy server until cancelled.
 
@@ -405,12 +432,15 @@ async def serve(
     :param resolver: Sandbox-to-router resolver.
     :param tracker: Optional connection tracker for dashboard accounting.
     :param dashboard: Optional dashboard app for loopback hosts.
+    :param public_url: The public URL of the proxy, if configured.
     """
     loop = asyncio.get_running_loop()
     background: set[asyncio.Task[None]] = set()
 
     def _accepted(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
-        task = loop.create_task(_guarded(reader, writer, resolver, tracker, dashboard))
+        task = loop.create_task(
+            _guarded(reader, writer, resolver, tracker, dashboard, public_url)
+        )
         background.add(task)
         task.add_done_callback(background.discard)
 
@@ -448,11 +478,12 @@ async def _guarded(
     resolver: _RouterResolverLike,
     tracker: ConnectionTracker | None = None,
     dashboard: DashboardApp | None = None,
+    public_url: PublicUrl | None = None,
 ) -> None:
     """Run one handler and log instead of raising, so one bad connection
     never kills the server."""
     try:
-        await handle(reader, writer, resolver, tracker, dashboard)
+        await handle(reader, writer, resolver, tracker, dashboard, public_url)
     except Exception:
         logger.exception("Proxy connection handler failed")
         with contextlib.suppress(Exception):

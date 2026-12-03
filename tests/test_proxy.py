@@ -24,6 +24,7 @@ from agent_circus.proxy import (
     handle,
     parse_proxy_host,
 )
+from agent_circus.public_url import PublicUrl
 
 runner = CliRunner()
 
@@ -70,6 +71,40 @@ def test_parse_proxy_host_accepts_daemon_sandbox_localhost(host, expected):
 )
 def test_parse_proxy_host_rejects_foreign_domains(host):
     assert parse_proxy_host(host) is None
+
+
+PUBLIC = PublicUrl("https", "circus.example", None)
+
+
+@pytest.mark.parametrize(
+    ("host", "expected"),
+    [
+        ("web.agents-foo.circus.example", ("web", "agents-foo")),
+        ("Web.Agents-Foo.Circus.Example:443", ("web", "agents-foo")),
+        ("web.agents-foo.localhost:7700", ("web", "agents-foo")),
+    ],
+)
+def test_parse_proxy_host_accepts_public_daemon_hosts(host, expected):
+    assert parse_proxy_host(host, PUBLIC) == expected
+
+
+@pytest.mark.parametrize(
+    "host",
+    [
+        "circus.example",
+        "agents-foo.circus.example",
+        "a.web.agents-foo.circus.example",
+        "web.agents-foo.evilcircus.example",
+        "web.agents_foo.circus.example",
+        "web.agents-foo.circus.example.evil.com",
+    ],
+)
+def test_parse_proxy_host_rejects_other_public_names(host):
+    assert parse_proxy_host(host, PUBLIC) is None
+
+
+def test_parse_proxy_host_ignores_public_names_without_public_url():
+    assert parse_proxy_host("web.agents-foo.circus.example") is None
 
 
 class FakeInvoker:
@@ -174,7 +209,12 @@ async def _read_all(reader: asyncio.StreamReader) -> bytes:
     return b"".join(chunks)
 
 
-def _proxy_scenario(lookup: RouterLookup, host: str, tmp_path: Path):
+def _proxy_scenario(
+    lookup: RouterLookup,
+    host: str,
+    tmp_path: Path,
+    public_url: PublicUrl | None = None,
+):
     """Run a full proxy + guest-router + backend chain; return response bytes."""
 
     async def scenario():
@@ -217,7 +257,9 @@ def _proxy_scenario(lookup: RouterLookup, host: str, tmp_path: Path):
                 return effective
 
         proxy_server = await asyncio.start_server(
-            lambda r, w: handle(r, w, StubResolver()),  # type: ignore[arg-type]
+            lambda r, w: handle(  # type: ignore[arg-type]
+                r, w, StubResolver(), public_url=public_url
+            ),
             "127.0.0.1",
             0,
         )
@@ -245,6 +287,26 @@ def test_proxy_routes_through_router_to_daemon(tmp_path):
     )
     assert data.startswith(b"HTTP/1.1 200 OK")
     assert b"backend-ok" in data
+
+
+def test_proxy_routes_public_daemon_host_through_router(tmp_path):
+    data = _proxy_scenario(
+        RouterLookup("ok", ("127.0.0.1", 0)),
+        "web.agents-foo.circus.example",
+        tmp_path,
+        public_url=PUBLIC,
+    )
+    assert data.startswith(b"HTTP/1.1 200 OK")
+    assert b"backend-ok" in data
+
+
+def test_proxy_rejects_public_daemon_host_without_public_url(tmp_path):
+    data = _proxy_scenario(
+        RouterLookup("ok", ("127.0.0.1", 0)),
+        "web.agents-foo.circus.example",
+        tmp_path,
+    )
+    assert data.startswith(b"HTTP/1.1 421")
 
 
 def test_proxy_rejects_foreign_host_with_421(tmp_path):
