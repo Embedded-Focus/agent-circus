@@ -183,6 +183,7 @@ node_modules/
 opencode.json
 .pi/
 plan-*.md
+tasks/
 
 # Agent skill links (created by the skills installer; files live in .agents/skills)
 /.adal/
