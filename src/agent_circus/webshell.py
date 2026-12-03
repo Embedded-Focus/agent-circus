@@ -41,6 +41,7 @@ from .browser_protocol import (
 from .config import ConfigurationError, resolve_agent_workdir
 from .envs import merged_env
 from .exec_ import build_exec_args
+from .public_url import PublicUrl
 from .websocket import OP_BINARY, OP_TEXT, WebSocket, WebSocketClosed
 
 #: Most shell sessions open at the same time.
@@ -388,20 +389,27 @@ def token_matches(expected: str, given: object) -> bool:
 # ---- origin check ----------------------------------------------------------
 
 
-def origin_allowed(origin: str | None, port: int) -> bool:
+def origin_allowed(
+    origin: str | None, port: int, public_url: PublicUrl | None = None
+) -> bool:
     """Return whether *origin* is an allowed dashboard origin.
 
-    Only ``http://localhost:<port>``, ``http://127.0.0.1:<port>`` and
-    ``http://[::1]:<port>`` are allowed (scheme and host
-    case-insensitive). None, "null", https, other ports or other hosts
-    give False.
+    Allowed are ``http://localhost:<port>``, ``http://127.0.0.1:<port>``
+    and ``http://[::1]:<port>`` (scheme and host case-insensitive), and,
+    when *public_url* is set, exactly the origin of the public URL.
+    None, "null", other schemes, other ports or other hosts give False.
+    A daemon page below the public host name has its own origin and is
+    rejected: its content comes from the guest.
 
     :param origin: The Origin header value, or ``None``.
     :param port: Port the proxy listens on.
+    :param public_url: The public URL of the proxy, if configured.
     :returns: ``True`` for a same-origin dashboard request.
     """
     if origin is None:
         return False
+    if public_url is not None and origin.strip().lower() == public_url.origin:
+        return True
     parts = origin.split("://", 1)
     if len(parts) != 2:
         return False

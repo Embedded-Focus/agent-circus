@@ -17,6 +17,7 @@ from agent_circus.browser_protocol import (
 from agent_circus.dashboard_http import STATIC_FILES, DashboardApp, is_dashboard_host
 from agent_circus.proxy import RouterLookup
 from agent_circus.proxy_stats import ConnectionTracker
+from agent_circus.public_url import PublicUrl
 
 if TYPE_CHECKING:
     from websockets.typing import Origin, Subprotocol
@@ -118,7 +119,7 @@ def _manager():
     )
 
 
-def _app(collector=None):
+def _app(collector=None, public_url=None):
     tracker = ConnectionTracker(clock=lambda: 1763380000.0)
     if collector is None:
         collector = FakeCollector(
@@ -145,6 +146,7 @@ def _app(collector=None):
         7700,
         shells=_manager(),
         clock=lambda: 1763379000.0,
+        public_url=public_url,
     )
 
 
@@ -903,12 +905,15 @@ def _upgrade_head(
     return ("\r\n".join(lines) + "\r\n\r\n").encode()
 
 
-def _shell_app(manager: ShellManager) -> DashboardApp:
+def _shell_app(
+    manager: ShellManager, public_url: PublicUrl | None = None
+) -> DashboardApp:
     return DashboardApp(
         cast("DashboardCollector", FakeShellCollector()),
         ConnectionTracker(),
         7700,
         shells=manager,
+        public_url=public_url,
     )
 
 
@@ -930,12 +935,14 @@ class FakeShellCollector(FakeCollector):
         return None
 
 
-def _raw_exchange(head: bytes, app: DashboardApp) -> bytes:
+def _raw_exchange(
+    head: bytes, app: DashboardApp, public_url: PublicUrl | None = None
+) -> bytes:
     """Run handle() against a raw socket pair and return the response bytes."""
 
     async def scenario():
         server = await asyncio.start_server(
-            lambda r, w: proxy_handle(r, w, _StubResolver(), None, app),
+            lambda r, w: proxy_handle(r, w, _StubResolver(), None, app, public_url),
             "127.0.0.1",
             0,
         )
@@ -1258,3 +1265,131 @@ def test_shell_assets_are_packaged():
             f"templates/dashboard/{file_name}"
         )
         assert resource.is_file(), f"missing packaged asset for {path}"
+
+
+# ---- public URL -------------------------------------------------------------
+
+PUBLIC = PublicUrl("https", "circus.example", None)
+
+
+def _view_with_daemon() -> dict:
+    return {
+        "name": "agents-foo",
+        "status": "Running",
+        "running": True,
+        "managed": True,
+        "created_at": 1763300000.0,
+        "workspace": "/home/u/src/foo",
+        "router": {
+            "state": "ok",
+            "address": "127.0.0.1:56263",
+            "started_at": 1763370000.0,
+        },
+        "ports": [],
+        "daemons": [
+            {
+                "name": "web",
+                "port": 3000,
+                "exposed": True,
+                "url": "http://web.agents-foo.localhost:7700/",
+                "state": "up",
+                "pid": 1,
+                "uptime_s": 5,
+                "reachable": True,
+            },
+            {
+                "name": "worker",
+                "port": None,
+                "exposed": False,
+                "url": None,
+                "state": "up",
+                "pid": 2,
+                "uptime_s": 5,
+                "reachable": None,
+            },
+        ],
+        "hints": [],
+    }
+
+
+def _api_get_on(path: str, host: str) -> bytes:
+    return _api_get(path).replace(b"Host: localhost", f"Host: {host}".encode())
+
+
+def test_api_state_on_public_host_returns_public_daemon_urls():
+    app = _app(FakeCollector(_view_with_daemon()), public_url=PUBLIC)
+    response = _respond(_api_get_on("/api/state", "circus.example"), app)
+    body = json.loads(response.split(b"\r\n\r\n", 1)[1])
+    daemons = body["sandboxes"][0]["daemons"]
+    assert daemons[0]["url"] == "https://web.agents-foo.circus.example/"
+    assert daemons[1]["url"] is None
+    assert body["proxy"]["url_pattern"] == (
+        "https://<daemon>.<sandbox>.circus.example/"
+    )
+
+
+def test_api_state_on_localhost_keeps_local_urls_after_public_request():
+    collector = FakeCollector(_view_with_daemon())
+    app = _app(collector, public_url=PUBLIC)
+    _respond(_api_get_on("/api/state", "circus.example"), app)
+    response = _respond(_api_get("/api/state"), app)
+    body = json.loads(response.split(b"\r\n\r\n", 1)[1])
+    daemons = body["sandboxes"][0]["daemons"]
+    assert daemons[0]["url"] == "http://web.agents-foo.localhost:7700/"
+    assert collector.view["daemons"][0]["url"] == (
+        "http://web.agents-foo.localhost:7700/"
+    )
+    assert body["proxy"]["url_pattern"] == ("http://<daemon>.<sandbox>.localhost:7700/")
+
+
+def test_shell_page_csp_allows_public_websocket_origin():
+    app = _shell_app(
+        ShellManager(token="t", argv_factory=lambda s, w: [], notify=lambda l: None),
+        public_url=PUBLIC,
+    )
+    response = _respond(b"GET /shell HTTP/1.1\r\nHost: circus.example\r\n\r\n", app)
+    head = response.split(b"\r\n\r\n", 1)[0]
+    assert b"ws://[::1]:7700 wss://circus.example;" in head
+
+
+def test_dashboard_is_served_on_public_host():
+    app = _shell_app(
+        ShellManager(token="t", argv_factory=lambda s, w: [], notify=lambda l: None),
+        public_url=PUBLIC,
+    )
+    data = _raw_exchange(
+        b"GET /healthz HTTP/1.1\r\nHost: circus.example\r\n\r\n", app, PUBLIC
+    )
+    assert data.startswith(b"HTTP/1.1 200 OK")
+
+
+def test_shell_accepts_public_origin_on_public_host():
+    app = _shell_app(
+        ShellManager(token="t", argv_factory=lambda s, w: [], notify=lambda l: None),
+        public_url=PUBLIC,
+    )
+    head = _upgrade_head(7700, "https://circus.example").replace(
+        b"Host: localhost:7700", b"Host: circus.example"
+    )
+    data = _raw_exchange(head, app, PUBLIC)
+    assert data.startswith(b"HTTP/1.1 101")
+
+
+def test_shell_rejects_daemon_origin_on_public_host():
+    app = _shell_app(
+        ShellManager(token="t", argv_factory=lambda s, w: [], notify=lambda l: None),
+        public_url=PUBLIC,
+    )
+    head = _upgrade_head(7700, "https://web.agents-foo.circus.example").replace(
+        b"Host: localhost:7700", b"Host: circus.example"
+    )
+    data = _raw_exchange(head, app, PUBLIC)
+    assert data.startswith(b"HTTP/1.1 403 Forbidden")
+
+
+def test_public_host_is_rejected_without_public_url():
+    app = _shell_app(
+        ShellManager(token="t", argv_factory=lambda s, w: [], notify=lambda l: None)
+    )
+    data = _raw_exchange(b"GET /healthz HTTP/1.1\r\nHost: circus.example\r\n\r\n", app)
+    assert data.startswith(b"HTTP/1.1 421")
