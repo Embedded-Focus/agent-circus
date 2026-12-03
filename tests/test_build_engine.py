@@ -100,6 +100,7 @@ def test_resolve_build_engine_reports_stopped_docker_daemon():
     message = str(exc_info.value)
     assert "Make sure that the Docker daemon runs" in message
     assert STOPPED_DAEMON_STDERR in message
+    assert "running?." not in message
     assert "docker group" not in message
 
 

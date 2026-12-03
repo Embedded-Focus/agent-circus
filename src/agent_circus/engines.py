@@ -42,6 +42,15 @@ _NO_ENGINE_MESSAGE = (
 )
 
 
+def _as_sentence(detail: str) -> str:
+    """End a probe detail with a period unless it already ends a sentence.
+
+    Engine errors such as "Is the docker daemon running?" bring their own
+    punctuation; a second period after them reads as a typo.
+    """
+    return detail if detail.endswith((".", "!", "?")) else f"{detail}."
+
+
 def _docker_failure_message(detail: str) -> str:
     """Select the message for a failed Docker probe from its detail.
 
@@ -52,7 +61,7 @@ def _docker_failure_message(detail: str) -> str:
     if "permission denied" in detail.lower():
         return _DOCKER_NO_DAEMON_MESSAGE
     return (
-        f'Docker is installed, but "docker info" failed: {detail}. '
+        f'Docker is installed, but "docker info" failed: {_as_sentence(detail)} '
         "Make sure that the Docker daemon runs, or install Podman."
     )
 
@@ -140,7 +149,8 @@ def resolve_build_engine(
         message = _NO_ENGINE_MESSAGE
 
     prefix = (
-        f'podman is installed, but "podman version" failed: {podman_detail}. '
+        f'podman is installed, but "podman version" failed: '
+        f"{_as_sentence(podman_detail)} "
         if podman_found
         else ""
     )
