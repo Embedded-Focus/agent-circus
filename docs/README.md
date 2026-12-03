@@ -18,6 +18,7 @@ and start your first sandbox, read
   known problems, and limitations
 - [Migrating from 1.x](../MIGRATING.md): move a project from agent-circus
   1.x to 2.x
+- [Future Work](future-work.md): ideas for later releases
 
 ## Features
 
