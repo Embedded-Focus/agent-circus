@@ -3,7 +3,7 @@
 import socket
 
 from agent_circus.config import PortForward
-from agent_circus.hostports import find_occupied_ports
+from agent_circus.hostports import find_occupied_ports, pick_free_port
 
 
 def _bound_tcp_socket() -> tuple[socket.socket, int]:
@@ -17,9 +17,10 @@ def _bound_tcp_socket() -> tuple[socket.socket, int]:
 def test_find_occupied_ports_detects_bound_tcp_port():
     sock, port = _bound_tcp_socket()
     try:
+        free_port = pick_free_port("0.0.0.0")
         forwards = [
             PortForward(guest_port=port, host_port=port),
-            PortForward(guest_port=9999, host_port=9999, host="0.0.0.0"),
+            PortForward(guest_port=free_port, host_port=free_port, host="0.0.0.0"),
         ]
         assert find_occupied_ports(forwards) == [forwards[0]]
     finally:
@@ -27,7 +28,8 @@ def test_find_occupied_ports_detects_bound_tcp_port():
 
 
 def test_find_occupied_ports_empty_when_all_free():
-    forwards = [PortForward(guest_port=9999, host_port=9999)]
+    free_port = pick_free_port()
+    forwards = [PortForward(guest_port=free_port, host_port=free_port)]
     assert find_occupied_ports(forwards) == []
 
 
@@ -66,15 +68,12 @@ def test_pick_free_port_returns_bindable_port():
 
 
 def test_can_bind_detects_occupied_tcp_port():
-    from agent_circus.hostports import can_bind, pick_free_port
+    from agent_circus.hostports import can_bind
 
     sock, port = _bound_tcp_socket()
     try:
+        # The free-port case is covered by
+        # test_pick_free_port_returns_bindable_port.
         assert not can_bind("127.0.0.1", port, "tcp")
-        # port + 1 can be taken by another ephemeral bind or process, so
-        # pick a port that is free right now instead.
-        free_port = pick_free_port()
-        assert free_port != port
-        assert can_bind("127.0.0.1", free_port, "tcp")
     finally:
         sock.close()
