@@ -120,8 +120,11 @@ def parse_public_url(raw: str) -> PublicUrl:
     return PublicUrl(scheme=scheme, hostname=hostname, port=port)
 
 
-def _name_without_port(host: str) -> str:
+def host_without_port(host: str) -> str:
     """Return the lowercase name part of a ``Host`` header value.
+
+    Handles bracketed IPv6 (``[::1]:7700``), which a plain split at the
+    first colon would cut wrongly.
 
     :param host: Host header value, e.g. ``Circus.Example:443``.
     :returns: The name without the port, e.g. ``circus.example``. A
@@ -145,7 +148,7 @@ def is_public_host(host: str | None, public_url: PublicUrl | None) -> bool:
     """
     if host is None or public_url is None:
         return False
-    return _name_without_port(host) == public_url.hostname
+    return host_without_port(host) == public_url.hostname
 
 
 def split_public_daemon_host(
@@ -165,7 +168,7 @@ def split_public_daemon_host(
     """
     if host is None or public_url is None:
         return None
-    name = _name_without_port(host)
+    name = host_without_port(host)
     suffix = "." + public_url.hostname
     if not name.endswith(suffix):
         return None

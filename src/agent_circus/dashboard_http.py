@@ -35,6 +35,7 @@ from .exceptions import MsbCommandError
 from .proxy_stats import parse_request_line
 from .public_url import (
     PublicUrl,
+    host_without_port,
     is_public_host,
     public_daemon_url,
 )
@@ -146,21 +147,6 @@ LOG_LINES_DEFAULT = 200
 LOG_LINES_MAX = 1000
 
 
-def _host_without_port(host: str) -> str:
-    """Return the host part of a Host header value.
-
-    Handles bracketed IPv6 (``[::1]:7700``), which a plain split at the
-    first colon would cut wrongly.
-
-    :param host: Host header value.
-    :returns: The host part, lowercased.
-    """
-    host = host.lower()
-    if host.startswith("["):
-        return host.partition("]")[0] + "]"
-    return host.split(":", 1)[0]
-
-
 def is_dashboard_host(host: str | None) -> bool:
     """Return whether *host* names the dashboard.
 
@@ -173,7 +159,7 @@ def is_dashboard_host(host: str | None) -> bool:
     """
     if host is None:
         return False
-    return _host_without_port(host) in _LOOPBACK_NAMES
+    return host_without_port(host) in _LOOPBACK_NAMES
 
 
 def http_response(

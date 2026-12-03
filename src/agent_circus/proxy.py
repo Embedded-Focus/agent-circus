@@ -8,7 +8,9 @@ Routing happens per connection, not per request: after the first
 request head, bytes are copied both ways without interpretation. This
 handles WebSockets, SSE and chunked bodies. The shortcut: a client that
 reuses one keep-alive connection for a different Host stays on the
-first backend; browsers do not do this over plain HTTP/1.1.
+first backend; browsers do not do this over plain HTTP/1.1. Reverse
+proxies do, so a connection for a public daemon host name carries one
+response only (see :func:`pipe_single_response`).
 
 This module duplicates the small HTTP helpers of the guest router
 (``templates/circus_router.py``): ``extract_host``, ``error_response``,
@@ -397,7 +399,7 @@ async def handle(
     :param writer: Client-side stream writer.
     :param resolver: Sandbox-to-router resolver.
     :param tracker: Optional connection tracker for dashboard accounting.
-    :param dashboard: Optional dashboard app for loopback hosts.
+    :param dashboard: Optional dashboard app for dashboard hosts.
     :param public_url: The public URL of the proxy, if configured.
     """
     head = await read_head(reader)
@@ -531,7 +533,7 @@ async def serve(
     :param port: Host port to listen on.
     :param resolver: Sandbox-to-router resolver.
     :param tracker: Optional connection tracker for dashboard accounting.
-    :param dashboard: Optional dashboard app for loopback hosts.
+    :param dashboard: Optional dashboard app for dashboard hosts.
     :param public_url: The public URL of the proxy, if configured.
     """
     loop = asyncio.get_running_loop()

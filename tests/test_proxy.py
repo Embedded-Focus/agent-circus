@@ -598,3 +598,40 @@ def test_public_daemon_interim_response_then_final_gets_close():
     )
     assert received[0].startswith(b"HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\n")
     assert b"\r\nConnection: close\r\n" in received[0]
+
+
+def test_public_daemon_without_response_closes_the_client_connection():
+    async def scenario():
+        async def daemon(reader, writer):
+            await reader.readuntil(b"\r\n\r\n")
+            writer.close()
+
+        daemon_server = await asyncio.start_server(daemon, "127.0.0.1", 0)
+        daemon_port = daemon_server.sockets[0].getsockname()[1]
+
+        class StubResolver:
+            async def resolve(self, sandbox: str) -> RouterLookup:
+                return RouterLookup("ok", ("127.0.0.1", daemon_port))
+
+        proxy_server = await asyncio.start_server(
+            lambda r, w: handle(  # type: ignore[arg-type]
+                r, w, StubResolver(), public_url=PUBLIC
+            ),
+            "127.0.0.1",
+            0,
+        )
+        proxy_port = proxy_server.sockets[0].getsockname()[1]
+        cr, cw = await asyncio.open_connection("127.0.0.1", proxy_port)
+        try:
+            cw.write(b"GET / HTTP/1.1\r\nHost: web.agents-foo.circus.example\r\n\r\n")
+            await cw.drain()
+            # The client gets EOF instead of waiting for a response that
+            # never comes.
+            return await asyncio.wait_for(cr.read(), 2)
+        finally:
+            cw.close()
+            for server in (daemon_server, proxy_server):
+                server.close()
+                await server.wait_closed()
+
+    assert asyncio.run(scenario()) == b""
