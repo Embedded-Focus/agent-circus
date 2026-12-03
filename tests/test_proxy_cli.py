@@ -40,8 +40,11 @@ def fake_proxy(monkeypatch, tmp_path):
     )
     captured: dict = {}
 
-    async def fake_serve(port, resolver, *, tracker=None, dashboard=None):
+    async def fake_serve(
+        port, resolver, *, tracker=None, dashboard=None, public_url=None
+    ):
         captured["dashboard"] = dashboard
+        captured["public_url"] = public_url
 
         class FakeServer:
             async def serve_forever(self):
@@ -152,3 +155,73 @@ def test_proxy_audit_lines_use_the_logger(tmp_path, fake_proxy, monkeypatch):
     # The CLI routes the audit lines through its module logger, so they
     # carry a level like every other proxy log line.
     assert dashboard.shells._notify == cli_module.logger.info
+
+
+def test_proxy_with_public_url_prints_it_and_passes_it_on(
+    tmp_path, fake_proxy, monkeypatch
+):
+    captured, _tmp = fake_proxy
+    monkeypatch.setattr(cli_module.asyncio, "run", lambda coro: _drain(coro, captured))
+    result = runner.invoke(
+        app,
+        [
+            "proxy",
+            "--public-url",
+            "https://circus.example.ts.net",
+            "-w",
+            str(tmp_path),
+        ],
+    )
+    assert result.exit_code == 0, result.output
+    assert "Public dashboard: https://circus.example.ts.net/" in result.output
+    assert (
+        "Public URL pattern: https://<daemon>.<sandbox>.circus.example.ts.net/"
+        in result.output
+    )
+    assert "must authenticate every request" in result.output
+    public = captured["public_url"]
+    assert public is not None
+    assert public.hostname == "circus.example.ts.net"
+    assert captured["dashboard"].public_url == public
+
+
+def test_proxy_with_public_url_and_shell_prints_public_token_url(
+    tmp_path, fake_proxy, monkeypatch
+):
+    captured, tmp = fake_proxy
+    monkeypatch.setattr(cli_module.asyncio, "run", lambda coro: _drain(coro, captured))
+    result = runner.invoke(
+        app,
+        [
+            "proxy",
+            "--shell",
+            "--public-url",
+            "https://circus.example.ts.net",
+            "-w",
+            str(tmp_path),
+        ],
+    )
+    assert result.exit_code == 0, result.output
+    token = (tmp / "runtime" / "shell-token").read_text()
+    assert (
+        f"Public dashboard: https://circus.example.ts.net/#token={token}"
+        in result.output
+    )
+
+
+def test_proxy_rejects_invalid_public_url(tmp_path, fake_proxy):
+    result = runner.invoke(
+        app,
+        ["proxy", "--public-url", "https://circus.example/sub", "-w", str(tmp_path)],
+    )
+    assert result.exit_code == 1
+    assert "--public-url must not have a path" in result.output
+
+
+def test_proxy_without_public_url_passes_none(tmp_path, fake_proxy, monkeypatch):
+    captured, _tmp = fake_proxy
+    monkeypatch.setattr(cli_module.asyncio, "run", lambda coro: _drain(coro, captured))
+    result = runner.invoke(app, ["proxy", "-w", str(tmp_path)])
+    assert result.exit_code == 0, result.output
+    assert captured["public_url"] is None
+    assert "Public" not in result.output
