@@ -559,10 +559,13 @@ Light) by design.
 The `agent-circus proxy` command has a `--public-url` option. The option
 names the address under which a reverse proxy on the same host serves
 the proxy. Example: `https://circus.example.ts.net`. The proxy then
-also answers to this host name, and daemons also answer to
-`<daemon>.<sandbox>.<public host name>`. The proxy itself still listens
-on the loopback only. The reverse proxy on the same host does TLS and
-authenticates every request. agent-circus does no authentication.
+also answers to this host name for the dashboard and the shell. The
+option `--public-daemons` also publishes the daemon names
+`<daemon>.<sandbox>.<public host name>`. Use `--public-daemons` only
+with a reverse proxy that serves these names. That needs wildcard DNS
+and certificates. The proxy itself still listens on the loopback only.
+The reverse proxy on the same host does TLS and authenticates every
+request. agent-circus does no authentication.
 
 > **Warning:** Everyone who passes the reverse proxy can read all
 > sandbox logs and use every exposed daemon. With `--shell` and the
@@ -573,15 +576,98 @@ authenticates every request. agent-circus does no authentication.
 
 #### Dashboard and shell with tailscale serve
 
-```shell
-agent-circus proxy --shell --public-url https://<machine>.<tailnet>.ts.net
-tailscale serve --bg 7700
+Do these steps on the host that runs agent-circus:
+
+1. Turn on HTTPS certificates for your tailnet. Open the admin console
+   of Tailscale, go to the DNS page, and turn on "HTTPS
+   Certificates". Turn on MagicDNS too.
+2. Run `sudo tailscale set --operator=$USER` one time. After this,
+   `tailscale serve` needs no `sudo`.
+3. Print the public URL:
+
+   ```shell
+   echo "https://$(tailscale status --json | jq -r '.Self.DNSName' | sed 's/\.$//')"
+   ```
+
+   The command removes the trailing dot of the DNS name.
+   `--public-url` does not accept a trailing dot.
+4. Start the proxy. Replace `<URL>` with the URL from step 3:
+
+   ```shell
+   agent-circus proxy --shell --public-url "<URL>"
+   ```
+
+5. Serve the proxy port:
+
+   ```shell
+   tailscale serve --bg 7700
+   ```
+
+6. Make sure that the setup works: `tailscale serve status`.
+
+If the browser shows "Secure Connection Failed", the tailnet has no
+HTTPS certificates yet. In that case, `tailscale cert <name>` reports
+"your Tailscale account does not support getting TLS certs". The first
+certificate can take a short time.
+
+`tailscale serve status` shows the current configuration. The command
+`tailscale serve --https=443 off` removes the entry for port 443.
+`tailscale serve reset` removes every entry.
+
+Enabling HTTPS certificates puts the machine name and the tailnet name
+into the public Certificate Transparency logs.
+
+`tailscale serve` gives a certificate for the machine name only.
+Daemon names need a wildcard name, so `--public-daemons` does not work
+with `tailscale serve` alone. Without `--public-daemons`, a remote
+browser sees no "open" link for daemons. The footer of the dashboard
+shows `public: <public URL>`. The access rules of the tailnet decide
+who can connect. For daemon names, use Caddy or Traefik (see the next
+subsections), or run a daemon on its own port (see the next section).
+
+#### Daemons on their own port with tailscale serve
+
+A daemon can also run on its own host port, and `tailscale serve` can
+publish that port alone. This section describes the tested recipe for
+the OpenCode web interface. The section "OpenCode Web Interface"
+explains the password handling.
+
+Put this into `.agent-circus/config.toml`:
+
+```toml
+[[daemons]]
+name = "opencode-web"
+command = ["opencode", "serve", "--hostname", "0.0.0.0", "--port", "4096"]
+port = 4096
+env_passthrough = ["OPENCODE_PASSWORD"]
+
+[[port_forwards]]
+container_port = 4096
+host_port = 4096
 ```
 
-`tailscale serve` gives a certificate for the machine name only. Daemon
-URLs need a wildcard name, so they do not work with `tailscale serve`
-alone. The access rules of the tailnet decide who can connect. For
-daemon URLs, use Caddy or Traefik (see the next subsections).
+A new port forward needs a re-created sandbox. Run
+`agent-circus rm -f && agent-circus up`.
+
+Then publish the port:
+
+```shell
+tailscale serve --bg --https=8443 http://127.0.0.1:4096
+```
+
+Open `https://<machine>.<tailnet>.ts.net:8443/` and log in as user
+`opencode` with the password in `OPENCODE_PASSWORD`.
+
+Know these limits:
+
+- The traffic does not pass the agent-circus proxy. Its host and
+  origin checks do not apply. The port is reachable only in the
+  tailnet, and OpenCode asks for its own password. So the password
+  must be strong.
+- Each daemon needs its own host port and its own `tailscale serve`
+  entry. Two projects cannot use the same host port.
+- The dashboard shows no "open" link for this daemon. The forward
+  shows as `127.0.0.1:4096->4096/tcp` in the sandbox card.
 
 #### Certificates for daemon names
 
@@ -658,7 +744,7 @@ circus.example.com, *.agents-myproject.circus.example.com {
   Transparency logs. See "Certificates for daemon names".
 
 Then start the proxy with
-`agent-circus proxy --public-url https://circus.example.internal`
+`agent-circus proxy --public-url https://circus.example.internal --public-daemons`
 (or `.com` for the public variant).
 
 #### Traefik
@@ -751,6 +837,10 @@ To add a login in front of agent-circus, use the `forward_auth`
 directive of Caddy or the `forwardAuth` middleware of Traefik with an
 authentication server, for example Authelia.
 
+Then start the proxy with
+`agent-circus proxy --public-url https://circus.example.com --public-daemons`
+(or the `.internal` names for the private CA variant).
+
 #### Rules
 
 - The reverse proxy must keep the `Host` header. If it sends
@@ -764,6 +854,9 @@ authentication server, for example Authelia.
   address of the remote browser.
 - Dev servers with a strict host allow-list (for example Vite
   `server.allowedHosts`) must allow the public daemon names.
+- Use `--public-daemons` only if the reverse proxy serves the daemon
+  names. Otherwise the proxy accepts names that nobody can reach, and
+  the dashboard shows links that do not work.
 - The proxy routes per connection. A reverse proxy keeps idle
   connections to the proxy and reuses them for other host names. So
   the proxy adds `Connection: close` to the first response on each
