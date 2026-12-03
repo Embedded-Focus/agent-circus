@@ -554,6 +554,58 @@ white text (pick Modus Operandi for a light theme with tuned ANSI
 colors); Solarized has a lower text contrast (about 4.1:1 in Solarized
 Light) by design.
 
+### Remote Access Through a Reverse Proxy
+
+The `agent-circus proxy` command has a `--public-url` option. The option
+names the address under which a reverse proxy on the same host serves
+the proxy. Example: `https://circus.example.ts.net`. The proxy then
+also answers to this host name, and daemons also answer to
+`<daemon>.<sandbox>.<public host name>`. The proxy itself still listens
+on the loopback only. The reverse proxy on the same host does TLS and
+authenticates every request. agent-circus does no authentication.
+
+> **Warning:** Everyone who passes the reverse proxy can read all
+> sandbox logs and use every exposed daemon. With `--shell` and the
+> token, they can run commands in every running sandbox. Do not use a
+> reverse proxy without authentication. Do not turn on Tailscale
+> Funnel for this host name. Funnel makes the name public on the
+> internet.
+
+#### Dashboard and shell with tailscale serve
+
+```shell
+agent-circus proxy --shell --public-url https://<machine>.<tailnet>.ts.net
+tailscale serve --bg 7700
+```
+
+`tailscale serve` gives a certificate for the machine name only. Daemon
+URLs need a wildcard name, so they do not work with `tailscale serve`
+alone. The access rules of the tailnet decide who can connect. For
+daemon URLs, use Caddy or Traefik (see the next subsections).
+
+#### Rules
+
+- The reverse proxy must keep the `Host` header. If it sends
+  `127.0.0.1:7700`, the dashboard and the shell still work, but daemon
+  URLs do not.
+- The public URL has no path. `https://host/agent-circus/` does not
+  work.
+- The shell still needs the token. The proxy prints a URL with the
+  token as `Public dashboard: https://.../#token=...`.
+- Shell audit lines show the address of the reverse proxy, not the
+  address of the remote browser.
+- Dev servers with a strict host allow-list (for example Vite
+  `server.allowedHosts`) must allow the public daemon names.
+- Daemon pages run code from the guest on subdomains of the public
+  host name. Such a page can set cookies for the public host name and
+  its subdomains. If the reverse proxy uses a login cookie, make sure
+  that a cookie from a daemon page cannot replace it. For example,
+  give the login server its own host name outside the public host
+  name.
+- There is no configuration key and no environment variable for
+  `--public-url`. Add the option to the `ExecStart` line of the
+  systemd service (see "Run as a systemd user service").
+
 ### Known limits
 
 - Routing happens per connection, not per request. After the first
@@ -561,8 +613,10 @@ Light) by design.
   makes WebSockets, SSE and streaming responses work). A client that
   reuses one keep-alive connection for a different host name stays on
   the first backend; browsers do not do this over plain HTTP/1.1.
-- HTTP/1.x only. No TLS and no HTTP/2 on the proxy port. Non-HTTP
-  protocols still need `[[port_forwards]]`.
+- HTTP/1.x only. No TLS and no HTTP/2 on the proxy port. For TLS, use a
+  reverse proxy (see
+  [Remote Access Through a Reverse Proxy](#remote-access-through-a-reverse-proxy)).
+  Non-HTTP protocols still need `[[port_forwards]]`.
 - The proxy is a foreground process. It does not auto-start; run it in a
   terminal, or wrap it in a
   [systemd user service](#run-as-a-systemd-user-service).
@@ -593,7 +647,10 @@ Light) by design.
   allow-lists may reject `*.localhost` names; Vite allows `.localhost`
   subdomains by default.
 - Every local process can reach every exposed daemon through the proxy.
-  This is the same exposure as loopback port forwards today.
+  This is the same exposure as loopback port forwards today. With
+  `--public-url`, every client that passes the reverse proxy can
+  reach them too (see
+  [Remote Access Through a Reverse Proxy](#remote-access-through-a-reverse-proxy)).
 
 ## Host Entries
 
