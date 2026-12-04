@@ -9,7 +9,7 @@
 <p align="center">
   <a href="https://github.com/Embedded-Focus/agent-circus/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/Embedded-Focus/agent-circus/ci.yml?style=for-the-badge&logo=github" alt="CI" height="28" /></a>
   <a href="https://github.com/Embedded-Focus/agent-circus/actions/workflows/security.yml"><img src="https://img.shields.io/github/actions/workflow/status/Embedded-Focus/agent-circus/security.yml?style=for-the-badge&logo=github" alt="Security" height="28" /></a>
-  <a href="https://github.com/Embedded-Focus/agent-circus/blob/main/LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue.svg?style=for-the-badge" alt="License: MIT" height="28" /></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue.svg?style=for-the-badge" alt="License: MIT" height="28" /></a>
   <a href="pyproject.toml"><img src="https://img.shields.io/badge/python-3.11%2B-3776AB.svg?style=for-the-badge&logo=python" alt="Python 3.11+" height="28" /></a>
   <a href="https://github.com/Embedded-Focus/agent-circus/security/dependabot"><img src="https://img.shields.io/badge/dependabot-enabled-025e8c.svg?style=for-the-badge&logo=dependabot" alt="Dependabot" height="28" /></a>
   <a href="https://microsandbox.dev/"><img src="https://img.shields.io/badge/runtime-Microsandbox-0A7EA4.svg?style=for-the-badge" alt="Microsandbox" height="28" /></a>

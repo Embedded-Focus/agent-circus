@@ -1,12 +1,12 @@
 [build-system]
-requires = ["hatchling"]
+requires = ["hatchling", "hatch-fancy-pypi-readme>=25.1"]
 build-backend = "hatchling.build"
 
 [project]
 name = "agent-circus"
 version = "2.0.0rc6"
 description = "Run AI coding agents in Microsandbox micro-VMs"
-readme = "README.md"
+dynamic = ["readme"]
 requires-python = ">=3.11"
 license = "MIT"
 license-files = ["LICENSE"]
@@ -45,6 +45,31 @@ Issues = "https://github.com/Embedded-Focus/agent-circus/issues"
 
 [project.scripts]
 agent-circus = "agent_circus.cli:run_cli"
+
+# Build the PyPI readme from README.md. PyPI keeps the HTML header, but
+# cannot resolve relative paths, so point them at the release tag on
+# GitHub. publish-pypi.yml only builds a version whose v<version> tag
+# exists; builds of an untagged version get dead links.
+[tool.hatch.metadata.hooks.fancy-pypi-readme]
+content-type = "text/markdown"
+
+[[tool.hatch.metadata.hooks.fancy-pypi-readme.fragments]]
+path = "README.md"
+
+# Images: raw file URLs, because a blob URL serves an HTML page.
+[[tool.hatch.metadata.hooks.fancy-pypi-readme.substitutions]]
+pattern = '(src|srcset)="(?!https?://)([^"]+)"'
+replacement = '\1="https://raw.githubusercontent.com/Embedded-Focus/agent-circus/v$HFPR_VERSION/\2"'
+
+# HTML links: GitHub page URLs. Same-page anchors stay as they are.
+[[tool.hatch.metadata.hooks.fancy-pypi-readme.substitutions]]
+pattern = 'href="(?!https?://|#|mailto:)([^"]+)"'
+replacement = 'href="https://github.com/Embedded-Focus/agent-circus/blob/v$HFPR_VERSION/\1"'
+
+# Markdown links, but not Markdown images: GitHub page URLs.
+[[tool.hatch.metadata.hooks.fancy-pypi-readme.substitutions]]
+pattern = '(?<!!)\[([^\]]+)\]\((?!https?://|#|mailto:)([^)\s]+)\)'
+replacement = '[\1](https://github.com/Embedded-Focus/agent-circus/blob/v$HFPR_VERSION/\2)'
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/agent_circus"]
