@@ -475,6 +475,7 @@ finds comes with a copyable command:
 | Daemon failed (crash limit) | `agent-circus daemon restart <name>` |
 | Daemon runs but port is closed | `agent-circus daemon logs <name>` |
 | Daemon is stopped | `agent-circus daemon start <name>` |
+| msb reports no metrics for the sandbox ([known issue](known-issues.md#no-resource-metrics-after-a-host-suspend)) | `agent-circus stop && agent-circus start` |
 
 Security: the dashboard answers only on the loopback names
 (`localhost`, `127.0.0.1`, `[::1]`), is read-only, and is served with a

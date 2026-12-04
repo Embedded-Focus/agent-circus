@@ -287,6 +287,11 @@ path in the configuration contains files. agent-circus fails the boot when a
 host path does not exist or is not a directory, but it cannot see inside
 the directory, so an empty source produces an empty guest directory.
 
+If the dashboard shows "Not available" for CPU, RAM, and root disk of a
+running sandbox, but it shows the Docker disk, read
+[Known Issues](known-issues.md#no-resource-metrics-after-a-host-suspend).
+A host suspend is a known cause. Restart the sandbox to fix it.
+
 When a command fails and you cannot tell why, run `agent-circus doctor`.
 It reports the workspace, configuration, and sandbox health with a remedy
 for each problem. Warnings can describe optional or currently harmless
