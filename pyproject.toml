@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "agent-circus"
-version = "2.0.0rc6"
+version = "2.0.0rc7"
 description = "Run AI coding agents in Microsandbox micro-VMs"
 dynamic = ["readme"]
 requires-python = ">=3.11"

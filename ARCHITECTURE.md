@@ -527,7 +527,7 @@ Implemented. See `plan-msb-s6.md`.
 | Branch | Content | Versions | Tags | Published to |
 |---|---|---|---|---|
 | `v1` | Docker/Podman implementation, security updates only | `1.0.x` | `v1.0.x` | PyPI |
-| `develop` | microsandbox implementation, new and not yet battle-tested | `2.Y.ZaN`, `bN`, `rcN` | `v2.0.0rc6`, ... | PyPI, as pre-release |
+| `develop` | microsandbox implementation, new and not yet battle-tested | `2.Y.ZaN`, `bN`, `rcN` | `v2.0.0rc7`, ... | PyPI, as pre-release |
 | `main` | microsandbox implementation, battle-tested | `2.Y.Z` | `v2.Y.Z` | PyPI |
 
 A fix raises `PATCH`, a backward-compatible feature raises `MINOR`, a
