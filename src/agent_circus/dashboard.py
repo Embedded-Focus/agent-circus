@@ -268,7 +268,7 @@ def build_daemon_views(
     return views
 
 
-def build_hints(sandbox: dict) -> list[dict]:
+def build_hints(sandbox: dict, *, metrics_missing: bool = False) -> list[dict]:
     """Build the "what to do now" hints of one sandbox view.
 
     Every hint carries a copyable command; commands are prefixed with
@@ -277,6 +277,9 @@ def build_hints(sandbox: dict) -> list[dict]:
 
     :param sandbox: A sandbox view dict (as built by
         :func:`build_sandbox_view`, with ``hints`` not yet set).
+    :param metrics_missing: ``True`` when ``msb metrics`` ran and gave a
+        usable document, but it has no record for this sandbox. Only
+        a running sandbox gets the resulting hint.
     :returns: A list of ``{"level", "text", "command"}`` dicts.
     """
     if not sandbox.get("managed"):
@@ -320,6 +323,20 @@ def build_hints(sandbox: dict) -> list[dict]:
                 "text": "The router is older than this agent-circus. Daemon "
                 "details are not available.",
                 "command": command("agent-circus up"),
+            }
+        )
+    if metrics_missing and sandbox.get("running"):
+        # msb 0.8.4 keeps writing the sample of a VM that ran through a
+        # host suspend, but `msb metrics` no longer reports it; only a
+        # new VM process gets a sample that msb accepts again. See
+        # docs/known-issues.md.
+        hints.append(
+            {
+                "level": "info",
+                "text": "msb reports no CPU, RAM or root disk metrics for "
+                "this sandbox. A known cause is a host suspend. Restart "
+                "the sandbox to get them back.",
+                "command": command("agent-circus stop && agent-circus start"),
             }
         )
     for daemon in sandbox.get("daemons", []):
@@ -443,6 +460,7 @@ def build_sandbox_view(
     *,
     metrics: SandboxMetrics | None = None,
     sampled_at: float | None = None,
+    metrics_missing: bool = False,
 ) -> dict:
     """Build the dashboard view dict of one sandbox.
 
@@ -455,6 +473,8 @@ def build_sandbox_view(
     :param metrics: Host resource sample, or ``None`` when unavailable.
     :param sampled_at: Epoch-seconds time of the collector refresh, used
         as the ``resources.sampled_at`` value.
+    :param metrics_missing: ``True`` when a usable ``msb metrics``
+        document has no record for this sandbox (see :func:`build_hints`).
     :returns: The sandbox view dict with ``hints`` and ``resources`` keys.
     """
     running = (info.status or "").lower() == "running"
@@ -517,7 +537,7 @@ def build_sandbox_view(
     view["resources"] = build_sandbox_resources(
         running, metrics, router, sampled_at if sampled_at is not None else 0.0
     )
-    view["hints"] = build_hints(view)
+    view["hints"] = build_hints(view, metrics_missing=metrics_missing)
     return view
 
 
@@ -662,6 +682,9 @@ class DashboardCollector:
 
         routers = await asyncio.gather(*(router_for(info) for info in infos))
         metrics = await self._collect_metrics()
+        # Only a usable document can prove that a record is missing; a
+        # failed command already shows the metrics banner instead.
+        metrics_usable = self._metrics_error is None
         if (
             self._metrics_error is None
             and not metrics
@@ -676,6 +699,7 @@ class DashboardCollector:
                 self._proxy_port,
                 metrics=metrics.get(info.name),
                 sampled_at=self._generated_at,
+                metrics_missing=metrics_usable and info.name not in metrics,
             )
             for info, router in zip(infos, routers)
         ]

@@ -390,6 +390,28 @@ def test_build_hints_stopped_daemon():
     assert hint["command"].endswith("agent-circus daemon start web")
 
 
+def test_build_hints_missing_metrics_suggests_restart():
+    info = SandboxInfo(name="agents-foo", status="Running", created_at=1.0)
+    view = build_sandbox_view(
+        info, inspect_facts(INSPECT_JSON), "outdated", 7700, metrics_missing=True
+    )
+    hints = [h for h in view["hints"] if "metrics" in h["text"]]
+    assert len(hints) == 1
+    assert hints[0]["level"] == "info"
+    assert "host suspend" in hints[0]["text"]
+    assert hints[0]["command"] == (
+        "cd /home/u/src/foo && agent-circus stop && agent-circus start"
+    )
+
+
+def test_build_hints_missing_metrics_ignored_for_stopped_sandbox():
+    info = SandboxInfo(name="agents-foo", status="Stopped", created_at=1.0)
+    view = build_sandbox_view(
+        info, inspect_facts(INSPECT_JSON), None, 7700, metrics_missing=True
+    )
+    assert all("metrics" not in h["text"] for h in view["hints"])
+
+
 def test_build_hints_quotes_workspace_with_spaces():
     facts = InspectFacts(
         ports=(),
@@ -1147,6 +1169,57 @@ def test_collector_warns_when_running_sandbox_has_no_metrics_record():
     assert views and views[0]["resources"] is None
     assert refresh_error is None
     assert metrics_error == "msb metrics returned no running sandbox records"
+
+
+def _metrics_hints(view):
+    """Hints of *view* about missing msb metrics."""
+    return [h for h in view["hints"] if "metrics" in h["text"]]
+
+
+def test_collector_hints_restart_for_running_sandbox_without_metrics_record():
+    FakeInvoker.behavior = {
+        "list_output": json.dumps(
+            [
+                {"name": "agents-a", "status": "Running", "created_at": 1.0},
+                {"name": "agents-b", "status": "Running", "created_at": 2.0},
+            ]
+        ),
+        "inspect_json": INSPECT_JSON,
+        "metrics_output": json.dumps([_metrics_entry("agents-a")]),
+    }
+    collector, _, _ = _collector()
+    views, _, _, metrics_error = asyncio.run(collector.sandboxes())
+    by_name = {v["name"]: v for v in views}
+    assert metrics_error is None
+    assert _metrics_hints(by_name["agents-a"]) == []
+    assert len(_metrics_hints(by_name["agents-b"])) == 1
+
+
+def test_collector_hints_restart_when_metrics_document_is_empty():
+    FakeInvoker.behavior = {
+        "list_output": json.dumps(
+            [{"name": "agents-foo", "status": "Running", "created_at": 1.0}]
+        ),
+        "inspect_json": INSPECT_JSON,
+        "metrics_output": "[]",
+    }
+    collector, _, _ = _collector()
+    views, _, _, _ = asyncio.run(collector.sandboxes())
+    assert len(_metrics_hints(views[0])) == 1
+
+
+def test_collector_no_restart_hint_when_metrics_command_fails():
+    FakeInvoker.behavior = {
+        "list_output": json.dumps(
+            [{"name": "agents-foo", "status": "Running", "created_at": 1.0}]
+        ),
+        "inspect_json": INSPECT_JSON,
+        "metrics_rc": 1,
+    }
+    collector, _, _ = _collector()
+    views, _, _, metrics_error = asyncio.run(collector.sandboxes())
+    assert metrics_error == "msb metrics failed"
+    assert _metrics_hints(views[0]) == []
 
 
 def test_collector_metrics_cached_within_interval():
