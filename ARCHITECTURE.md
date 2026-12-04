@@ -70,14 +70,16 @@ flowchart LR
         guest["all harnesses + dockerd<br/>+ SSH agent bridge + circus-router"]
     end
 
-    user --> ac
-    cfg --> ac
-    ac --> tpl_mc
-    ac --> builder
-    ac --> msbwheel --> msb --> guest
-    proxy -. per-connection splice .-> guest
-    hostfiles -. mounts / msb copy .-> guest
-    agent -. vsock route .-> guest
+    user -- "runs CLI commands" --> ac
+    cfg -- "provides configuration" --> ac
+    ac -- "ships image recipe" --> tpl_mc
+    ac -- "runs image build" --> builder
+    ac -- "bundles msb wheel" --> msbwheel
+    msbwheel -- "provides msb binary" --> msb
+    msb -- "creates and runs sandbox" --> guest
+    proxy -. "per-connection TCP splice" .-> guest
+    hostfiles -. "bind mounts / msb copy" .-> guest
+    agent -. "vsock route" .-> guest
 ```
 
 ## 4. agent-circus
@@ -147,17 +149,17 @@ flowchart TB
     msb["msb.py<br/>resolve binary, version check,<br/>MsbInvoker, remediation hints"]
     tpl["templates/Dockerfile.msb-agents"]
 
-    cli --> config & envs
-    cli --> sandbox & execb & images & ps
-    cli --> ssh & hosts & hostports & tracing & gitc
-    cli --> proxyb & routerb
-    cli --> skills
-    proxyb --> stats & dash
-    dash --> webshell
-    cli --> msb
-    images --> tpl
-    sandbox --> config
-    ssh --> config
+    cli -- "parses and layers" --> config & envs
+    cli -- "builds msb argv" --> sandbox & execb & images & ps
+    cli -- "applies feature state" --> ssh & hosts & hostports & tracing & gitc
+    cli -- "installs proxy + router" --> proxyb & routerb
+    cli -- "installs system skills" --> skills
+    proxyb -- "connection records" --> stats & dash
+    dash -- "opens browser shells" --> webshell
+    cli -- "resolves and invokes" --> msb
+    images -- "builds image from" --> tpl
+    sandbox -- "validates mounts against" --> config
+    ssh -- "reads layered config" --> config
 ```
 
 ### 4.3 Internal view: `up` / `exec` boot sequence
@@ -222,14 +224,14 @@ flowchart TB
         msbdir["/.msb: scripts/, tls/, heartbeat.json, rootfs"]
         disks["/workspace (bind), /workspaces/&lt;name&gt; (bind),<br/>/root/.claude, /root/.codex (bind),<br/>/var/lib/docker (mount-owned ext4 disk,<br/>or named volume with docker_disk_persist)"]
     end
-    init --> agentd
-    init --> ca --> dockerd
-    init --> socat
-    init --> execs
-    init --> daemons
-    init --> router
-    daemons -. "127.0.0.1:port" .-> router
-    msbdir -. read by .-> ca
+    init -- "supervises" --> agentd
+    init -- "runs oneshot" --> ca -- "starts after CA import" --> dockerd
+    init -- "starts longrun" --> socat
+    init -- "parents exec processes" --> execs
+    init -- "starts runtime services" --> daemons
+    init -- "starts runtime service" --> router
+    daemons -. "serve on 127.0.0.1:port" .-> router
+    msbdir -. "provides ca.pem" .-> ca
 ```
 
 Notes:
@@ -285,8 +287,11 @@ flowchart LR
     gsock["/run/ssh-agent.sock (0600 root)"]
     tools["ssh, git over SSH<br/>SSH_AUTH_SOCK=/run/ssh-agent.sock"]
 
-    hostagent -- "repointed on every up/start/exec" --- link
-    link --> route --> bridge --> gsock --> tools
+    hostagent -- "symlink target, repointed on every up/start/exec" --- link
+    link -- "forwarded over vsock" --> route
+    route -- "reaches guest at CID 2:22022" --> bridge
+    bridge -- "exposes guest socket" --> gsock
+    gsock -- "SSH_AUTH_SOCK for" --> tools
 ```
 
 - Why: a socket file bind-mounted into a microVM does not carry
@@ -304,16 +309,17 @@ flowchart LR
 
 ```mermaid
 flowchart LR
-    ed["Editor / ACP client"] -- stdin/stdout bytes --> pump
+    ed["Editor / ACP client"] -- "ACP stdin/stdout bytes" --> pump
     subgraph mc["agent-circus exec --acp"]
         env["env map:<br/>passthrough -> SSH_AUTH_SOCK -> -e"]
         argv["build_exec_args(acp=True)<br/>--stream --quiet, no PTY"]
         pump["run_acp_stream()<br/>byte-faithful stdin/stdout pump,<br/>stderr pump, watchdog"]
         trace["TraceSession (optional)<br/>resource samples, transport events,<br/>raw payloads (opt-in)"]
     end
-    env --> argv --> pump
+    env -- "computed env" --> argv
+    argv -- "msb exec argv" --> pump
     pump -- "msb exec ... -- &lt;harness&gt;" --> guest["guest harness (e.g. pi-acp)"]
-    pump -. events .-> trace
+    pump -. "transport events, payloads" .-> trace
 ```
 
 In ACP mode, stdout carries only ACP bytes and warnings go to the log
