@@ -561,19 +561,25 @@ def test_session_runs_and_reports_exit_code():
             assert ready["type"] == "ready"
             assert ready["sandbox"] == "agents-foo"
             # Read until the child echoed our input or the session ended.
+            # PTY output arrives in chunks of whatever is buffered, so the
+            # trailing "\r\n" can ride in its own frame after the echo.
+            # The exit message is a text frame and only follows after the
+            # output hit EOF, so extra binary frames in between are fine.
+            echoed = False
             while True:
                 message = await asyncio.wait_for(ws.recv(), 5)
                 if isinstance(message, bytes) and b"SHELL-READY" in message:
                     await ws.send(b"input\n")
                     continue
                 if isinstance(message, bytes) and b"ECHO:input" in message:
-                    code = json.loads(await asyncio.wait_for(ws.recv(), 5))
-                    assert code["type"] == "exit"
-                    assert code["code"] == 0
-                    return "echoed"
+                    echoed = True
+                    continue
                 if isinstance(message, str):
                     data = json.loads(message)
                     if data.get("type") == "exit":
+                        if echoed:
+                            assert data["code"] == 0
+                            return "echoed"
                         return "exited"
             # Wait for the normal close (1000).
             assert await _await_close(ws) == 1000
