@@ -140,6 +140,27 @@ Signed-off-by: <name> <email>
 - The `Signed-off-by:` trailer is a DCO statement, not a GPG signature;
   it is compatible with `--no-gpg-sign`.
 
+## Version Bumps
+
+Version bumps prepare a release (for example `2.0.0rc7`). Look at a
+previous bump commit (`git log --grep="bump version"`) to see the
+current set of files, because it can grow over time. The known places:
+
+- `pyproject.toml`: the `version` field of the `agent-circus` package.
+- `uv.lock`: refresh with `uv lock` after editing `pyproject.toml`; do
+  not edit the lock file by hand.
+- `docs/basics.md`: the pre-release example and the `uv tool install`
+  and `uvx` example commands.
+- `ARCHITECTURE.md`: the example tag in the branch/version table.
+- `.github/workflows/publish-pypi.yml`: the example tag in the
+  pre-release tag check error message.
+
+Use `git grep "<old-version>"` to find new places that hard-code the
+version. Ignore local artifacts such as `dist/`, `.agent-circus/`,
+`.agent-shell/`, and `.devenv/`; they are not tracked.
+
+Commit the bump as one `chore: bump version to <version>` commit.
+
 ## Testing Patterns
 
 - Naming: `test_<feature>_<scenario>.py`, test functions `test_<action>_<expected_outcome>`
