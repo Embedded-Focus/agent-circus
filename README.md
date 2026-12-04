@@ -6,15 +6,16 @@
 
 *Run AI coding agents in Microsandbox micro-VMs with one configuration file.*
 
-[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](https://github.com/Embedded-Focus/agent-circus/blob/main/LICENSE)
-[![CI](https://github.com/Embedded-Focus/agent-circus/actions/workflows/ci.yml/badge.svg)](https://github.com/Embedded-Focus/agent-circus/actions/workflows/ci.yml)
-[![Security](https://github.com/Embedded-Focus/agent-circus/actions/workflows/security.yml/badge.svg)](https://github.com/Embedded-Focus/agent-circus/actions/workflows/security.yml)
-[![Dependabot](https://img.shields.io/badge/dependabot-enabled-025e8c?logo=dependabot)](https://github.com/Embedded-Focus/agent-circus/security/dependabot)
-[![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-3776AB?logo=python&logoColor=white)](pyproject.toml)
-[![Microsandbox](https://img.shields.io/badge/runtime-Microsandbox-0A7EA4)](https://microsandbox.dev/)
-[![uv](https://img.shields.io/badge/uv-supported-DE5FE9)](https://docs.astral.sh/uv/)
-[![Last commit](https://img.shields.io/github/last-commit/Embedded-Focus/agent-circus?logo=github)](https://github.com/Embedded-Focus/agent-circus/commits/main)
-![Agents: Claude Code · Codex · OpenCode · Pi](https://img.shields.io/badge/agents-Claude%20Code%20%C2%B7%20Codex%20%C2%B7%20OpenCode%20%C2%B7%20Pi-lightgrey)
+<p align="center">
+  <a href="https://github.com/Embedded-Focus/agent-circus/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/Embedded-Focus/agent-circus/ci.yml?style=for-the-badge&logo=github" alt="CI" height="28" /></a>
+  <a href="https://github.com/Embedded-Focus/agent-circus/actions/workflows/security.yml"><img src="https://img.shields.io/github/actions/workflow/status/Embedded-Focus/agent-circus/security.yml?style=for-the-badge&logo=github" alt="Security" height="28" /></a>
+  <a href="https://github.com/Embedded-Focus/agent-circus/blob/main/LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue.svg?style=for-the-badge" alt="License: MIT" height="28" /></a>
+  <a href="pyproject.toml"><img src="https://img.shields.io/badge/python-3.11%2B-3776AB.svg?style=for-the-badge&logo=python" alt="Python 3.11+" height="28" /></a>
+  <a href="https://github.com/Embedded-Focus/agent-circus/security/dependabot"><img src="https://img.shields.io/badge/dependabot-enabled-025e8c.svg?style=for-the-badge&logo=dependabot" alt="Dependabot" height="28" /></a>
+  <a href="https://microsandbox.dev/"><img src="https://img.shields.io/badge/runtime-Microsandbox-0A7EA4.svg?style=for-the-badge" alt="Microsandbox" height="28" /></a>
+  <a href="https://docs.astral.sh/uv/"><img src="https://img.shields.io/badge/uv-supported-DE5FE9.svg?style=for-the-badge" alt="uv" height="28" /></a>
+  <a href="https://github.com/Embedded-Focus/agent-circus/commits/main"><img src="https://img.shields.io/github/last-commit/Embedded-Focus/agent-circus?style=for-the-badge&logo=github" alt="Last commit" height="28" /></a>
+</p>
 
 **[Features](#features)** ·
 **[Getting Started](#getting-started)** ·
