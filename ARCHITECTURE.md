@@ -3,20 +3,25 @@
 This document describes how the repository is structured, how the tool
 works internally, and what we learned while building it. It is written
 for developers and coding agents that continue work on the repository.
-User-facing documentation lives in `README.md` and `docs/`; migration
-help for 1.x users in `MIGRATING.md`. Working rules for agents live in `AGENTS.md`.
+User-facing documentation lives in `README.md` and `docs/`. Migration
+help for 1.x users lives in `MIGRATING.md`. Working rules for agents live in
+`AGENTS.md`.
 
-Last updated: 2026-11-20.
+Last updated: 2026-12-04.
 
 ## 1. Purpose
 
 The repository ships one Python distribution (`agent-circus`, see
-`pyproject.toml`) with one CLI that runs AI coding-agent harnesses
+`pyproject.toml`) with one CLI. The CLI runs AI coding-agent harnesses
 (Claude Code, Codex, OpenCode, Pi) in isolation:
 
 | CLI | Isolation | Backend |
 |---|---|---|
 | `agent-circus` | One microVM per workspace, all harnesses inside | microsandbox (`msb` CLI, bundled in the `microsandbox` wheel) |
+
+A sandbox is a microVM that msb creates and runs. One word, one
+meaning: this document says sandbox for the microVM and guest for the
+system inside it.
 
 The maintainer script `scripts/update_templates.py` refreshes pinned
 tool versions in the bundled msb-agents Dockerfile. It is not part of
@@ -25,8 +30,20 @@ the wheel.
 The CLI reads the project config file `.agent-circus/config.toml`, plus
 a user-global layer at `$XDG_CONFIG_HOME/agent-circus/config.toml`. It
 interprets only the keys it supports and ignores the rest (unsupported
-top-level keys are logged as warnings). agent-circus-specific settings
-live under `[msb]`.
+top-level keys are logged as warnings). Settings that map directly to
+msb live under `[msb]`. All other agent-circus settings live at the top
+level. See `docs/configuration.md` for the full reference.
+
+The CLI provides these command groups:
+
+- Project and sandbox lifecycle: `init`, `up`, `stop`, `start`,
+  `destroy`, `rm`, `exec`.
+- Image and volumes: `build`, `import`, `volumes`.
+- Observation: `version`, `ps`, `doctor`, `logs`.
+- Host services: `proxy` (with the dashboard and browser shell), `urls`,
+  `dashboard`.
+- Guest services: `daemons` (start, stop, restart, logs), `hooks`
+  (run, logs).
 
 ## 2. Repository layout
 
@@ -86,42 +103,50 @@ flowchart LR
 
 ### 4.1 Concepts
 
-- **One project per workspace, one sandbox per project.** The project
-  name (`[project] name` or the sanitized workspace directory name) is
-  the public identifier; the internal sandbox name is
-  `agents-<project name>` (`projects.resolve_project_identity`). A
-  sandbox belongs to agent-circus only when its name is valid and it
-  has exactly one bind mount at `/workspace`; the mount's host side is
-  the recorded workspace that every workspace-scoped command verifies
-  (`projects.py` owns this rule). Configuration parsing rejects any
-  `[msb.mounts]` `"."` destination other than `/workspace`, so an
-  unusable sandbox cannot be created.
-- **The guest runs as root.** Guest paths for user config are under
-  `/root` (e.g. `/root/.claude`, `/root/.ssh`).
-- **msb is driven only through its CLI.** Every msb call goes through
-  `msb.MsbInvoker` with argv lists produced by **pure builders**
-  (`sandbox.py`, `exec_.py`, `images.py`). Builders are unit-tested without
-  msb; the CLI module wires them together.
-- **msb binary resolution** (`msb.py`): `[msb] binary` > the binary
-  bundled in the `microsandbox` wheel > `msb` on `PATH`. A version drift
-  warning applies only to non-bundled binaries; the expected version is
-  the installed `microsandbox` distribution (no hard-coded fallback).
-- **Image:** `Dockerfile.msb-agents` (Debian slim Node base, uv,
-  static dockerd from the dind image, apt packages incl. `openssh-client`
-  and `socat`, agents pinned by version). Built on the host with podman
-  (default) or docker, exported as tar, imported with `msb load`.
-- **Boot path:** always `msb run --detach --init auto` (never
-  `msb create`), so s6-overlay becomes PID 1 and starts the services.
+One project per workspace, one sandbox per project. The project name
+(`[project] name` or the sanitized workspace directory name) is the
+public identifier. The internal sandbox name is `agents-<project name>`
+(`projects.resolve_project_identity`). A sandbox belongs to agent-circus
+only when its name is valid and it has exactly one bind mount at
+`/workspace`. The host side of that mount is the recorded workspace, and
+every workspace-scoped command verifies it (`projects.py` owns this
+rule). Configuration parsing rejects any `[msb.mounts]` `"."`
+destination other than `/workspace`, so an unusable sandbox cannot be
+created.
+
+The guest runs as root. Guest paths for user config are under `/root`
+(for example `/root/.claude`, `/root/.ssh`).
+
+msb is driven only through its CLI. Every msb call goes through
+`msb.MsbInvoker` with argv lists produced by pure builders
+(`sandbox.py`, `exec_.py`, `images.py`). Builders are unit-tested
+without msb. The CLI module wires them together.
+
+msb binary resolution (`msb.py`) tries three sources in order:
+`[msb] binary`, then the binary bundled in the `microsandbox` wheel,
+then `msb` on `PATH`. A version drift warning applies only to
+non-bundled binaries. The expected version is the installed
+`microsandbox` distribution (no hard-coded fallback).
+
+The image recipe is `Dockerfile.msb-agents` (Debian slim Node base, uv,
+static dockerd from the dind image, apt packages including
+`openssh-client` and `socat`, agents pinned by version). The host builds
+it with podman or docker (`engines.py` probes both, podman first),
+exports it as tar, and `msb load` imports it.
+
+The boot path is always `msb run --detach --init auto` (never
+`msb create`), so s6-overlay becomes PID 1 and starts the services.
 
 ### 4.2 Internal view: modules
 
 ```mermaid
 flowchart TB
-    cli["cli.py (Typer app)<br/>version, ps, rm, build, import,<br/>up, stop, start, destroy, exec"]
+    cli["cli.py (Typer app)<br/>version, init, ps, doctor, volumes, rm,<br/>build, import, up, stop, logs, start,<br/>destroy, exec, daemons, urls, dashboard,<br/>hooks, proxy"]
 
     subgraph cfg["Configuration"]
         config["config.py<br/>layering, parse_*(), AgentCircusConfig,<br/>effective_mounts, constants"]
         envs["envs.py<br/>env_passthrough, -e parsing, redaction"]
+        projectinit["project_init.py<br/>starter config for agent-circus init"]
     end
 
     subgraph builders["Pure argv builders and parsers"]
@@ -129,6 +154,14 @@ flowchart TB
         execb["exec_.py<br/>msb exec argv, guest scripts<br/>(trust, codex repair, hosts block,<br/>ssh probe), ACP stream pump"]
         images["images.py<br/>host build + msb load argv"]
         ps["ps.py<br/>table / json / quiet output"]
+        volumesb["volumes.py<br/>table / json output for msb volumes"]
+    end
+
+    subgraph lifecycle["Lifecycle, drift, and hooks"]
+        drift["drift.py<br/>shared sandbox-vs-config comparisons<br/>(mounts, ports, disks, host CAs)"]
+        gitworktree["gitworktree.py<br/>detect linked Git worktrees,<br/>mirror helpers"]
+        hooks["hooks.py<br/>provision and startup hooks:<br/>script generation, output parsing"]
+        engines["engines.py<br/>podman/docker probe and selection<br/>for image builds"]
     end
 
     subgraph features["Feature helpers"]
@@ -136,37 +169,53 @@ flowchart TB
         hosts["hosts.py<br/>parse, select, validate,<br/>render host lines"]
         gitc["gitconfig.py<br/>resolve host gitconfig,<br/>check public keys, render<br/>managed gitconfig"]
         hostports["hostports.py<br/>host port availability, pick_free_port"]
-        proxyb["proxy.py<br/>host proxy: *.localhost routing,<br/>RouterResolver (msb inspect cache)"
-        ]
+        proxyb["proxy.py<br/>host proxy: *.localhost routing,<br/>RouterResolver (msb inspect cache)"]
         stats["proxy_stats.py<br/>ConnectionTracker: per-connection<br/>records, route totals, traffic buckets"]
-        dash["dashboard.py / dashboard_http.py<br/>collector (projects only, shared classifier),<br/>view builders, hints, HTTP app for localhost hosts"]
+        dash["dashboard.py / dashboard_http.py<br/>collector, view builders, hints,<br/>HTTP app for localhost hosts"]
+        dashhist["dashboard_history.py<br/>bounded in-memory resource history"]
         webshell["webshell.py / websocket.py<br/>browser shells: token, Origin check,<br/>PTY + msb exec --tty, RFC 6455 server"]
+        browserproto["browser_protocol.py<br/>protocol version shared by the<br/>bundled pages and the proxy"]
+        publicurl["public_url.py<br/>public proxy URL behind a reverse proxy"]
         routerb["router.py<br/>router install script, base64 transport"]
         tracing["tracing.py<br/>TraceSession: resource samples,<br/>ACP transport events, payloads"]
-        skills["system_skills.py / skills_installer.py<br/>system skill store,<br/>mounts, installer sandbox"]
+        skills["skills.py / system_skills.py / skills_installer.py<br/>skill store, mounts, installer sandbox"]
+    end
+
+    subgraph diagnostics["Diagnostics"]
+        doctor["doctor.py<br/>read-only workspace checks"]
+        logs["logs.py<br/>guest log sources and<br/>guest scripts for agent-circus logs"]
     end
 
     msb["msb.py<br/>resolve binary, version check,<br/>MsbInvoker, remediation hints"]
     tpl["templates/Dockerfile.msb-agents"]
 
     cli -- "parses and layers" --> config & envs
-    cli -- "builds msb argv" --> sandbox & execb & images & ps
+    cli -- "builds msb argv" --> sandbox & execb & images & ps & volumesb
+    cli -- "applies lifecycle state" --> drift & gitworktree & hooks & engines
     cli -- "applies feature state" --> ssh & hosts & hostports & tracing & gitc
-    cli -- "installs proxy + router" --> proxyb & routerb
+    cli -- "installs proxy + router" --> proxyb & routerb & publicurl
     cli -- "installs system skills" --> skills
+    cli -- "answers questions" --> doctor & logs
     proxyb -- "connection records" --> stats & dash
+    dash -- "keeps resource history" --> dashhist
+    dash -- "serves bundled pages" --> browserproto
     dash -- "opens browser shells" --> webshell
     cli -- "resolves and invokes" --> msb
     images -- "builds image from" --> tpl
+    engines -- "selects builder for" --> images
     sandbox -- "validates mounts against" --> config
     ssh -- "reads layered config" --> config
 ```
 
+The map shows the main modules. `src/agent_circus/` holds a few more
+small helpers (`exceptions.py`, `utils.py`, `build_info.py`, and
+others).
+
 ### 4.3 Internal view: `up` / `exec` boot sequence
 
 `_ensure_sandbox_running()` in `cli.py` is the core. `up` calls it
-directly; `exec` calls it before running the command, so every `exec`
-also refreshes host-derived state.
+directly. `exec` calls it before running the command, so every `exec`
+also refreshes host-derived state. The order below follows the code.
 
 ```mermaid
 sequenceDiagram
@@ -176,37 +225,43 @@ sequenceDiagram
     participant MSB as msb runtime
     participant Guest as Guest VM
 
-    CLI->>Host: load + validate config, effective_mounts()
+    CLI->>Host: fail on a linked Git worktree (host-side check)
+    CLI->>MSB: resolve project target and sandbox ownership
+    CLI->>Host: repair and warn on worktrees, warn on broken skill links
+    CLI->>Host: validate effective_mounts() and additional_dirs
     CLI->>Host: [ssh] refresh_agent_link() (fatal if no SSH_AUTH_SOCK)
     CLI->>MSB: msb image inspect &lt;tag&gt; (build/import if missing and --build)
     CLI->>MSB: msb list --format json
     alt sandbox running
         Note over CLI,Guest: reuse
     else sandbox stopped
-        CLI->>Host: fail if a forwarded host port is occupied
+        CLI->>Host: warn if the router host port is occupied
         CLI->>MSB: msb start &lt;name&gt;
     else no sandbox
-        CLI->>Host: fail if a forwarded host port is occupied
+        CLI->>Host: fail if the docker volume is attached elsewhere (docker_disk_persist)
         CLI->>MSB: msb run --detach --name ... --volume ... --port ...<br/>--vsock &lt;link&gt;:22022 --env ... --mount-owned/--root-disk ... &lt;image&gt;
         MSB->>Guest: boot, s6-overlay as PID 1 (--init auto), services start
     end
     CLI->>Guest: msb exec: pi trust.json
-    CLI->>Guest: msb copy: agent config files (.claude.json, pi, opencode)
-    CLI->>Guest: msb exec: rewrite managed /etc/hosts block ([hosts])
     CLI->>Guest: msb exec: Claude Code folder trust
     CLI->>Guest: msb exec: codex daemon symlink repair
     CLI->>Guest: msb copy: ~/.ssh/config, known_hosts ([ssh])
     CLI->>Guest: msb exec + msb copy: managed git config, host gitconfig, signing key ([git])
+    CLI->>Guest: msb exec: install the git wrapper for worktree locations ([git])
     CLI->>Guest: msb exec: ssh-add -l probe ([ssh], warn only)
-    CLI->>MSB: msb inspect: drift warnings (config mounts, ports, disks, worktree mirror)
+    CLI->>MSB: msb inspect: drift warnings (config, skills, ports, disks, mounts, host CAs)
     CLI->>Guest: msb exec: docker info until ready (if docker enabled)
+    CLI->>Guest: msb exec: due project hooks (provision new/changed, startup once per boot)
     CLI->>Guest: msb exec: install circus-router s6 service + routes.json (best-effort)
     CLI->>Guest: msb exec: register [[daemons]] with s6, wait for their ports
 ```
 
-All per-boot guest steps are **best-effort**: failures log warnings and
-never block the boot. Host-side validation errors are **fatal** before any
-msb call.
+All per-boot guest steps are best-effort: failures log warnings and
+never block the boot. Host-side validation errors are fatal before any
+msb call. In a sandbox that is already running, agent-circus applies
+the router and daemons only when the command asked for it (`up` with
+daemon sync). A plain `exec` refreshes the state above but does not
+touch them.
 
 ### 4.4 Internal view: inside the guest
 
@@ -234,47 +289,78 @@ flowchart TB
     msbdir -. "provides ca.pem" .-> ca
 ```
 
-Notes:
+The image defines the base services inline in the Dockerfile (with
+`printf`): CA import as a oneshot, SSH agent bridge and dockerd as
+longruns. s6-overlay is PID 1 (`msb run --init auto`) and supervises
+them, and msb's guest agent `/init.krun` keeps running as its child.
+Idle services run `sleep infinity`, because s6 restarts a longrun that
+exits.
 
-- s6-overlay is PID 1 (`msb run --init auto`); msb's guest agent
-  `/init.krun` keeps running as its child. `msb stop` does not reach
-  PID 1 any more (msb 0.7.13 stays `draining`), so `agent-circus stop`
-  runs `kill -TERM 1` in the guest and waits for msb to report the
-  sandbox as stopped (`stop_timeout`), then forces the stop.
-- The services are defined in the Dockerfile (inline `printf`): CA
-  import as a oneshot, SSH agent bridge and dockerd as longruns. Idle
-  services run `sleep infinity`, because s6 restarts a longrun that
-  exits.
-- dockerd needs a real filesystem for `/var/lib/docker` (overlayfs on
-  overlayfs fails). Docker is enabled by `[msb.sandbox] docker_disk`
-  (`--mount-owned /var/lib/docker:kind=disk,size=...`) or a flat root
-  (`root_disk = "flat:..."`). Otherwise the dockerd service logs an
-  explanation and idles.
-- With `docker_disk_persist = true`, the docker disk is a named msb
-  volume `agents-<project>-docker`
-  (`--mount-named <vol>:/var/lib/docker:kind=disk,size=...`) that
-  outlives the sandbox. Before `msb run`, agent-circus reads
-  `msb volume list --format json` and stops on a kind or size mismatch
-  (`msb volume inspect` has no JSON output). msb attaches a disk volume
-  to one sandbox at a time; a refused `msb run` still leaves a sandbox
-  record, which agent-circus removes. `rm`/`destroy` keep the volume
-  unless `--volumes` is given.
-- Go programs (dockerd) cache the system cert pool per process, so CAs
-  must be installed **before** dockerd starts.
-- Daemons (`[[daemons]]`, `daemons.py`) are not baked into the
-  image. After every boot (`up`, `start`; `up` also on a running
-  sandbox), agent-circus runs one install script: it mounts a private
-  tmpfs at `/run/circus-daemons` for the environment files (secrets),
-  writes `/run/service/circus-daemon-<name>/` (`run`, `finish`,
-  `timeout-kill`, `down` when `autostart = false`, `log/run` with
-  s6-log), removes daemons that left the config, and runs
-  `s6-svscanctl -an /run/service`. `/run` is on the root disk, but
-  s6-overlay resets `/run/service` on every boot. Environment files
-  travel base64-encoded in `--env CIRCUS_DAEMON_ENV_<NAME>` of that
-  exec. The `finish` script exits 125 (s6: do not restart) after 5
-  exits within 60 s and leaves a `failed` marker. `agent-circus stop`
-  stops all daemons with `s6-svc -wD -d` before `kill -TERM 1`, because
-  a test daemon got no clean SIGTERM from the s6-overlay shutdown alone.
+#### Shutdown
+
+`msb stop` does not reach PID 1 any more. msb sends `core.shutdown` to
+`/init.krun`, which no longer is PID 1, so msb 0.8.4 keeps the status
+`draining` forever. `agent-circus stop` therefore runs `kill -TERM 1`
+in the guest. It waits for msb to report the sandbox as stopped
+(`stop_timeout`) and forces the stop after that.
+
+#### Docker in the guest
+
+dockerd needs a real filesystem for `/var/lib/docker`, because overlayfs
+on overlayfs fails. Docker is enabled by `[msb.sandbox] docker_disk`
+(`--mount-owned /var/lib/docker:kind=disk,size=...`) or a flat root
+(`root_disk = "flat:..."`). Without one of them, the dockerd service
+logs an explanation and idles.
+
+With `docker_disk_persist = true`, the docker disk is a named msb volume
+`agents-<project>-docker`
+(`--mount-named <vol>:/var/lib/docker:kind=disk,size=...`) that outlives
+the sandbox. Before `msb run`, agent-circus reads
+`msb volume list --format json` and stops on a kind or size mismatch,
+because `msb volume inspect` has no JSON output. msb attaches a disk
+volume to one sandbox at a time. A refused `msb run` still leaves a
+sandbox record, and agent-circus removes that record. `rm`/`destroy`
+keep the volume unless `--volumes` is given. `agent-circus volumes`
+lists the volumes and their capacity.
+
+Go programs (dockerd) cache the system cert pool per process. The CA
+import oneshot therefore runs before dockerd starts.
+
+#### Daemons
+
+Daemons (`[[daemons]]`, `daemons.py`) are not baked into the image.
+After every boot (`up` and `start`), and again on a running sandbox
+during `up`, agent-circus runs one install script. The script does four
+things:
+
+- It mounts a private tmpfs at `/run/circus-daemons` for the environment
+  files (secrets).
+- It writes `/run/service/circus-daemon-<name>/` with `run`, `finish`,
+  `timeout-kill`, `down` (when `autostart = false`), and `log/run` with
+  s6-log. It removes daemons that left the config.
+- It passes the environment files base64-encoded in
+  `--env CIRCUS_DAEMON_ENV_<NAME>` of that exec.
+- It runs `s6-svscanctl -an /run/service` so s6 picks up the changes.
+
+`/run` is on the root disk, but s6-overlay resets `/run/service` on
+every boot. That is why the install runs after every boot.
+
+A daemon that exits often does not restart forever. The `finish` script
+exits 125 (s6: do not restart) after 5 exits within 60 s and leaves a
+`failed` marker. `agent-circus stop` stops all daemons with
+`s6-svc -wD -d` before `kill -TERM 1`. A test daemon got no clean
+SIGTERM from the s6-overlay shutdown alone.
+
+#### Project hooks
+
+Project hooks (`[hooks]`, `hooks.py`) are not baked into the image
+either. agent-circus generates the hook scripts on the host and runs
+them in the guest as `msb exec` calls, after the dockerd check and
+before the router and daemons. A check script in the guest reports
+which hooks are due. The `provision` hook is due when its script is new
+or changed, and the `startup` hook is due once per boot. A due
+`provision` hook runs during `up` and `start`. A plain `exec` only
+reports it.
 
 ### 4.5 Internal view: SSH agent forwarding
 
@@ -294,16 +380,19 @@ flowchart LR
     gsock -- "SSH_AUTH_SOCK for" --> tools
 ```
 
-- Why: a socket file bind-mounted into a microVM does not carry
-  connections; microsandbox has no agent forwarding (`msb ssh` does not
-  support stream-local forwarding). vsock host-socket routes are the
-  building block.
-- Guest `SSH_AUTH_SOCK` is set as sandbox env at creation **and** injected
-  into every `exec` env (after `env_passthrough`, before `-e`), so a host
-  value leaking through a `SSH_*` passthrough glob cannot override it.
-- Pending live check: whether msb re-opens the host path per connection
-  (symlink trick). The bridge runs as an s6 service, so it starts on
-  every boot including `msb start`.
+Why this detour? A socket file bind-mounted into a microVM does not
+carry connections, and microsandbox has no agent forwarding (`msb ssh`
+does not support stream-local forwarding). vsock host-socket routes are
+the building block that remains.
+
+Guest `SSH_AUTH_SOCK` is set as sandbox env at creation. It is also
+injected into every `exec` env, after `env_passthrough` and before
+`-e`. A host value that leaks through a `SSH_*` passthrough glob cannot
+override it.
+
+One live check is still open: does msb re-open the host path per
+connection (the symlink trick)? The bridge runs as an s6 service, so it
+starts on every boot including `msb start`.
 
 ### 4.6 Internal view: `exec` and ACP
 
@@ -322,104 +411,116 @@ flowchart LR
     pump -. "transport events, payloads" .-> trace
 ```
 
-In ACP mode, stdout carries only ACP bytes and warnings go to the log
-file (`[logging] file`), never to stderr (ACP clients treat stderr as an
-error channel). Fatal errors still print to stderr right before exit.
+In ACP mode, stdout carries only ACP bytes. Warnings go to the log
+file (`[logging] file`), never to stderr, because ACP clients treat
+stderr as an error channel. Fatal errors still print to stderr right
+before exit.
 
 ## 5. microsandbox facts we rely on
 
-Docs: <https://docs.microsandbox.dev/llms.txt> (index) and `llms-full.txt`.
-Bundled msb version: see `uv.lock` (0.7.13 at the time of writing).
+Docs: <https://docs.microsandbox.dev/llms.txt> (index) and
+`llms-full.txt`. Bundled msb version: see `uv.lock` (0.8.4 at the time
+of writing).
 
-- `--vsock HOST_UNIX_SOCKET:PORT` exposes a host Unix socket to the guest
-  at host CID 2 (since v0.6.9; local backend only; port 123 reserved).
-- `--trust-host-cas` (YAML `network.trust_host_cas`) copies **all**
-  trusted host root CAs into the guest at start; off by default. Exact
-  guest location is unknown (being investigated, §7.1).
+- `--vsock HOST_UNIX_SOCKET:PORT` exposes a host Unix socket to the
+  guest at host CID 2 (since v0.6.9, local backend only, port 123
+  reserved).
+- `--trust-host-cas` (YAML `network.trust_host_cas`) copies all
+  trusted host root CAs into the guest at start. It is off by default.
+  The exact guest location is unknown (under investigation, §7.1).
 - `--tls-intercept` makes msb's own inspection CA
   (`~/.microsandbox/tls/ca.{crt,key}`) available in the guest at
-  `/.msb/tls/ca.pem`; the `circus-ca-import` service imports it.
-- Rootfs **patches** (`--copy-file`, `--mkdir`, YAML `patches`, incl.
+  `/.msb/tls/ca.pem`. The `circus-ca-import` service imports it.
+- Rootfs patches (`--copy-file`, `--mkdir`, YAML `patches`, including
   `append`) apply before the first boot only.
-- DNS: msb intercepts DNS on the host; no static records. Guest
-  `/etc/hosts` lookups bypass msb's DNS view, so domain-based net rules
-  do not match those names (default mode `public,private` is IP based).
-- `host.microsandbox.internal` reaches the host when the `host` network
-  group is allowed.
-- `--init auto|<path>` hands PID 1 to a real init; persisted across
-  restarts for detached sandboxes. With s6-overlay as PID 1, `msb stop`
-  waits forever (status `draining`, msb 0.7.13): msb sends
-  `core.shutdown` to `/init.krun`, which no longer is PID 1.
-  `kill -TERM 1` in the guest shuts the sandbox down cleanly.
-- `msb ssh` / `msb ssh serve` give SSH access *into* a sandbox; not used.
+- DNS: msb intercepts DNS on the host. There are no static records.
+  Guest `/etc/hosts` lookups bypass msb's DNS view, so domain-based
+  net rules do not match those names (default mode `public,private` is
+  IP based).
+- `host.microsandbox.internal` reaches the host when the `host`
+  network group is allowed.
+- `--init auto|<path>` hands PID 1 to a real init. The choice persists
+  across restarts for detached sandboxes. With s6-overlay as PID 1,
+  `msb stop` waits forever (status `draining`). §4.4 explains why and
+  how agent-circus shuts the sandbox down anyway.
+- `msb ssh` / `msb ssh serve` give SSH access into a sandbox;
+  agent-circus does not use them.
 
 ## 6. Feature status
 
-The user verifies msb behavior on a real KVM host; this container has no
-KVM, docker socket, or msb runtime.
+The user verifies msb behavior on a real KVM host. The development
+container has no KVM, no docker socket, and no msb runtime. See
+`docs/known-issues.md` for problems that live use already found.
 
 | Feature | Status |
 |---|---|
 | Port forwarding, git worktree mirror, pi/Claude workspace trust | implemented |
 | Docker data disk / flat root | implemented, pending live verification |
 | Removal of the hard-coded fallback msb version | implemented (`641608a`) |
-| SSH agent forwarding | implemented (`b0650bc`); open live checks: does msb re-open the symlinked host socket per connection, does the entrypoint run again on `msb start` |
+| SSH agent forwarding | implemented (`b0650bc`). Open live checks: does msb re-open the symlinked host socket per connection, does the entrypoint run again on `msb start` |
 | Host entries | implemented (`809068f`) |
 | CA certificates (`[msb.network] trust_host_cas`) | implemented, pending live verification |
-| Init system (s6-overlay) | implemented; pending live verification (plan-msb-s6.md) |
+| Init system (s6-overlay) | implemented, pending live verification (plan-msb-s6.md) |
 | Daemons (`[[daemons]]`, runtime s6 services) | implemented, pending live verification |
 | Central proxy (`agent-circus proxy`, guest `circus-router`, `agent-circus urls`) | implemented, pending live verification |
 | Dashboard (`http://localhost:7700/`, `agent-circus dashboard`, `_circus` status endpoint) | implemented, pending live verification |
 | Browser shell (`agent-circus proxy --shell`, `/api/shell`, vendored xterm.js) | implemented, pending live verification |
 
+The table lists the bigger features. Newer commands (`init`, `doctor`,
+`logs`, `volumes`, `hooks`) follow the same pattern: implemented and
+unit-tested on the host, verified in live use as they get used. Update
+this table when a live verification resolves.
+
 ## 7. Work in progress
 
 ### 7.1 CA certificates
 
-Implemented via `[msb.network] trust_host_cas`: msb copies every CA that
-the host trusts into the sandbox at creation. See
-[CA Certificates](docs/networking.md#ca-certificates) in the documentation.
+Implemented via `[msb.network] trust_host_cas`: msb copies every CA
+that the host trusts into the sandbox at creation. See
+[CA Certificates](docs/networking.md#ca-certificates) in the
+documentation.
 
 ### 7.2 Init system
 
-Implemented; see `plan-msb-s6.md`.
+Implemented. See `plan-msb-s6.md`.
 
 ## 8. Conventions and working rules
 
 - Run everything through uv: `uv run pytest`, `uv run ruff check`,
-  `uv run ruff format --check`, `uv run ty check`. All must pass before a
-  commit.
+  `uv run ruff format --check`, `uv run ty check`. All must pass before
+  a commit.
 - Commits: Conventional Commits with scope (`feat(agent-circus): ...`),
   imperative subject under 60 characters, exactly one short description
-  paragraph, no AI or tool credit footers, **unsigned**
-  (`uv run git commit --no-gpg-sign`; the user signs). One feature or fix
-  per commit; stage only related files. See `AGENTS.md`.
-- Docstrings in Sphinx style (`:param:`, `:returns:`, `:raises:`); type
-  hints everywhere; call out shortcuts explicitly.
+  paragraph, no AI or tool credit footers, and unsigned
+  (`git commit --no-gpg-sign`). One feature or fix per commit. Stage
+  only related files. See `AGENTS.md`.
+- Docstrings in Sphinx style (`:param:`, `:returns:`, `:raises:`). Type
+  hints everywhere. Call out shortcuts explicitly.
 - Tests: `tests/test_<feature>_<scenario>.py`, functions
   `test_<action>_<expected_outcome>`. CLI tests patch `cli_module`
   (`MsbInvoker` -> `FakeInvoker`, `resolve_msb_binary`, `check_version`)
   and use `typer.testing.CliRunner`. The suite is isolated from the
   ambient user config.
 - Guest shell scripts built in Python receive data as positional
-  arguments (`sh -c SCRIPT sh ARG`), never by string interpolation. Test
-  them by running the script locally against temp files.
+  arguments (`sh -c SCRIPT sh ARG`), never by string interpolation.
+  Test them by running the script locally against temp files.
 
 ## 9. Lessons learned
 
 - `os.path.realpath()` on a symlink follows it. The SSH loop check
-  compared `realpath(link)` and failed on every refresh after the first;
-  compare with only the parent directory resolved (`_resolve_parent`).
-- Shell `printf "%s" "$block"` drops nothing, but callers easily lose the
-  trailing newline; let the guest script add it (`printf "%s\n"`),
-  otherwise the end marker of the hosts block gets glued to the last
+  compared `realpath(link)` and failed on every refresh after the
+  first. Compare with only the parent directory resolved
+  (`_resolve_parent`).
+- Shell `printf "%s" "$block"` drops nothing, but callers easily lose
+  the trailing newline. Let the guest script add it (`printf "%s\n"`).
+  Otherwise the end marker of the hosts block gets glued to the last
   entry.
 - msb flags and JSON schemas change between releases (msb is beta).
   Parsers of `msb list`/`msb inspect` output are defensive and treat
   unknown shapes as "cannot verify" instead of reporting drift.
-- Things that look like host paths inside copied config files (e.g.
-  `IdentityFile`, `UseKeychain` in `~/.ssh/config`) may not work in a
-  Linux guest; document instead of rewriting user files.
+- Things that look like host paths inside copied config files (for
+  example `IdentityFile`, `UseKeychain` in `~/.ssh/config`) may not
+  work in a Linux guest. Document instead of rewriting user files.
 
 ## 10. Branches and releases
 
@@ -431,8 +532,8 @@ Implemented; see `plan-msb-s6.md`.
 
 A fix raises `PATCH`, a backward-compatible feature raises `MINOR`, a
 breaking change raises `MAJOR`. Pre-releases come from `develop` and
-go to PyPI as pre-releases; stable releases come from `main`; TestPyPI
+go to PyPI as pre-releases. Stable releases come from `main`. TestPyPI
 is a manual dry run only. Fixes for both lines are cherry-picked by
-hand; nothing merges between `v1` and `develop`.
-`develop` is merged into `main` when a release candidate has been in
-daily use for about two weeks without blocking bugs.
+hand, and nothing merges between `v1` and `develop`. `develop` is
+merged into `main` when a release candidate has been in daily use for
+about two weeks without blocking bugs.
