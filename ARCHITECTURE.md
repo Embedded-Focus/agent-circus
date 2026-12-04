@@ -228,7 +228,7 @@ flowchart TB
     init --> execs
     init --> daemons
     init --> router
-    daemons -. 127.0.0.1:port .-> router
+    daemons -. "127.0.0.1:port" .-> router
     msbdir -. read by .-> ca
 ```
 
