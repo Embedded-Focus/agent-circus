@@ -73,18 +73,13 @@ and gets security updates only.
         <img src="assets/dashboard-light.png" alt="Dashboard of the central proxy with three projects, their state, daemons, and traffic">
       </picture>
     </td>
-    <!-- Editor screenshot. Remove this comment line and the closing one
-    after taking the screenshot, see assets/demo/README.md.
     <td width="50%">
-      <img src="assets/editor-acp.png" alt="Emacs with a project file on the left and an agent session over ACP on the right">
+      <img src="assets/editor-acp.png" alt="Emacs with three agent sessions over ACP side by side: Pi, Claude, and Codex">
     </td>
-    -->
   </tr>
   <tr>
     <td align="center">The dashboard shows all sandboxes and their details.</td>
-    <!--
-    <td align="center">Editors connect to the agent in the sandbox over ACP.</td>
-    -->
+    <td align="center">Editors connect to the agents in the sandbox over ACP.</td>
   </tr>
 </table>
 
