@@ -8,7 +8,7 @@
 FROM docker.io/library/node:26-slim@sha256:0266f6c9d930c7e62881a56f737231ea23fc02b0e96703da0784a09032f71389 AS base
 
 # uv, pinned to the 0.13.6 multi-arch image digest
-COPY --from=ghcr.io/astral-sh/uv:0.13.12@sha256:9a080616fc96583cc7014041433121eec66b0e00d255a25b4d9ba81397716fbb \
+COPY --from=ghcr.io/astral-sh/uv:0.13.13@sha256:b22461f453ec935bce4a4c3f81f6a0b108868936a28d19ba268187a561bb27af \
     /uv /uvx /usr/local/bin/
 
 # Docker runtime (dockerd + docker CLI + docker-init/docker-proxy +
@@ -263,13 +263,13 @@ ENV NODE_OPTIONS=--max-old-space-size=4096
 RUN --mount=type=cache,target=/root/.npm \
     npm install --global \
         --allow-scripts=@opencode/cli,@anthropic-ai/claude-code \
-        @opencode/cli@2.4.4 \
-        @anthropic-ai/claude-code@2.1.335 \
-        @agentclientprotocol/claude-agent-acp@0.114.0 \
-        @openai/codex@0.173.0 \
+        @opencode/cli@2.4.5 \
+        @anthropic-ai/claude-code@2.1.337 \
+        @agentclientprotocol/claude-agent-acp@0.115.0 \
+        @openai/codex@0.174.0 \
         @agentclientprotocol/codex-acp@2.13.0 \
         @earendil-works/pi-coding-agent@1.8.0 pi-acp@0.0.35 \
-        skills@1.10.0 \
+        skills@1.10.1 \
     && g=/usr/local/lib/node_modules \
     && rm -rf "$g"/@opencode/cli/node_modules/@opencode/cli-* \
     && opencode --version >/dev/null \
