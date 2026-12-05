@@ -27,7 +27,7 @@ dependencies = [
 [package.metadata]
 requires-dist = [
     { name = "gitpython", specifier = ">=3.1.59" },
-    { name = "mistral-vibe", specifier = ">=3.1.4" },
+    { name = "mistral-vibe", specifier = ">=3.1.5" },
 ]
 
 [[package]]
@@ -701,7 +701,7 @@ wheels = [
 
 [[package]]
 name = "mistral-vibe"
-version = "3.1.4"
+version = "3.1.5"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "agent-client-protocol" },
@@ -805,13 +805,13 @@ dependencies = [
     { name = "watchfiles" },
     { name = "websockets" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/9b/39/679f398d13c0736e8c2a0c858dc4a8d00ac6eef01c20f13c275d46fa66f2/mistral_vibe-3.1.4.tar.gz", hash = "sha256:29bebae1b74b5ecd16c59796350f381491d9f10ff876ab6132e4c4d0bef8e5f8", size = 4433850, upload-time = "2026-11-20T16:04:16.89Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/c9/f0/335b0d3c7fc0acf401ef433093da199bb001d4b00e895ba7177c3b6cf949/mistral_vibe-3.1.5.tar.gz", hash = "sha256:b25ac4794a0c6da8a599d33407e9563c4c024a4be0744609e75910f8761ec28c", size = 4648838, upload-time = "2026-11-24T16:50:18.147Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/25/5c/e99ddced93c2baddb9931b9cad30f9b582ea2e66de90f8b8c815479acfde/mistral_vibe-3.1.4-cp312-abi3-macosx_11_0_arm64.whl", hash = "sha256:48efde9fe6de36bac2ee13b93ae06f636507ce41b4ea2135324724db1f239832", size = 39738296, upload-time = "2026-11-20T16:03:59.496Z" },
-    { url = "https://files.pythonhosted.org/packages/e2/9d/092d1e687819273e8d00d22c4c9a881cdcb836ee03ccc04fa1f3287e36b5/mistral_vibe-3.1.4-cp312-abi3-macosx_11_0_x86_64.whl", hash = "sha256:6701299f31fb49b1c7de6ab50f43a8a3da0a2aa7f607e527e9a9c358f8e69ade", size = 40986850, upload-time = "2026-11-20T16:04:02.89Z" },
-    { url = "https://files.pythonhosted.org/packages/5f/29/04157bc49c0cd8d169efba8b74303fdd69314a866ccfaccc15590df2c40e/mistral_vibe-3.1.4-cp312-abi3-manylinux_2_28_aarch64.whl", hash = "sha256:6a5806aab9b0db312bfcc0dfe3a326846a520ff6dff2329697520b4b81d4cf82", size = 74680518, upload-time = "2026-11-20T16:04:06.608Z" },
-    { url = "https://files.pythonhosted.org/packages/49/4d/17de01bbd6b9bf40e89107759fa1a249a119f0fb6c2b7e08bf8aea51b549/mistral_vibe-3.1.4-cp312-abi3-manylinux_2_28_x86_64.whl", hash = "sha256:e9bac639bbcdb0cdf3b79f26e6751d0c1651958a6401ac463a7e4c678a8a31ef", size = 75633342, upload-time = "2026-11-20T16:04:10.937Z" },
-    { url = "https://files.pythonhosted.org/packages/42/a7/3e02d4537b6826780837f0e312b6b006351624364a34b55188043c8ffc4b/mistral_vibe-3.1.4-cp312-abi3-win_amd64.whl", hash = "sha256:595330b3d0c68bca6944a2683b9aec18ee2a198a4c83ea3bd11f93ad3c6e98b9", size = 38130860, upload-time = "2026-11-20T16:04:14.358Z" },
+    { url = "https://files.pythonhosted.org/packages/04/3f/f9a7f4f5af768e8c19330d0ce6f408570017e454c0a3caefda349690c1cd/mistral_vibe-3.1.5-cp312-abi3-macosx_11_0_arm64.whl", hash = "sha256:1810104998afe31b2598d18fcc2b92e41d8a6afdb1c9d4d3a98db6f2bd9d1017", size = 40170701, upload-time = "2026-11-24T16:50:00.808Z" },
+    { url = "https://files.pythonhosted.org/packages/ea/0f/0dcfade71a404aea47b6f038bf6479951c2426046e666973ffa233302314/mistral_vibe-3.1.5-cp312-abi3-macosx_11_0_x86_64.whl", hash = "sha256:afff2fdad8cb9ba3005c061254746bae9a78c543bf90defb5f78f6f18257fe61", size = 41435535, upload-time = "2026-11-24T16:50:04.306Z" },
+    { url = "https://files.pythonhosted.org/packages/cf/35/aef44eb7c3b1a69a4c552b881177bad3e92e09942429f2bb7517be109c7d/mistral_vibe-3.1.5-cp312-abi3-manylinux_2_28_aarch64.whl", hash = "sha256:3d84b4e4c809fec8800c8d3f7bf677453f5fb5a729a7b5b83ceaef706f9945f2", size = 75863901, upload-time = "2026-11-24T16:50:08.159Z" },
+    { url = "https://files.pythonhosted.org/packages/c8/d2/31f6a4d2c1ae98046a27659c92b4690bfd344ef020eee68e6b08cee96199/mistral_vibe-3.1.5-cp312-abi3-manylinux_2_28_x86_64.whl", hash = "sha256:ff9237c3457ef74341fd99f1847649d769d976f3f93bba2a31f950369303e7ca", size = 76850961, upload-time = "2026-11-24T16:50:12.764Z" },
+    { url = "https://files.pythonhosted.org/packages/2e/32/08a20d77d25bc591f521afc86956a28a5d13bffecfff04d08b16d57d7f3b/mistral_vibe-3.1.5-cp312-abi3-win_amd64.whl", hash = "sha256:b2de5e3911c602df4f2e016f7a4a1630897c957f331da1c18764229c0b3aec1b", size = 38492322, upload-time = "2026-11-24T16:50:15.939Z" },
 ]
 
 [[package]]
