@@ -36,7 +36,7 @@ updates:
           - "*"
 
   - package-ecosystem: uv
-    directory: /src/agent_circus/templates/agent-circus
+    directory: /
     target-branch: v1
     schedule:
       interval: weekly
