@@ -1,0 +1,210 @@
+/* Browser shell page. Colour variables mirror dashboard.css; xterm.js
+   creates its own <style> elements at runtime, which the /shell CSP
+   allows via style-src 'unsafe-inline'. The terminal area takes its
+   background from --term-bg, set by shell.js from the chosen theme. */
+
+:root {
+  color-scheme: light;
+  --surface-0: #f7f7f8;
+  --surface-1: #ffffff;
+  --surface-2: #f1f1f3;
+  --border: #e4e4e7;
+  --border-strong: #d4d4d8;
+  --text-primary: #09090b;
+  --text-secondary: #52525b;
+  --text-muted: #6b6b73;
+  --accent: #2563eb;
+  --good: #0ca30c;
+  --serious: #ec835a;
+  --critical: #d03b3b;
+  --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  --sans: "Inter", "InterVariable", system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  --radius-sm: 6px;
+  --shadow-sm: 0 1px 2px rgb(16 24 40 / 0.05);
+  --shadow: 0 4px 12px rgb(16 24 40 / 0.08), 0 1px 3px rgb(16 24 40 / 0.06);
+  --ease: 150ms cubic-bezier(0.2, 0, 0, 1);
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:where(:not([data-theme="light"])) {
+    color-scheme: dark;
+    --surface-0: #0a0a0c;
+    --surface-1: #131316;
+    --surface-2: #1c1c21;
+    --border: #26262c;
+    --border-strong: #3a3a42;
+    --text-primary: #f4f4f5;
+    --text-secondary: #a1a1aa;
+    --text-muted: #8b8b94;
+    --accent: #4b8dff;
+    --shadow-sm: 0 1px 2px rgb(0 0 0 / 0.5);
+    --shadow: 0 4px 16px rgb(0 0 0 / 0.5), 0 0 0 1px rgb(255 255 255 / 0.03);
+  }
+}
+
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --surface-0: #0a0a0c;
+  --surface-1: #131316;
+  --surface-2: #1c1c21;
+  --border: #26262c;
+  --border-strong: #3a3a42;
+  --text-primary: #f4f4f5;
+  --text-secondary: #a1a1aa;
+  --text-muted: #8b8b94;
+  --accent: #4b8dff;
+  --shadow-sm: 0 1px 2px rgb(0 0 0 / 0.5);
+  --shadow: 0 4px 16px rgb(0 0 0 / 0.5), 0 0 0 1px rgb(255 255 255 / 0.03);
+}
+
+html,
+body {
+  height: 100%;
+}
+
+body {
+  margin: 0;
+  display: flex;
+  flex-direction: column;
+  background: var(--surface-1);
+  color: var(--text-primary);
+  font: 14px/1.5 var(--sans);
+  -webkit-font-smoothing: antialiased;
+}
+
+/* Components set their own display value, which overrides the
+   weak browser default for [hidden]. Keep hidden elements hidden. */
+[hidden] {
+  display: none !important;
+}
+
+.mono {
+  font-family: var(--mono);
+  font-size: 13px;
+}
+
+button {
+  font: inherit;
+  color: inherit;
+}
+
+:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.shell-bar {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 12px 20px;
+  background: color-mix(in srgb, var(--surface-0) 82%, transparent);
+  border-bottom: 1px solid var(--border);
+  flex: none;
+}
+
+#shell-back {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 15px;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+  color: var(--text-primary);
+  text-decoration: none;
+}
+
+.shell-bar button,
+.shell-message button {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 26px;
+  padding: 0 10px;
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1;
+  color: var(--text-secondary);
+  background: var(--surface-1);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  box-shadow: var(--shadow-sm);
+  cursor: pointer;
+  transition: background-color var(--ease), border-color var(--ease), color var(--ease);
+}
+
+.shell-bar button:hover,
+.shell-message button:hover {
+  background: var(--surface-2);
+  border-color: var(--border-strong);
+  color: var(--text-primary);
+}
+
+.shell-bar select {
+  height: 26px;
+  padding: 0 10px;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--text-secondary);
+  background: var(--surface-1);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  box-shadow: var(--shadow-sm);
+  cursor: pointer;
+  transition: background-color var(--ease), border-color var(--ease), color var(--ease);
+}
+
+.shell-bar select:hover {
+  background: var(--surface-2);
+  border-color: var(--border-strong);
+  color: var(--text-primary);
+}
+
+.spacer {
+  flex: 1;
+}
+
+#shell-status .ic {
+  font-style: normal;
+}
+
+.st-good .ic { color: var(--good); }
+.st-serious .ic { color: var(--serious); }
+.st-critical .ic { color: var(--critical); }
+.st-neutral .ic { color: var(--text-muted); }
+
+.shell-message {
+  margin: 10px 12px;
+  border: 1px solid color-mix(in srgb, var(--accent) 30%, var(--border));
+  border-left: 3px solid var(--accent);
+  border-radius: var(--radius);
+  background: color-mix(in srgb, var(--accent) 6%, var(--surface-1));
+  color: var(--text-primary);
+  font-size: 13px;
+  padding: 10px 14px;
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+
+#shell-message-text {
+  flex: 1;
+  min-width: 0;
+}
+
+.shell-message code {
+  font-family: var(--mono);
+  font-size: 12px;
+  background: var(--surface-1);
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  padding: 1px 5px;
+}
+
+#terminal {
+  flex: 1;
+  min-height: 0;
+  padding: 4px;
+  background: var(--term-bg, var(--surface-1));
+}

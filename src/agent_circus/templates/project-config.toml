@@ -1,0 +1,43 @@
+# agent-circus project configuration.
+# All keys: https://github.com/Embedded-Focus/agent-circus/blob/main/docs/configuration.md
+#
+# Values in this file override ~/.config/agent-circus/config.toml key
+# by key. Uncomment only what this project needs.
+
+# Host variables to pass into the sandbox. Secrets stay on the host.
+# env_passthrough = ["ANTHROPIC_API_KEY", "OPENAI_API_KEY"]
+
+[project]
+# The fixed name keeps the same sandbox if you rename the directory.
+name = "__PROJECT_NAME__"
+
+# [env]                                 # variables without secrets
+# EXAMPLE = "value"
+
+# [agent]
+# command = ["pi"]                      # default program for "exec"
+
+# [msb.sandbox]
+# memory = "4G"
+# cpus = 1
+# docker_disk = "10G"                   # enables Docker in the sandbox
+
+# [msb.network]
+# mode = "public,private"               # default: full network access
+
+# [hooks]
+# provision = "apt-get update && apt-get install -y ripgrep"  # once per sandbox
+# startup = "uv sync"                   # once per boot
+
+# [[additional_dirs]]                   # mounted at /workspaces/<name>
+# path = "/home/user/shared-libs"       # absolute host path, no "~"
+# readonly = true                       # default: false
+# name = "shared-libs"                  # default: the last part of path
+
+# [[port_forwards]]
+# guest_port = 8000                     # published on 127.0.0.1:8000
+
+# [[daemons]]
+# name = "dev-server"
+# command = ["npm", "run", "dev"]
+# port = 3000

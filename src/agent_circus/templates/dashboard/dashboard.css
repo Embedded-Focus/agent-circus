@@ -1,0 +1,1354 @@
+/* agent-circus dashboard. Status colours appear only with an icon and a
+   label; text never takes a status colour. */
+
+:root {
+  color-scheme: light;
+  --surface-0: #f7f7f8;   /* page */
+  --surface-1: #ffffff;   /* cards, tables */
+  --surface-2: #f1f1f3;   /* hover, table header, inset controls */
+  --border: #e4e4e7;
+  --border-strong: #d4d4d8;
+  --text-primary: #09090b;
+  --text-secondary: #52525b;
+  --text-muted: #6b6b73;
+  --accent: #2563eb;
+  --metric-cpu: #2a78d6;        /* detail chart and sparkline lines */
+  --metric-memory: #7a52c7;
+  --metric-disk-root: #0e8a8a;
+  --metric-disk-docker: #b8488f;
+  --good: #0ca30c;
+  --warning: #fab219;
+  --serious: #ec835a;
+  --critical: #d03b3b;
+  --neutral: #9a9993;
+  --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  --sans: "Inter", "InterVariable", system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  --radius-sm: 6px;
+  --radius: 10px;
+  --radius-lg: 14px;
+  --shadow-sm: 0 1px 2px rgb(16 24 40 / 0.05);
+  --shadow: 0 4px 12px rgb(16 24 40 / 0.08), 0 1px 3px rgb(16 24 40 / 0.06);
+  --ease: 150ms cubic-bezier(0.2, 0, 0, 1);
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:where(:not([data-theme="light"])) {
+    color-scheme: dark;
+    --surface-0: #0a0a0c;
+    --surface-1: #131316;
+    --surface-2: #1c1c21;
+    --border: #26262c;
+    --border-strong: #3a3a42;
+    --text-primary: #f4f4f5;
+    --text-secondary: #a1a1aa;
+    --text-muted: #8b8b94;
+    --accent: #4b8dff;
+    --shadow-sm: 0 1px 2px rgb(0 0 0 / 0.5);
+    --shadow: 0 4px 16px rgb(0 0 0 / 0.5), 0 0 0 1px rgb(255 255 255 / 0.03);
+    --metric-cpu: #3987e5;
+    --metric-memory: #9d82e0;
+    --metric-disk-root: #35b5b5;
+    --metric-disk-docker: #d873ae;
+    --neutral: #6f6e68;
+  }
+}
+
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --surface-0: #0a0a0c;
+  --surface-1: #131316;
+  --surface-2: #1c1c21;
+  --border: #26262c;
+  --border-strong: #3a3a42;
+  --text-primary: #f4f4f5;
+  --text-secondary: #a1a1aa;
+  --text-muted: #8b8b94;
+  --accent: #4b8dff;
+  --shadow-sm: 0 1px 2px rgb(0 0 0 / 0.5);
+  --shadow: 0 4px 16px rgb(0 0 0 / 0.5), 0 0 0 1px rgb(255 255 255 / 0.03);
+  --metric-cpu: #3987e5;
+  --metric-memory: #9d82e0;
+  --metric-disk-root: #35b5b5;
+  --metric-disk-docker: #d873ae;
+  --neutral: #6f6e68;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+/* Components set their own display value, which overrides the
+   weak browser default for [hidden]. Keep hidden elements hidden. */
+[hidden] {
+  display: none !important;
+}
+
+body {
+  margin: 0 auto;
+  max-width: 1480px;
+  padding: 0 20px 40px;
+  background: var(--surface-0);
+  color: var(--text-primary);
+  font: 14px/1.5 var(--sans);
+  -webkit-font-smoothing: antialiased;
+}
+
+a {
+  color: var(--accent);
+  text-decoration: none;
+}
+
+a:hover {
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+
+.mono {
+  font-family: var(--mono);
+  font-size: 13px;
+}
+
+button {
+  font: inherit;
+  color: inherit;
+}
+
+:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+::selection {
+  background: color-mix(in srgb, var(--accent) 25%, transparent);
+}
+
+/* Top bar */
+
+.topbar {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  position: sticky;
+  top: 0;
+  z-index: 10;
+  margin: 0 -20px 16px;
+  padding: 12px 20px;
+  background: color-mix(in srgb, var(--surface-0) 82%, transparent);
+  backdrop-filter: saturate(180%) blur(12px);
+  border-bottom: 1px solid var(--border);
+  flex-wrap: wrap;
+}
+
+.brand {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 15px;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+  margin: 0;
+}
+
+.brand-logo {
+  display: block;
+  border-radius: 5px;
+}
+
+.brand-sub {
+  color: var(--text-muted);
+  font-weight: 400;
+}
+
+.proxy-label {
+  font-size: 12px;
+  padding: 1px 8px;
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  border-radius: 999px;
+}
+
+.proxy-label:empty {
+  display: none;
+}
+
+.spacer {
+  flex: 1;
+}
+
+.live,
+.shell-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 10px;
+  font-size: 12px;
+  font-weight: 500;
+  background: var(--surface-1);
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  color: var(--text-secondary);
+}
+
+.live.st-serious,
+.updated.st-warning {
+  color: var(--text-primary);
+}
+
+.shell-badge {
+  color: var(--text-secondary);
+}
+
+.updated {
+  font-size: 12px;
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.live .dot {
+  color: var(--good);
+}
+
+.live.st-serious .dot {
+  color: var(--serious);
+}
+
+.icon-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 32px;
+  height: 32px;
+  padding: 0;
+  background: var(--surface-1);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  color: var(--text-secondary);
+  box-shadow: var(--shadow-sm);
+  cursor: pointer;
+  transition: background-color var(--ease), border-color var(--ease), color var(--ease);
+}
+
+.icon-btn:hover {
+  background: var(--surface-2);
+  border-color: var(--border-strong);
+  color: var(--text-primary);
+}
+
+/* Banner */
+
+.banner {
+  border: 1px solid var(--border);
+  border-left: 3px solid var(--accent);
+  border-color: color-mix(in srgb, var(--accent) 30%, var(--border));
+  border-radius: var(--radius);
+  background: color-mix(in srgb, var(--accent) 6%, var(--surface-1));
+  padding: 10px 14px;
+  margin: 4px 0 16px;
+  font-size: 13px;
+}
+
+.banner.warning {
+  border-color: color-mix(in srgb, var(--warning) 35%, var(--border));
+  border-left-color: var(--warning);
+  background: color-mix(in srgb, var(--warning) 8%, var(--surface-1));
+}
+
+.banner.serious {
+  border-color: color-mix(in srgb, var(--serious) 35%, var(--border));
+  border-left-color: var(--serious);
+  background: color-mix(in srgb, var(--serious) 8%, var(--surface-1));
+}
+
+/* KPI tiles */
+
+.kpis {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  gap: 16px;
+  margin-bottom: 24px;
+}
+
+/* Keep the four overview panels in one row on wide screens. Traffic
+   receives twice the flexible width so its chart legend stays readable. */
+#view-overview > .kpis {
+  grid-template-columns:
+    repeat(3, minmax(160px, 1fr))
+    minmax(400px, 2fr);
+}
+
+.kpi {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  background: var(--surface-1);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 16px 18px;
+  box-shadow: var(--shadow-sm);
+}
+
+/* The detail view has less horizontal context around its KPI group, so
+   its traffic chart keeps a dedicated row. */
+#detail-kpis .kpi-traffic {
+  grid-column: 1 / -1;
+}
+
+@media (max-width: 1000px) {
+  #view-overview > .kpis {
+    grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  }
+
+  #view-overview > .kpis .kpi-traffic {
+    grid-column: 1 / -1;
+  }
+}
+
+.kpi-label {
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--text-secondary);
+}
+
+.kpi-value {
+  font-size: 32px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  letter-spacing: -0.02em;
+  line-height: 1.1;
+  margin-top: 4px;
+}
+
+.kpi-sub {
+  font-size: 12px;
+  color: var(--text-muted);
+  margin-top: auto;
+  padding-top: 8px;
+}
+
+.kpi-sub .failed {
+  color: var(--text-primary);
+}
+
+.kpi-sub .failed::before {
+  content: "✕ ";
+  color: var(--critical);
+}
+
+/* Full-chart hosts (uPlot). The adapter reads the host width and
+   sizes the canvas; min-width: 0 keeps the host inside its grid cell.
+   Host heights are not fixed here: uPlot adds its legend inside the
+   host, so the host grows with the canvas and legend. */
+.chart-host {
+  min-width: 0;
+  width: 100%;
+}
+
+/* uPlot renders its live legend as table rows. Keep the two Traffic
+   series beside each other in one compact line below the canvas. */
+.chart-traffic .u-legend {
+  width: 100%;
+  margin: 2px 0 0;
+  overflow: hidden;
+  text-align: left;
+  white-space: nowrap;
+  font-size: 11px;
+}
+
+.chart-traffic .u-legend tbody {
+  display: flex;
+  flex-wrap: nowrap;
+  align-items: baseline;
+  gap: 16px;
+}
+
+.chart-traffic .u-legend .u-series {
+  margin-right: 0;
+}
+
+.chart-traffic .u-legend .u-series > * {
+  padding: 2px 0;
+}
+
+/* Quiet empty traffic plot: a flat baseline, no canvas. */
+.chart-empty {
+  height: 80px;
+  border-bottom: 1px solid var(--border);
+}
+
+/* Controls */
+
+.controls {
+  display: flex;
+  align-items: center;
+  gap: 18px;
+  flex-wrap: wrap;
+  margin-bottom: 10px;
+}
+
+.segmented,
+.tabs {
+  display: inline-flex;
+  gap: 2px;
+  padding: 3px;
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+}
+
+.segmented button,
+.tab {
+  border: 0;
+  background: transparent;
+  color: var(--text-secondary);
+  padding: 4px 12px;
+  border-radius: var(--radius-sm);
+  font-size: 13px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background-color var(--ease), color var(--ease);
+}
+
+.segmented button:hover,
+.tab:hover {
+  color: var(--text-primary);
+}
+
+.segmented button[aria-pressed="true"],
+.tab[aria-selected="true"] {
+  background: var(--surface-1);
+  color: var(--text-primary);
+  box-shadow: var(--shadow-sm);
+}
+
+/* Sandbox list: fixed layout with no horizontal scrollbar. Name and
+   workspace share the remaining space; long text wraps or truncates
+   inside its column instead of widening the page. */
+
+.sandbox-table-wrap {
+  overflow-x: hidden;
+  overflow-x: clip;
+}
+
+.sandbox-list {
+  table-layout: fixed;
+}
+
+.sandbox-list td {
+  vertical-align: middle;
+}
+
+.sandbox-list th,
+.sandbox-list td {
+  white-space: normal;
+}
+
+/* Metric values stay on one line inside their assigned cells. */
+.sandbox-list .col-status,
+.sandbox-list .col-daemons,
+.sandbox-list .col-cpu,
+.sandbox-list .col-memory,
+.sandbox-list .col-storage,
+.sandbox-list .col-active {
+  white-space: nowrap;
+}
+
+.sandbox-list th.col-status { width: 88px; }
+.sandbox-list th.col-daemons { width: 72px; }
+.sandbox-list th.col-problems { width: 64px; }
+.sandbox-list th.col-cpu { width: 56px; }
+.sandbox-list th.col-memory { width: 100px; }
+.sandbox-list th.col-storage { width: 168px; }
+.sandbox-list th.col-active { width: 54px; }
+.sandbox-list th.col-traffic { width: 100px; }
+.sandbox-list th.col-age { width: 52px; }
+.sandbox-list th.col-actions { width: 120px; }
+
+/* A stable share for sandbox names at normal desktop sizes. */
+.sandbox-list th.col-name {
+  width: 22%;
+}
+
+.sandbox-list .col-name {
+  overflow-wrap: anywhere;
+}
+
+.sandbox-list .col-workspace {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.sandbox-list .col-traffic svg {
+  display: block;
+}
+
+.sandbox-list tr.clickable {
+  cursor: pointer;
+}
+
+.sandbox-list tr.clickable:hover {
+  background: var(--surface-2);
+}
+
+.sandbox-list .col-name a {
+  color: var(--text-primary);
+  font-weight: 600;
+}
+
+.sandbox-list .col-name a:hover {
+  color: var(--accent);
+}
+
+.sandbox-list .col-actions a:not(.copy-btn) {
+  font-size: 12px;
+  font-weight: 500;
+  margin-right: 8px;
+}
+
+.sandbox-list .ic {
+  font-style: normal;
+  margin-left: 6px;
+}
+
+/* Medium: secondary columns hide; the detail view keeps their data. */
+@media (max-width: 1360px) {
+  .sandbox-list .col-workspace,
+  .sandbox-list .col-problems,
+  .sandbox-list .col-age {
+    display: none;
+  }
+}
+
+/* Medium-narrow: the fixed columns leave the name column no
+   space, so three more columns hide. The detail view keeps
+   their data. The stacked layout below 721 px shows them. */
+@media (min-width: 721px) and (max-width: 1100px) {
+  .sandbox-list .col-daemons,
+  .sandbox-list .col-storage,
+  .sandbox-list .col-active {
+    display: none;
+  }
+}
+
+/* Narrow: no table header; each row becomes a stacked summary labelled
+   by the cell's data-label. */
+@media (max-width: 720px) {
+  .sandbox-list,
+  .sandbox-list tbody {
+    display: block;
+  }
+
+  .sandbox-list thead {
+    display: none;
+  }
+
+  .sandbox-list tbody tr {
+    display: flex;
+    flex-direction: column;
+  }
+
+  .sandbox-list td {
+    display: block;
+    width: auto;
+  }
+
+  /* One block per sandbox: a line between sandboxes, none between
+     the cells of one sandbox. */
+  .sandbox-list tbody tr {
+    padding: 6px 0;
+    border-bottom: 1px solid var(--border);
+  }
+
+  .sandbox-list tbody tr:last-child {
+    border-bottom: 0;
+  }
+
+  .sandbox-list td {
+    padding: 4px 14px;
+    border-bottom: 0;
+  }
+
+  .sandbox-list td.num {
+    text-align: left;
+  }
+
+  .sandbox-list td::before {
+    content: attr(data-label);
+    display: block;
+    color: var(--text-secondary);
+    font-size: 11px;
+  }
+
+  /* Stacked order: identity, resources, traffic, action, then the rest. */
+  .sandbox-list .col-status { order: 1; }
+  .sandbox-list .col-name { order: 2; }
+  .sandbox-list .col-cpu { order: 3; }
+  .sandbox-list .col-memory { order: 4; }
+  .sandbox-list .col-storage { order: 5; }
+  .sandbox-list .col-active { order: 6; }
+  .sandbox-list .col-traffic { order: 7; }
+  .sandbox-list .col-actions { order: 8; }
+  .sandbox-list .col-daemons { order: 9; }
+
+  .sandbox-list td.col-actions {
+    padding-bottom: 10px;
+  }
+}
+
+#filter {
+  height: 32px;
+  min-width: 260px;
+  padding: 0 12px 0 32px;
+  font-size: 13px;
+  color: var(--text-primary);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-sm);
+  transition: border-color var(--ease), box-shadow var(--ease);
+  background: var(--surface-1) url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%238b8b94' stroke-width='2' stroke-linecap='round'%3E%3Ccircle cx='11' cy='11' r='7'/%3E%3Cpath d='m20 20-3.5-3.5'/%3E%3C/svg%3E") no-repeat 10px center / 14px 14px;
+}
+
+#filter::placeholder {
+  color: var(--text-muted);
+}
+
+#filter:focus-visible {
+  outline: none;
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 20%, transparent);
+}
+
+.check input[type="checkbox"] {
+  accent-color: var(--accent);
+  width: 15px;
+  height: 15px;
+  margin: 0;
+}
+
+#log-lines {
+  height: 26px;
+  padding: 0 6px;
+  color: var(--text-primary);
+  background: var(--surface-1);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+}
+
+.check {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--text-secondary);
+  font-size: 13px;
+}
+
+.section-title {
+  font-size: 14px;
+  font-weight: 600;
+  text-transform: none;
+  letter-spacing: -0.01em;
+  color: var(--text-primary);
+  margin: 28px 0 12px;
+}
+
+.chart-host .u-legend {
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+/* uPlot builds its legend from th and td cells. Undo the data-table
+   look (header band, upper case, row lines) inside chart legends. */
+.chart-host .u-legend th,
+.chart-host .u-legend td {
+  padding: 2px 4px;
+  border: 0;
+  background: none;
+  color: inherit;
+  font-size: inherit;
+  font-weight: 500;
+  letter-spacing: 0;
+  text-transform: none;
+}
+
+.chart-host .u-legend .u-marker {
+  width: 8px;
+  height: 8px;
+  border-radius: 2px;
+}
+
+.chart-host .u-legend .u-value {
+  color: var(--text-primary);
+  font-variant-numeric: tabular-nums;
+}
+
+/* Sandbox cards */
+
+.cards {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(360px, 1fr));
+  gap: 16px;
+}
+
+.card {
+  position: relative;
+  background: var(--surface-1);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 18px;
+  box-shadow: var(--shadow-sm);
+  transition: box-shadow var(--ease), border-color var(--ease);
+}
+
+.card:hover {
+  border-color: var(--border-strong);
+  box-shadow: var(--shadow);
+}
+
+.card::before {
+  content: "";
+  position: absolute;
+  left: -1px;
+  top: 14px;
+  bottom: 14px;
+  width: 3px;
+  border-radius: 0 3px 3px 0;
+  background: transparent;
+}
+
+.card:has(> .card-head > .st-critical)::before {
+  background: var(--critical);
+}
+
+.card:has(> .card-head > .st-serious)::before {
+  background: var(--serious);
+}
+
+.card:has(> .card-head > .st-warning)::before {
+  background: var(--warning);
+}
+
+.card-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.card-name {
+  font-family: var(--mono);
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.card-name:hover {
+  color: var(--accent);
+}
+
+.card-age {
+  color: var(--text-muted);
+  font-size: 12px;
+}
+
+.card-workspace {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin: 6px 0 12px;
+  color: var(--text-secondary);
+}
+
+.card-workspace .path {
+  font-family: var(--mono);
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+
+.daemon-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 5px 0;
+  flex-wrap: wrap;
+}
+
+.daemon-row .name {
+  font-family: var(--mono);
+  font-size: 13px;
+}
+
+.daemon-row .port {
+  color: var(--text-secondary);
+  font-family: var(--mono);
+  font-size: 13px;
+}
+
+.daemon-row a {
+  color: var(--accent);
+  font-family: var(--mono);
+  font-size: 13px;
+  text-decoration: none;
+}
+
+.daemon-row a:hover {
+  text-decoration: underline;
+}
+
+.hint-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  border-left: 3px solid var(--accent);
+  padding: 8px 10px;
+  border-radius: 0 var(--radius-sm) var(--radius-sm) 0;
+  background: color-mix(in srgb, var(--accent) 6%, var(--surface-1));
+  margin: 6px 0;
+  flex-wrap: wrap;
+}
+
+.hint-row.warning {
+  border-left-color: var(--warning);
+  background: color-mix(in srgb, var(--warning) 8%, var(--surface-1));
+}
+
+.hint-row.error {
+  border-left-color: var(--critical);
+  background: color-mix(in srgb, var(--critical) 7%, var(--surface-1));
+}
+
+.hint-row .text {
+  font-size: 13px;
+}
+
+.hint-row code {
+  font-family: var(--mono);
+  font-size: 12px;
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  padding: 1px 5px;
+  overflow-wrap: anywhere;
+}
+
+.forwards {
+  margin-top: 8px;
+  color: var(--text-muted);
+  font-family: var(--mono);
+  font-size: 12px;
+}
+
+/* Resource metric rows (cards) and charts (detail view) */
+
+.res-rows {
+  margin: 4px 0 10px;
+  padding-top: 6px;
+  border-top: 1px solid var(--border);
+}
+
+.res-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 3px 0;
+  min-width: 0;
+}
+
+.res-label {
+  color: var(--text-muted);
+  font-size: 12px;
+  flex: 0 0 6.5em;
+}
+
+.res-row .res-label {
+  flex-basis: 5.5em;
+}
+
+.res-value {
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.res-row .res-value {
+  flex: 1;
+}
+
+.res-row svg {
+  flex: 0 0 90px;
+  display: block;
+}
+
+.res-disk-row {
+  display: flex;
+  gap: 8px;
+  align-items: baseline;
+}
+
+.sandbox-list .res-disk-row .res-label {
+  flex: 0 0 3.75em;
+}
+
+.res-chart {
+  margin-bottom: 14px;
+}
+
+.res-chart:last-child {
+  margin-bottom: 0;
+}
+
+.res-chart-head {
+  display: flex;
+  align-items: baseline;
+  gap: 12px;
+  margin-bottom: 4px;
+}
+
+.res-chart .res-label {
+  font-weight: 600;
+  color: var(--text-primary);
+  font-size: 13px;
+}
+
+.spark-time-labels {
+  display: flex;
+  justify-content: space-between;
+  gap: 12px;
+  margin-top: 2px;
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+/* Shared chart legends: one mark shape per meaning. */
+.chart-legend {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 2px 14px;
+  font-size: 11px;
+  color: var(--text-muted);
+  margin-top: 3px;
+}
+
+#detail-resources .chart-legend {
+  margin-top: 0;
+  margin-bottom: 10px;
+}
+
+.lg-mark {
+  display: inline-block;
+  width: 16px;
+  margin-right: 5px;
+  vertical-align: middle;
+}
+
+.lg-line {
+  height: 3px;
+  border-radius: 1px;
+  /* One line colour per metric; the mark shows all four. */
+  background: linear-gradient(
+    90deg,
+    var(--metric-cpu) 0 25%,
+    var(--metric-memory) 25% 50%,
+    var(--metric-disk-root) 50% 75%,
+    var(--metric-disk-docker) 75% 100%
+  );
+}
+
+.lg-guides {
+  height: 0;
+  border-top: 2px dashed var(--text-muted);
+}
+
+.lg-break {
+  height: 3px;
+  background: linear-gradient(
+    90deg,
+    var(--accent) 0 6px,
+    transparent 6px 10px,
+    var(--accent) 10px 16px
+  );
+}
+
+.res-summary {
+  color: var(--text-muted);
+  font-size: 12px;
+  margin-top: 2px;
+}
+
+@media (max-width: 720px) {
+  .res-row .res-label {
+    flex-basis: 4.5em;
+  }
+
+  .res-row svg {
+    display: none;
+  }
+}
+
+/* Status pills: icon in the status colour, label in plain text */
+
+.st {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 8px;
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 18px;
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  color: var(--text-primary);
+  white-space: nowrap;
+}
+
+.st .ic {
+  font-style: normal;
+}
+
+.st-good .ic { color: var(--good); }
+.st-warning .ic { color: var(--warning); }
+.st-serious .ic { color: var(--serious); }
+.st-critical .ic { color: var(--critical); }
+.st-neutral .ic { color: var(--neutral); }
+
+.chip {
+  display: inline-block;
+  font-family: var(--mono);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  padding: 0 7px;
+  background: var(--surface-2);
+  color: var(--text-primary);
+}
+
+.chip.st-critical .ic { color: var(--critical); }
+.chip.st-warning .ic { color: var(--warning); }
+
+/* Small buttons: shared base, then the copy button's compact size. */
+.btn,
+.copy-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 26px;
+  padding: 0 10px;
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1;
+  color: var(--text-secondary);
+  background: var(--surface-1);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  box-shadow: var(--shadow-sm);
+  cursor: pointer;
+  text-decoration: none;
+  transition: background-color var(--ease), border-color var(--ease), color var(--ease);
+}
+
+.btn:hover,
+.copy-btn:hover {
+  background: var(--surface-2);
+  border-color: var(--border-strong);
+  color: var(--text-primary);
+  text-decoration: none;
+}
+
+.copy-btn {
+  height: 22px;
+  padding: 0 7px;
+  font-size: 11px;
+}
+
+.btn:disabled,
+.copy-btn:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.copy-btn.copied {
+  color: var(--good);
+}
+
+/* Connections */
+
+.tabs {
+  margin-bottom: 12px;
+}
+
+.tab[aria-selected="true"] {
+  border-color: var(--accent);
+}
+
+.table-wrap {
+  overflow-x: auto;
+  background: var(--surface-1);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  box-shadow: var(--shadow-sm);
+}
+
+table {
+  border-collapse: collapse;
+  width: 100%;
+}
+
+th,
+td {
+  text-align: left;
+  padding: 5px 10px;
+  border-bottom: 1px solid var(--border);
+  font-size: 13px;
+  white-space: nowrap;
+}
+
+th {
+  background: var(--surface-2);
+  color: var(--text-muted);
+  font-weight: 600;
+  font-size: 11px;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  padding: 8px 12px;
+}
+
+td {
+  padding: 10px 12px;
+}
+
+tbody tr:last-child td {
+  border-bottom: 0;
+}
+
+td.num,
+th.num {
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+
+td.mono,
+td .mono {
+  font-family: var(--mono);
+  font-size: 12px;
+}
+
+td.request {
+  max-width: 300px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+td .cell-error {
+  color: var(--text-muted);
+  font-size: 11px;
+}
+
+tr.open-row .pulse {
+  display: inline-block;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--good);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--good) 25%, transparent);
+  margin-right: 6px;
+  animation: pulse 1.6s ease-in-out infinite;
+}
+
+@keyframes pulse {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.25; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  tr.open-row .pulse {
+    animation: none;
+  }
+}
+
+.empty {
+  color: var(--text-muted);
+  padding: 28px 12px;
+  text-align: center;
+  font-size: 13px;
+}
+
+/* Detail view */
+
+/* The detail view keeps the former page width and stays centered. */
+#view-detail {
+  max-width: 1180px;
+  margin: 0 auto;
+}
+
+.crumbs {
+  font-size: 13px;
+  color: var(--text-muted);
+  margin: 20px 0 12px;
+}
+
+.crumbs a {
+  color: var(--text-secondary);
+  text-decoration: none;
+}
+
+.crumbs a:hover {
+  color: var(--text-primary);
+  text-decoration: none;
+}
+
+.detail-head {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin-bottom: 16px;
+}
+
+.detail-head h2 {
+  margin: 0;
+  font-size: 26px;
+  font-weight: 600;
+  letter-spacing: -0.02em;
+}
+
+.meta {
+  display: grid;
+  grid-template-columns: 140px 1fr;
+  column-gap: 16px;
+  row-gap: 10px;
+  background: var(--surface-1);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  box-shadow: var(--shadow-sm);
+  padding: 20px;
+  margin: 0 0 16px;
+}
+
+.meta dt {
+  color: var(--text-muted);
+  font-size: 12px;
+  font-weight: 500;
+  align-self: center;
+}
+
+.meta dd {
+  margin: 0;
+}
+
+#view-detail section,
+#detail-hints {
+  background: var(--surface-1);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  box-shadow: var(--shadow-sm);
+  padding: 20px;
+  margin-bottom: 16px;
+}
+
+#view-detail .section-title {
+  font-size: 13px;
+  margin: 0 0 14px;
+}
+
+#view-detail .kpi,
+#view-detail .table-wrap {
+  box-shadow: none;
+}
+
+.res-chart + .res-chart {
+  border-top: 1px solid var(--border);
+  padding-top: 16px;
+}
+
+.daemon-under {
+  margin-top: 10px;
+}
+
+.muted-note {
+  margin-top: 8px;
+  color: var(--text-muted);
+  font-size: 12px;
+}
+
+/* Footer */
+
+.footer {
+  margin-top: 32px;
+  padding-top: 16px;
+  border-top: 1px solid var(--border);
+  color: var(--text-muted);
+  font-size: 12px;
+  display: flex;
+  gap: 16px;
+  flex-wrap: wrap;
+}
+
+.footer .mono {
+  color: var(--text-secondary);
+}
+
+/* Log dialog */
+
+.log-dialog {
+  width: min(960px, 94vw);
+  max-height: 80vh;
+  background: var(--surface-1);
+  color: var(--text-primary);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+  padding: 16px 18px;
+  box-shadow: var(--shadow);
+}
+
+.log-dialog::backdrop {
+  background: rgb(9 9 11 / 0.55);
+  backdrop-filter: blur(4px);
+}
+
+.log-dialog[open] {
+  animation: dialog-in 160ms ease-out;
+}
+
+@keyframes dialog-in {
+  from {
+    opacity: 0;
+    transform: translateY(6px) scale(0.98);
+  }
+}
+
+.log-head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-bottom: 10px;
+}
+
+.log-head strong {
+  font-size: 14px;
+  font-weight: 600;
+}
+
+.log-body {
+  max-height: 64vh;
+  overflow: auto;
+  color: #e4e4e7;
+  background: #0b0b0e;
+  border: 1px solid #26262c;
+  border-radius: var(--radius-sm);
+  margin: 0;
+  padding: 12px 14px;
+  line-height: 1.6;
+  font-size: 12px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation: none !important;
+    transition: none !important;
+  }
+}

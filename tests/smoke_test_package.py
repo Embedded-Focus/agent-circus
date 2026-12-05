@@ -2,29 +2,38 @@
 
 import subprocess
 from importlib.metadata import version
+from importlib.resources import files
 
 from agent_circus import __version__
-from agent_circus.templates import get_template_path
+
+#: Files below ``agent_circus/templates`` that the CLI reads at run time.
+BUNDLED_TEMPLATES = (
+    "Dockerfile.msb-agents",
+    "circus_router.py",
+    "git-wrapper.sh",
+    "project-config.toml",
+    "dashboard/index.html",
+    "dashboard/dashboard.js",
+    "dashboard/dashboard.css",
+    "dashboard/shell.html",
+    "dashboard/shell.js",
+    "dashboard/shell.css",
+    "dashboard/shell-themes.js",
+    "dashboard/favicon.png",
+    "dashboard/vendor/xterm/xterm.js",
+    "dashboard/vendor/xterm/xterm.css",
+    "dashboard/vendor/xterm/addon-fit.js",
+)
 
 
 def main() -> None:
     """Verify the installed package's metadata, CLI, and bundled templates."""
     assert __version__ == version("agent-circus")
-    assert get_template_path("agent-circus/compose.yaml").is_file()
+    templates = files("agent_circus") / "templates"
+    for name in BUNDLED_TEMPLATES:
+        assert (templates / name).is_file(), f"missing template: {name}"
     subprocess.run(["agent-circus", "--help"], check=True)
-    expected_commit = subprocess.run(
-        ["git", "rev-parse", "HEAD"],
-        check=True,
-        capture_output=True,
-        text=True,
-    ).stdout.strip()
-    version_output = subprocess.run(
-        ["agent-circus", "version"],
-        check=True,
-        capture_output=True,
-        text=True,
-    ).stdout
-    assert f"(git {expected_commit})" in version_output
+    subprocess.run(["agent-circus", "version"], check=True)
 
 
 if __name__ == "__main__":

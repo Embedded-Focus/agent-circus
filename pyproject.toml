@@ -1,12 +1,12 @@
 [build-system]
-requires = ["hatchling"]
+requires = ["hatchling", "hatch-fancy-pypi-readme>=25.1"]
 build-backend = "hatchling.build"
 
 [project]
 name = "agent-circus"
-version = "0.2.0"
-description = "Run AI coding agents in isolated Docker or Podman containers"
-readme = "README.md"
+version = "2.0.0"
+description = "Run AI coding agents in Microsandbox micro-VMs"
+dynamic = ["readme"]
 requires-python = ">=3.11"
 license = "MIT"
 license-files = ["LICENSE"]
@@ -17,12 +17,10 @@ keywords = [
     "ai-agents",
     "cli",
     "containers",
-    "docker",
-    "podman",
     "sandbox",
 ]
 classifiers = [
-    "Development Status :: 3 - Alpha",
+    "Development Status :: 5 - Production/Stable",
     "Environment :: Console",
     "License :: OSI Approved :: MIT License",
     "Operating System :: POSIX :: Linux",
@@ -34,12 +32,10 @@ classifiers = [
     "Topic :: Software Development",
 ]
 dependencies = [
-    "docker>=7.0.0",
     "importlib-resources>=5.10; python_version < '3.12'",
-    "packaging>=24.0",
-    "pygithub>=2.9.1",
+    "microsandbox>=0.7.8",
     "tomli-w>=1.2.0",
-    "typer>=0.21.1",
+    "typer>=0.29.2",
 ]
 
 [project.urls]
@@ -49,7 +45,31 @@ Issues = "https://github.com/Embedded-Focus/agent-circus/issues"
 
 [project.scripts]
 agent-circus = "agent_circus.cli:run_cli"
-agent-circus-update-templates = "agent_circus.update_versions:run"
+
+# Build the PyPI readme from README.md. PyPI keeps the HTML header, but
+# cannot resolve relative paths, so point them at the release tag on
+# GitHub. publish-pypi.yml only builds a version whose v<version> tag
+# exists; builds of an untagged version get dead links.
+[tool.hatch.metadata.hooks.fancy-pypi-readme]
+content-type = "text/markdown"
+
+[[tool.hatch.metadata.hooks.fancy-pypi-readme.fragments]]
+path = "README.md"
+
+# Images: raw file URLs, because a blob URL serves an HTML page.
+[[tool.hatch.metadata.hooks.fancy-pypi-readme.substitutions]]
+pattern = '(src|srcset)="(?!https?://)([^"]+)"'
+replacement = '\1="https://raw.githubusercontent.com/Embedded-Focus/agent-circus/v$HFPR_VERSION/\2"'
+
+# HTML links: GitHub page URLs. Same-page anchors stay as they are.
+[[tool.hatch.metadata.hooks.fancy-pypi-readme.substitutions]]
+pattern = 'href="(?!https?://|#|mailto:)([^"]+)"'
+replacement = 'href="https://github.com/Embedded-Focus/agent-circus/blob/v$HFPR_VERSION/\1"'
+
+# Markdown links, but not Markdown images: GitHub page URLs.
+[[tool.hatch.metadata.hooks.fancy-pypi-readme.substitutions]]
+pattern = '(?<!!)\[([^\]]+)\]\((?!https?://|#|mailto:)([^)\s]+)\)'
+replacement = '[\1](https://github.com/Embedded-Focus/agent-circus/blob/v$HFPR_VERSION/\2)'
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/agent_circus"]
@@ -72,21 +92,34 @@ dev = [
     # Type-check the Python 3.11 import branch even in newer development environments.
     "importlib-resources>=5.10",
     "pre-commit>=4.5.1",
+    # Used only by the maintainer script scripts/update_templates.py.
+    "pygithub>=2.9.1",
     "pytest>=9.0",
-    "ruff>=0.14.14",
-    "ty>=0.0.15",
+    "ruff>=0.17.6",
+    "ty>=0.0.108",
+    "websockets>=17.4",
 ]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+# Lets the tests import the maintainer scripts in scripts/.
+pythonpath = ["scripts"]
 python_files = ["test_*.py"]
 python_functions = ["test_*"]
 
 [tool.ruff]
 target-version = "py311"
+extend-exclude = ["tasks"]
 
 [tool.ty.environment]
 python-version = "3.11"
+# The tests import the maintainer scripts in scripts/.
+extra-paths = ["scripts"]
+
+# tasks/ holds local helper scripts, not project code. It imports
+# packages (playwright) that are not project dependencies.
+[tool.ty.src]
+exclude = ["tasks"]
 
 [tool.ruff.lint]
 extend-select = ["I"]

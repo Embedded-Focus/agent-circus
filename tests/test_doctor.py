@@ -1,0 +1,1524 @@
+"""Unit tests for the doctor result model, formatters, and host checks."""
+
+import socket
+from pathlib import Path
+from typing import cast
+
+import pytest
+
+import agent_circus.doctor as doctor_module
+from agent_circus.config import (
+    AGENT_CONFIG_DIR_MOUNTS,
+    ROUTER_GUEST_PORT,
+    AgentCircusConfig,
+    parse_config,
+)
+from agent_circus.doctor import (
+    CHECK_ORDER,
+    DoctorReport,
+    DoctorResult,
+    DoctorStatus,
+    check_config_parse,
+    check_config_paths,
+    check_host_git,
+    check_host_kvm,
+    check_host_platform,
+    check_msb_binary,
+    check_msb_storage,
+    check_msb_version,
+    check_ports_forwarded,
+    check_ports_proxy,
+    check_workspace_skill_links,
+    check_workspace_worktree,
+    check_workspace_worktrees,
+    collect_results,
+    probe_proxy_port,
+    safe_error_detail,
+    skill_link_inputs,
+    skip_result,
+)
+from agent_circus.exceptions import (
+    AgentCircusError,
+    ConfigurationError,
+    MsbNotFoundError,
+)
+from agent_circus.hostports import pick_free_port
+from agent_circus.msb import KvmProblem, MsbCommandError
+
+PASS = DoctorStatus.PASS
+WARN = DoctorStatus.WARN
+FAIL = DoctorStatus.FAIL
+SKIP = DoctorStatus.SKIP
+
+
+@pytest.fixture(autouse=True)
+def free_proxy_port(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep doctor's proxy probe away from the host's real port 7700.
+
+    ``collect_results()`` probes the resolved proxy port for real. On a
+    host where the agent-circus proxy or another process uses 7700, the
+    result would flip and break the tests. ``resolve_proxy_port()``
+    reads ``AGENT_CIRCUS_PROXY_PORT``, so pointing it at a free port
+    makes the probe deterministic.
+
+    :param monkeypatch: Pytest environment patch helper.
+    :returns: None.
+    """
+    monkeypatch.setenv("AGENT_CIRCUS_PROXY_PORT", str(pick_free_port()))
+
+
+def field(result: DoctorResult, name: str) -> str:
+    """Return a string field of a result, asserting that it is present.
+
+    :param result: The result to read from.
+    :param name: Field name (``summary``, ``detail``, or ``remedy``).
+    :returns: The field value.
+    """
+    value = getattr(result, name)
+    assert value is not None
+    return value
+
+
+def make_result(check_id: str, status: DoctorStatus) -> DoctorResult:
+    """Build a minimal result for formatting tests."""
+    return DoctorResult(check_id, status, f"{check_id} summary")
+
+
+# --- Result model and report ------------------------------------------------
+
+
+def test_doctor_report_ok_is_false_only_for_fail():
+    report = DoctorReport(
+        results=(
+            make_result("a.pass", PASS),
+            make_result("a.warn", WARN),
+            make_result("a.skip", SKIP),
+        )
+    )
+    assert report.ok is True
+    assert DoctorReport(results=(make_result("a.fail", FAIL),)).ok is False
+
+
+def test_doctor_report_summary_counts_every_status():
+    report = DoctorReport(
+        results=(
+            make_result("a.p", PASS),
+            make_result("b.p", PASS),
+            make_result("c.w", WARN),
+            make_result("d.f", FAIL),
+            make_result("e.s", SKIP),
+        )
+    )
+    assert report.summary == {"pass": 2, "warn": 1, "fail": 1, "skip": 1}
+
+
+def test_report_to_json_has_versioned_schema():
+    report = DoctorReport(
+        results=(
+            DoctorResult("config.parse", PASS, "Configuration is valid."),
+            DoctorResult(
+                "msb.storage",
+                FAIL,
+                "msb cannot read its sandbox storage.",
+                detail="permission denied",
+                remedy="Fix the permissions.",
+            ),
+        )
+    )
+    document: dict = report.to_json()
+    assert document["schema_version"] == 1
+    assert document["ok"] is False
+    assert document["summary"] == {"pass": 1, "warn": 0, "fail": 1, "skip": 0}
+    assert document["results"][0] == {
+        "id": "config.parse",
+        "status": "pass",
+        "summary": "Configuration is valid.",
+        "detail": None,
+        "remedy": None,
+    }
+    assert document["results"][1]["detail"] == "permission denied"
+    assert document["results"][1]["remedy"] == "Fix the permissions."
+
+
+def test_report_to_json_preserves_result_order():
+    report = DoctorReport(
+        results=tuple(
+            make_result(check_id, PASS)
+            for check_id in ("msb.storage", "config.parse", "host.git")
+        )
+    )
+    results = cast("list[dict]", report.to_json()["results"])
+    assert [r["id"] for r in results] == [
+        "msb.storage",
+        "config.parse",
+        "host.git",
+    ]
+
+
+def test_report_to_text_aligns_rows_and_counts():
+    report = DoctorReport(
+        results=(
+            DoctorResult("config.parse", PASS, "Configuration is valid."),
+            DoctorResult(
+                "sandbox.mounts",
+                WARN,
+                "The sandbox uses an old mount layout.",
+                remedy="Run agent-circus rm -f, then agent-circus up.",
+            ),
+            DoctorResult("sandbox.docker", SKIP, "Docker is not enabled."),
+            DoctorResult("ports.forwarded", FAIL, "Host port 8080 is in use."),
+        )
+    )
+    text = report.to_text()
+    lines = text.splitlines()
+    assert lines[0] == "Agent Circus Doctor"
+    assert lines[1] == "PASS config.parse    Configuration is valid."
+    assert lines[2] == "WARN sandbox.mounts  The sandbox uses an old mount layout."
+    assert lines[3].endswith("Remedy: Run agent-circus rm -f, then agent-circus up.")
+    # Remedy aligns under the summary column of its row.
+    assert lines[3].index("Remedy:") == lines[2].index("The sandbox")
+    assert lines[4] == "SKIP sandbox.docker  Docker is not enabled."
+    assert lines[5] == "FAIL ports.forwarded Host port 8080 is in use."
+    assert lines[6] == "1 passed, 1 warning, 1 failed, 1 skipped"
+
+
+def test_report_to_text_omits_empty_count_segments():
+    report = DoctorReport(results=(make_result("a.p", PASS),))
+    assert report.to_text().splitlines()[-1] == "1 passed"
+
+
+def test_report_to_text_indents_multiline_detail():
+    report = DoctorReport(
+        results=(
+            DoctorResult(
+                "msb.storage",
+                FAIL,
+                "msb cannot read its sandbox storage.",
+                detail="line one\nline two",
+            ),
+        )
+    )
+    lines = report.to_text().splitlines()
+    assert lines[2].endswith("Detail: line one")
+    assert lines[3].endswith("line two")
+    assert lines[3].index("line two") > lines[2].index("Detail:")
+
+
+def test_check_ids_are_stable_and_not_derived_from_display_text():
+    for check_id in CHECK_ORDER:
+        assert check_id == check_id.lower()
+        assert " " not in check_id
+
+
+# --- Safe error boundary ------------------------------------------------------
+
+
+def test_safe_error_detail_never_carries_the_message():
+    error = AgentCircusError("line one\nSECRET-TOKEN-1\n" + "x" * 500)
+    text = safe_error_detail(error, limit=50)
+    assert "SECRET-TOKEN-1" not in text
+    assert len(text) <= 50
+
+
+def test_safe_error_detail_for_msb_command_error_is_typed():
+    error = MsbCommandError(
+        "msb list failed with exit code 1: token MSG-SECRET",
+        returncode=1,
+        stderr="path substitution STDERR-SECRET",
+    )
+    text = safe_error_detail(error)
+    assert "MSG-SECRET" not in text
+    assert "STDERR-SECRET" not in text
+    assert "exit code 1" in text
+
+
+def test_safe_error_detail_keeps_known_msb_remediation_hint():
+    error = MsbCommandError(
+        "msb list failed",
+        returncode=1,
+        stderr="'/msb' is not owned by this account",
+    )
+    text = safe_error_detail(error)
+    assert "owned by another account" in text
+    assert "'/msb'" not in text
+
+
+def test_safe_error_detail_for_msb_not_found_is_static():
+    text = safe_error_detail(MsbNotFoundError("weird MSG-SECRET text"))
+    assert "MSG-SECRET" not in text
+    assert "microsandbox" in text
+
+
+def test_safe_error_detail_for_configuration_error_is_generic():
+    text = safe_error_detail(ConfigurationError("store 'CFG-SECRET' is bad"))
+    assert "CFG-SECRET" not in text
+    assert "config.toml" in text
+
+
+def test_safe_error_detail_for_unknown_exception_names_the_class_only():
+    text = safe_error_detail(RuntimeError("boom UNK-SECRET"))
+    assert "UNK-SECRET" not in text
+    assert text.startswith("RuntimeError")
+
+
+def test_safe_error_detail_for_oserror_names_the_class_only():
+    text = safe_error_detail(OSError("disk full OS-SECRET"))
+    assert "OS-SECRET" not in text
+    assert text.startswith("OSError")
+
+
+# --- Individual checks -------------------------------------------------------
+
+
+def test_check_host_platform_reports_context():
+    result = check_host_platform()
+    assert result.status is PASS
+    assert result.check_id == "host.platform"
+    assert "agent-circus" in result.summary
+
+
+def test_check_host_git_passes_with_version():
+    result = check_host_git(runner=lambda: "git version 2.47.0")
+    assert result.status is PASS
+    assert result.summary == "git version 2.47.0"
+
+
+def test_check_host_git_warns_when_missing():
+    result = check_host_git(runner=lambda: None)
+    assert result.status is WARN
+    assert result.remedy is not None
+
+
+def test_check_host_kvm_passes_with_access():
+    result = check_host_kvm(problem=lambda: None)
+    assert result.status is PASS
+    assert result.check_id == "host.kvm"
+    assert "/dev/kvm" in result.summary
+
+
+def test_check_host_kvm_fails_without_access():
+    result = check_host_kvm(
+        problem=lambda: KvmProblem(
+            summary=(
+                "You cannot use KVM: you have no read and write access to /dev/kvm."
+            ),
+            remedy=(
+                "Add your account to the kvm group with: "
+                "sudo usermod -aG kvm $USER. Then log out and log in again."
+            ),
+        )
+    )
+    assert result.status is FAIL
+    assert "read and write access" in result.summary
+    # The remedy appears once, in its own field, not in the summary.
+    assert "usermod" not in result.summary
+    assert result.remedy is not None
+    assert "usermod -aG kvm" in result.remedy
+
+
+def test_check_config_parse_passes_and_fails():
+    assert check_config_parse(AgentCircusConfig(), None).status is PASS
+    failed = check_config_parse(None, safe_error_detail(ConfigurationError("bad")))
+    assert failed.status is FAIL
+    assert failed.detail is not None
+    assert failed.remedy is not None
+    assert "config.toml" in failed.remedy
+
+
+def test_check_msb_binary_passes_with_verbose_path():
+    result = check_msb_binary(Path("/usr/bin/msb"), None, verbose=True)
+    assert result.status is PASS
+    assert result.detail == "Resolved msb binary: /usr/bin/msb"
+
+
+def test_check_msb_binary_hides_path_without_verbose():
+    result = check_msb_binary(Path("/usr/bin/msb"), None, verbose=False)
+    assert result.detail is None
+
+
+def test_check_msb_binary_fails_with_remedy():
+    result = check_msb_binary(None, "No msb binary found", verbose=False)
+    assert result.status is FAIL
+    assert result.remedy is not None
+    assert "microsandbox" in result.remedy
+
+
+def test_check_msb_version_fails_when_unreadable(tmp_path):
+    fake = tmp_path / "msb"
+    fake.write_text("#!/bin/sh\necho 'nothing useful'\n")
+    fake.chmod(0o755)
+    result = check_msb_version(fake)
+    assert result.status is FAIL
+
+
+def test_check_msb_version_warns_on_drift(tmp_path, monkeypatch):
+    fake = tmp_path / "msb"
+    fake.write_text("#!/bin/sh\necho 'msb 0.1.0'\n")
+    fake.chmod(0o755)
+    monkeypatch.setattr(
+        doctor_module, "expected_msb_version", lambda: "9.9.9", raising=False
+    )
+    result = check_msb_version(fake)
+    assert result.status is WARN
+    assert "0.1.0" in result.summary and "9.9.9" in result.summary
+
+
+def test_check_msb_version_passes_on_match(tmp_path, monkeypatch):
+    fake = tmp_path / "msb"
+    fake.write_text("#!/bin/sh\necho 'msb 1.2.3'\n")
+    fake.chmod(0o755)
+    monkeypatch.setattr(
+        doctor_module, "expected_msb_version", lambda: "1.2.3", raising=False
+    )
+    result = check_msb_version(fake)
+    assert result.status is PASS
+
+
+def test_check_msb_storage_passes_after_successful_list():
+    result = check_msb_storage([], None)
+    assert result.status is PASS
+
+
+def test_check_msb_storage_fails_with_safe_detail():
+    error = MsbCommandError(
+        "msb list failed with exit code 1",
+        returncode=1,
+        stderr="'/msb' is not owned by this account",
+    )
+    result = check_msb_storage(None, safe_error_detail(error))
+    assert result.status is FAIL
+    assert result.detail is not None
+    assert "owned by another account" in result.detail
+    assert "permission denied" not in result.detail
+    assert result.remedy is not None
+
+
+# --- Orchestration -----------------------------------------------------------
+
+
+class FailingInvoker:
+    """Invoker whose every command fails like a missing binary."""
+
+    def __init__(self, binary: Path) -> None:
+        self.binary = binary
+
+    def run(self, args, **kwargs):
+        raise AgentCircusError("msb list failed")
+
+
+@pytest.fixture
+def isolated_doctor(monkeypatch, tmp_path):
+    """Isolate doctor from the host: fake msb, temp config home."""
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "xdg-config"))
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "xdg-data"))
+    return tmp_path
+
+
+def test_collect_results_runs_host_checks_without_msb(isolated_doctor, monkeypatch):
+    monkeypatch.setattr(
+        doctor_module,
+        "resolve_msb_binary",
+        lambda _binary: (_ for _ in ()).throw(MsbNotFoundError("No msb binary found")),
+    )
+    context = doctor_module.build_context(isolated_doctor)
+    results = collect_results(context)
+    by_id = {r.check_id: r for r in results}
+    assert [r.check_id for r in results] == list(CHECK_ORDER)
+    assert by_id["host.platform"].status is PASS
+    assert by_id["config.parse"].status is PASS
+    assert by_id["msb.binary"].status is FAIL
+    assert by_id["msb.version"].status is SKIP
+    assert by_id["msb.storage"].status is SKIP
+    assert DoctorReport(results=results).ok is False
+
+
+def test_collect_results_survives_config_failure(
+    isolated_doctor, monkeypatch, tmp_path
+):
+    bad = tmp_path / "badws"
+    bad.mkdir()
+    (bad / ".agent-circus").mkdir()
+    (bad / ".agent-circus" / "config.toml").write_text("not [ valid toml")
+    monkeypatch.setattr(
+        doctor_module,
+        "resolve_msb_binary",
+        lambda _binary: (_ for _ in ()).throw(MsbNotFoundError("No msb binary found")),
+    )
+    context = doctor_module.build_context(bad)
+    results = collect_results(context)
+    by_id = {r.check_id: r for r in results}
+    assert by_id["config.parse"].status is FAIL
+    assert by_id["msb.binary"].status is FAIL
+    assert by_id["host.platform"].status is PASS
+
+
+def test_collect_results_skips_storage_when_list_fails(isolated_doctor, monkeypatch):
+    monkeypatch.setattr(
+        doctor_module, "resolve_msb_binary", lambda _binary: Path("/fake")
+    )
+    monkeypatch.setattr(
+        doctor_module,
+        "MsbInvoker",
+        FailingInvoker,
+    )
+    context = doctor_module.build_context(isolated_doctor)
+    results = collect_results(context)
+    by_id = {r.check_id: r for r in results}
+    assert by_id["msb.binary"].status is PASS
+    assert by_id["msb.storage"].status is FAIL
+    assert by_id["msb.version"].status is not SKIP
+
+
+def test_skip_result_carries_reason():
+    result = skip_result("msb.version", "Skipped: no msb binary.")
+    assert result.status is SKIP
+    assert result.summary == "Skipped: no msb binary."
+
+
+def test_collect_results_order_is_stable(isolated_doctor):
+    context = doctor_module.build_context(isolated_doctor)
+    first = [r.check_id for r in collect_results(context)]
+    second = [r.check_id for r in collect_results(context)]
+    assert first == second
+
+
+# --- Workspace and port checks (commit 2) ------------------------------------
+
+
+def _isolate_home_with_agent_dirs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Point ``$HOME`` at a temp home that has every agent config dir.
+
+    Keeps ``config.paths`` free of host-specific warnings so tests can
+    assert a clean PASS.
+    """
+    home = tmp_path / "home"
+    for below_home, _guest in AGENT_CONFIG_DIR_MOUNTS.values():
+        (home / below_home).mkdir(parents=True)
+    monkeypatch.setenv("HOME", str(home))
+
+
+def test_check_config_paths_passes_when_all_present(tmp_path, monkeypatch):
+    _isolate_home_with_agent_dirs(tmp_path, monkeypatch)
+    config = parse_config(
+        {
+            "msb": {"mounts": {".": "/workspace"}},
+            "additional_dirs": [{"path": str(tmp_path / "extra"), "name": "extra"}],
+        }
+    )
+    (tmp_path / "extra").mkdir()
+    result = check_config_paths(config, tmp_path)
+    assert result.status is PASS
+
+
+def test_check_config_paths_fails_on_missing_mount_source(tmp_path):
+    config = parse_config(
+        {"msb": {"mounts": {".": "/workspace", str(tmp_path / "gone"): "/data"}}}
+    )
+    result = check_config_paths(config, tmp_path)
+    assert result.status is FAIL
+    assert result.detail is not None
+    assert str(tmp_path / "gone") in result.detail
+
+
+def test_check_config_paths_fails_on_non_directory_source(tmp_path):
+    source = tmp_path / "file"
+    source.write_text("x")
+    config = parse_config(
+        {"msb": {"mounts": {".": "/workspace", str(source): "/data"}}}
+    )
+    result = check_config_paths(config, tmp_path)
+    assert result.status is FAIL
+    assert "not a directory" in (result.detail or "")
+
+
+def test_check_config_paths_passes_with_missing_agent_config_dir(tmp_path, monkeypatch):
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    config = parse_config({"msb": {"mounts": {".": "/workspace"}}})
+    result = check_config_paths(config, tmp_path)
+    assert result.status is PASS
+    assert result.summary == "All required host paths exist."
+    assert str(home / ".claude") in (result.detail or "")
+    assert result.remedy is None
+
+
+def test_check_workspace_worktree_passes_in_main_checkout(tmp_path):
+    (tmp_path / ".git").mkdir()
+    assert check_workspace_worktree(tmp_path).status is PASS
+
+
+def test_check_workspace_worktree_fails_in_linked_worktree(tmp_path):
+    main = tmp_path / "main"
+    main.mkdir()
+    (main / ".git").mkdir()
+    (main / ".git" / "worktrees").mkdir()
+    link = tmp_path / "linked"
+    link.mkdir()
+    git_dir = tmp_path / "meta"
+    git_dir.mkdir()
+    (git_dir / "commondir").write_text(
+        str((main / ".git").resolve()) + "\n", encoding="utf-8"
+    )
+    (link / ".git").write_text(f"gitdir: {git_dir}\n", encoding="utf-8")
+    result = check_workspace_worktree(link)
+    assert result.status is FAIL
+    assert result.remedy is not None
+
+
+def test_check_workspace_worktrees_warns_on_missing_worktree(tmp_path):
+    (tmp_path / ".git" / "worktrees" / "gone").mkdir(parents=True)
+    (tmp_path / ".git" / "worktrees" / "gone" / "gitdir").write_text(
+        str(tmp_path / "nowhere" / ".git") + "\n", encoding="utf-8"
+    )
+    result = check_workspace_worktrees(tmp_path)
+    assert result.status is WARN
+    assert result.detail is not None
+    assert "nowhere" in result.detail
+
+
+def test_check_workspace_worktrees_passes_without_git(tmp_path):
+    assert check_workspace_worktrees(tmp_path).status is PASS
+
+
+def test_check_workspace_skill_links_warns_on_broken_link(tmp_path):
+    skills = tmp_path / ".agents" / "skills"
+    skills.mkdir(parents=True)
+    (skills / "broken").symlink_to("missing-target")
+    config = parse_config({"msb": {"mounts": {".": "/workspace"}}})
+    result = check_workspace_skill_links(config, tmp_path)
+    assert result.status is WARN
+    assert result.detail is not None
+    assert "broken" in result.detail
+
+
+def test_check_workspace_skill_links_passes_without_links(tmp_path):
+    config = parse_config({"msb": {"mounts": {".": "/workspace"}}})
+    assert check_workspace_skill_links(config, tmp_path).status is PASS
+
+
+def test_skill_link_inputs_match_mount_order(tmp_path):
+    config = parse_config({"msb": {"mounts": {".": "/workspace"}}})
+    skill_dirs, mounts = skill_link_inputs(config, tmp_path)
+    assert (str(tmp_path), "/workspace") in mounts
+    assert tmp_path / ".agents" / "skills" in skill_dirs
+
+
+def _tcp_server(response: bytes | None):
+    """Serve one canned response on an ephemeral localhost port."""
+    server = socket.socket()
+    server.bind(("127.0.0.1", 0))
+    server.listen(1)
+    port = server.getsockname()[1]
+
+    def serve_once() -> None:
+        conn, _ = server.accept()
+        try:
+            conn.recv(1024)
+            if response is not None:
+                conn.sendall(response)
+        except OSError:
+            pass
+        finally:
+            conn.close()
+
+    return server, port, serve_once
+
+
+def test_probe_proxy_port_identifies_agent_circus_proxy():
+    import threading
+
+    response = b"HTTP/1.1 421 Misdirected Request\r\nContent-Length: 0\r\n\r\n"
+    server, port, serve_once = _tcp_server(response)
+    thread = threading.Thread(target=serve_once, daemon=True)
+    thread.start()
+    assert probe_proxy_port(port) == "agent-circus"
+    thread.join(timeout=5)
+    server.close()
+
+
+def test_probe_proxy_port_reports_other_listener():
+    import threading
+
+    server, port, serve_once = _tcp_server(b"HTTP/1.1 200 OK\r\n\r\nhi")
+    thread = threading.Thread(target=serve_once, daemon=True)
+    thread.start()
+    assert probe_proxy_port(port) == "other"
+    thread.join(timeout=5)
+    server.close()
+
+
+def test_probe_proxy_port_reports_free_port():
+    free = pick_free_port()
+    assert probe_proxy_port(free) == "free"
+
+
+def test_check_ports_proxy_passes_for_agent_circus_proxy():
+    result = check_ports_proxy(7700, probe=lambda _port: "agent-circus")
+    assert result.status is PASS
+    assert "7700" in result.summary
+
+
+def test_check_ports_proxy_warns_on_foreign_listener():
+    result = check_ports_proxy(7700, probe=lambda _port: "other")
+    assert result.status is WARN
+    assert result.remedy is not None
+
+
+def test_check_ports_proxy_warns_when_not_running():
+    result = check_ports_proxy(7700, probe=lambda _port: "free")
+    assert result.status is WARN
+    assert "agent-circus proxy" in (result.remedy or "")
+
+
+def test_check_ports_proxy_skips_when_not_needed():
+    result = check_ports_proxy(7700, probe=lambda _port: "free", needed=False)
+    assert result.status is SKIP
+    assert result.summary == "Skipped: no daemon in this project needs the proxy."
+    assert result.remedy is None
+
+
+def test_check_ports_proxy_warns_on_foreign_listener_when_not_needed():
+    result = check_ports_proxy(7700, probe=lambda _port: "other", needed=False)
+    assert result.status is WARN
+    assert "another process" in result.summary
+
+
+def test_check_ports_proxy_passes_when_running_even_if_not_needed():
+    result = check_ports_proxy(7700, probe=lambda _port: "agent-circus", needed=False)
+    assert result.status is PASS
+
+
+def test_check_ports_forwarded_passes_when_free(tmp_path):
+    config = parse_config(
+        {"port_forwards": [{"guest_port": 8000, "host_port": pick_free_port()}]}
+    )
+    assert check_ports_forwarded(config).status is PASS
+
+
+def test_check_ports_forwarded_passes_without_forwards():
+    config = parse_config({})
+    assert check_ports_forwarded(config).status is PASS
+
+
+def test_check_ports_forwarded_warns_on_occupied_port():
+    import socket as _socket
+
+    host_port = pick_free_port()
+    blocker = _socket.socket()
+    blocker.bind(("127.0.0.1", host_port))
+    blocker.listen(1)
+    try:
+        config = parse_config(
+            {"port_forwards": [{"guest_port": 8000, "host_port": host_port}]}
+        )
+        result = check_ports_forwarded(config)
+        assert result.status is WARN
+        assert result.detail is not None
+        assert str(host_port) in result.detail
+    finally:
+        blocker.close()
+
+
+def test_check_ports_forwarded_ignores_sandbox_owned_ports():
+    import socket as _socket
+
+    host_port = pick_free_port()
+    blocker = _socket.socket()
+    blocker.bind(("127.0.0.1", host_port))
+    blocker.listen(1)
+    try:
+        config = parse_config(
+            {"port_forwards": [{"guest_port": 8000, "host_port": host_port}]}
+        )
+        result = check_ports_forwarded(
+            config, owned_ports=frozenset({("127.0.0.1", host_port, "tcp")})
+        )
+        assert result.status is PASS
+    finally:
+        blocker.close()
+
+
+def test_collect_results_full_order_with_config_and_no_msb(tmp_path, monkeypatch):
+    _isolate_home_with_agent_dirs(tmp_path, monkeypatch)
+    (tmp_path / ".git").mkdir()
+    monkeypatch.setattr(
+        doctor_module,
+        "resolve_msb_binary",
+        lambda _binary: (_ for _ in ()).throw(MsbNotFoundError("No msb binary found")),
+    )
+    context = doctor_module.build_context(tmp_path)
+    results = collect_results(context)
+    ids = [r.check_id for r in results]
+    assert ids == list(CHECK_ORDER)
+    by_id = {r.check_id: r for r in results}
+    assert by_id["config.paths"].status is PASS
+    assert by_id["workspace.worktree"].status is PASS
+    assert by_id["workspace.worktrees"].status is PASS
+    assert by_id["workspace.skill_links"].status is PASS
+    assert by_id["ports.forwarded"].status is PASS
+    # No daemon in this project needs the proxy, so the check skips.
+    assert by_id["ports.proxy"].status is SKIP
+    assert "no daemon" in by_id["ports.proxy"].summary
+
+
+def test_collect_results_skips_proxy_for_unexposed_daemon(tmp_path, monkeypatch):
+    _isolate_home_with_agent_dirs(tmp_path, monkeypatch)
+    (tmp_path / ".git").mkdir()
+    config_dir = tmp_path / ".agent-circus"
+    config_dir.mkdir()
+    (config_dir / "config.toml").write_text(
+        "[[daemons]]\nname = 'web'\ncommand = ['true']\nport = 4096\nexpose = false\n"
+    )
+    monkeypatch.setattr(
+        doctor_module,
+        "resolve_msb_binary",
+        lambda _binary: (_ for _ in ()).throw(MsbNotFoundError("No msb binary found")),
+    )
+    context = doctor_module.build_context(tmp_path)
+    results = collect_results(context)
+    by_id = {r.check_id: r for r in results}
+    assert by_id["ports.proxy"].status is SKIP
+    # The skip reason tells this apart from an invalid configuration.
+    assert "no daemon" in by_id["ports.proxy"].summary
+
+
+def test_collect_results_warns_proxy_for_exposed_daemon(tmp_path, monkeypatch):
+    _isolate_home_with_agent_dirs(tmp_path, monkeypatch)
+    (tmp_path / ".git").mkdir()
+    config_dir = tmp_path / ".agent-circus"
+    config_dir.mkdir()
+    (config_dir / "config.toml").write_text(
+        "[[daemons]]\nname = 'web'\ncommand = ['true']\nport = 4096\nexpose = true\n"
+    )
+    monkeypatch.setattr(
+        doctor_module,
+        "resolve_msb_binary",
+        lambda _binary: (_ for _ in ()).throw(MsbNotFoundError("No msb binary found")),
+    )
+    context = doctor_module.build_context(tmp_path)
+    results = collect_results(context)
+    by_id = {r.check_id: r for r in results}
+    # The proxy does not run in this test, so an exposed daemon warns.
+    assert by_id["ports.proxy"].status is WARN
+
+
+def test_collect_results_skips_config_dependent_checks_on_bad_config(
+    tmp_path, monkeypatch
+):
+    (tmp_path / ".agent-circus").mkdir()
+    (tmp_path / ".agent-circus" / "config.toml").write_text("not [ valid toml")
+    monkeypatch.setattr(
+        doctor_module,
+        "resolve_msb_binary",
+        lambda _binary: (_ for _ in ()).throw(MsbNotFoundError("No msb binary found")),
+    )
+    context = doctor_module.build_context(tmp_path)
+    results = collect_results(context)
+    by_id = {r.check_id: r for r in results}
+    assert by_id["config.parse"].status is FAIL
+    assert by_id["config.paths"].status is SKIP
+    assert by_id["workspace.skill_links"].status is SKIP
+    assert by_id["ports.forwarded"].status is SKIP
+    # Independent checks still run.
+    assert by_id["workspace.worktree"].status is PASS
+    assert by_id["workspace.worktrees"].status is PASS
+
+
+# --- Sandbox checks (commit 3) ------------------------------------------------
+
+import json as _json
+from types import SimpleNamespace
+
+
+def inspect_document(*, ports=(), binds=(), root_disk=None, owned=()):
+    """Build an ``msb inspect`` JSON document for tests.
+
+    :param ports: ``(host_bind, host_port, guest_port, protocol)`` tuples.
+    :param binds: ``(host, guest)`` bind mounts.
+    :param root_disk: ``{"kind": ..., "size_mib": ...}`` or None.
+    :param owned: ``(guest, capacity_mib)`` owned disk mounts.
+    """
+    mount_entries = [
+        {"type": "Bind", "host": host, "guest": guest} for host, guest in binds
+    ]
+    mount_entries += [
+        {
+            "type": "Owned",
+            "guest": guest,
+            "storage": {"kind": "disk", "capacity_mib": capacity},
+        }
+        for guest, capacity in owned
+    ]
+    spec: dict = {"mounts": mount_entries}
+    if root_disk is not None:
+        spec["root_disk"] = root_disk
+    return _json.dumps(
+        {
+            "config": {
+                "spec": spec,
+                "network": {
+                    "ports": [
+                        {
+                            "host_bind": host_bind,
+                            "host_port": host_port,
+                            "guest_port": guest_port,
+                            "protocol": protocol,
+                        }
+                        for host_bind, host_port, guest_port, protocol in ports
+                    ]
+                },
+            }
+        }
+    )
+
+
+class ScriptedMsb:
+    """Fake invoker: canned list/inspect output and scripted exec probes.
+
+    ``exec_handlers`` maps a marker substring of the rendered argv to
+    ``(returncode, stdout)``. Every invocation is recorded.
+    """
+
+    def __init__(
+        self,
+        list_output: str = "[]",
+        inspect_json: str = "{}",
+        exec_handlers: dict[str, tuple[int, str]] | None = None,
+        *,
+        fail_list: bool = False,
+    ) -> None:
+        self.calls: list[list[str]] = []
+        self.list_output = list_output
+        self.inspect_json = inspect_json
+        self.exec_handlers = exec_handlers or {}
+        self.fail_list = fail_list
+
+    def run(self, args, **kwargs):
+        self.calls.append(list(args))
+        if args[0] == "list":
+            if self.fail_list:
+                raise AgentCircusError("msb list failed")
+            return SimpleNamespace(returncode=0, stdout=self.list_output, stderr="")
+        if args[0] == "inspect":
+            return SimpleNamespace(returncode=0, stdout=self.inspect_json, stderr="")
+        text = " ".join(args)
+        for marker, (rc, out) in self.exec_handlers.items():
+            if marker in text:
+                return SimpleNamespace(returncode=rc, stdout=out, stderr="")
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+
+def make_sandbox_context(
+    tmp_path,
+    monkeypatch,
+    invoker,
+    config_text="",
+    status="Running",
+    present=True,
+    workspace_mount=True,
+):
+    """Build a doctor context with a fake msb and a workspace sandbox.
+
+    Isolates ``$HOME`` and the XDG data directory so host agent config
+    and skill lookups see an empty home. The invoker's inspect output is
+    wrapped so the sandbox carries the workspace project-root mount of
+    *tmp_path* and passes the shared ownership classification.
+
+    :param tmp_path: Workspace directory.
+    :param monkeypatch: Pytest patch helper.
+    :param invoker: The scripted invoker to inject.
+    :param config_text: Optional project config TOML.
+    :param status: Lifecycle status reported by ``msb list``.
+    :param present: Whether the workspace sandbox exists.
+    :param workspace_mount: Whether the inspect output carries the
+        workspace project-root mount; ``False`` builds a sandbox that
+        fails the ownership classification.
+    :returns: The populated DoctorContext.
+    """
+    from agent_circus.config import sandbox_name_for_workspace
+
+    home = tmp_path / "home"
+    home.mkdir(exist_ok=True)
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "xdg-data"))
+    if config_text:
+        config_dir = tmp_path / ".agent-circus"
+        config_dir.mkdir(exist_ok=True)
+        (config_dir / "config.toml").write_text(config_text)
+    try:
+        sandbox_name = sandbox_name_for_workspace(tmp_path)
+        entries = [{"name": sandbox_name, "status": status}] if present else []
+    except AgentCircusError:
+        # The workspace cannot yield a project name; doctor reports that.
+        entries = []
+    invoker.list_output = _json.dumps(entries)
+
+    class WorkspaceInvoker:
+        """Serve the scripted answers, adding the project-root mount."""
+
+        def __init__(self, inner) -> None:
+            self._inner = inner
+
+        def run(self, args, **kwargs):
+            result = self._inner.run(args, **kwargs)
+            if args[:1] == ["inspect"] and present and workspace_mount:
+                result = _with_workspace_mount(result, tmp_path)
+            return result
+
+    monkeypatch.setattr(doctor_module, "resolve_msb_binary", lambda _b: Path("/fake"))
+    monkeypatch.setattr(
+        doctor_module, "MsbInvoker", lambda _b: WorkspaceInvoker(invoker)
+    )
+    return doctor_module.build_context(tmp_path)
+
+
+def _with_workspace_mount(result, tmp_path):
+    """Add the tmp_path project-root bind to an inspect result.
+
+    Unparseable output is returned unchanged, so tests that script broken
+    inspect output keep testing the failure path.
+    """
+    try:
+        document = _json.loads(result.stdout)
+        config = document["config"]
+    except (ValueError, KeyError, AttributeError, TypeError):
+        return result
+    spec = config.setdefault("spec", {})
+    mounts = spec.setdefault("mounts", [])
+    if not any(
+        m.get("guest") == "/workspace" and m.get("type") == "Bind"
+        for m in mounts
+        if isinstance(m, dict)
+    ):
+        mounts.insert(0, {"type": "Bind", "host": str(tmp_path), "guest": "/workspace"})
+    return SimpleNamespace(
+        returncode=result.returncode,
+        stdout=_json.dumps(document),
+        stderr=result.stderr,
+    )
+
+
+RUNNING_INSPECT = inspect_document(
+    ports=(("127.0.0.1", 8000, 8000, "tcp"),),
+    root_disk={"kind": "managed", "size_mib": 4096},
+)
+
+
+def inspect_document_with_workspace(
+    tmp_path, *, binds=(), root_disk=None, owned=(), ports=(())
+):
+    """Build an inspect document whose workspace mount classifies."""
+    return inspect_document(
+        ports=ports,
+        binds=[(str(tmp_path), "/workspace"), *binds],
+        root_disk=root_disk,
+        owned=owned,
+    )
+
+
+MATCHING_CONFIG = "[[port_forwards]]\nguest_port = 8000\nhost_port = 8000\n"
+MIRROR_OFF_CONFIG = MATCHING_CONFIG + "[git]\nworktree_mirror = false\n"
+
+
+def test_sandbox_group_skips_all_without_config(tmp_path, monkeypatch):
+    monkeypatch.setattr(
+        doctor_module,
+        "resolve_msb_binary",
+        lambda _b: (_ for _ in ()).throw(MsbNotFoundError("No msb binary found")),
+    )
+    context = doctor_module.build_context(tmp_path)
+    results = doctor_module._collect_sandbox_results(context)
+    assert len(results) == len(doctor_module._SANDBOX_CHECK_IDS)
+    assert all(r.status is SKIP for r in results)
+
+
+def test_sandbox_group_warns_and_skips_without_sandbox(tmp_path, monkeypatch):
+    invoker = ScriptedMsb()
+    context = make_sandbox_context(tmp_path, monkeypatch, invoker, present=False)
+    results = doctor_module._collect_sandbox_results(context)
+    by_id = {r.check_id: r for r in results}
+    assert by_id["sandbox.exists"].status is WARN
+    assert "agent-circus up" in field(by_id["sandbox.exists"], "remedy")
+    assert by_id["sandbox.state"].status is SKIP
+    assert by_id["sandbox.exec"].status is SKIP
+
+
+def test_sandbox_group_reports_conflict_with_both_paths(tmp_path, monkeypatch):
+    """A same-named sandbox from another workspace fails sandbox.exists."""
+    invoker = ScriptedMsb(
+        inspect_json=inspect_document(
+            binds=(("/elsewhere/learning", "/workspace"),),
+            root_disk={"kind": "managed", "size_mib": 4096},
+        )
+    )
+    context = make_sandbox_context(tmp_path, monkeypatch, invoker)
+    results = doctor_module._collect_sandbox_results(context)
+    by_id = {r.check_id: r for r in results}
+    exists = by_id["sandbox.exists"]
+    assert exists.status is FAIL
+    assert "/elsewhere/learning" in exists.summary
+    assert str(tmp_path) in exists.summary
+    assert "[project]" in field(exists, "remedy")
+    # No sandbox-specific check runs against the foreign project.
+    assert by_id["sandbox.state"].status is SKIP
+    assert by_id["sandbox.exec"].status is SKIP
+    assert by_id["sandbox.docker"].status is SKIP
+
+
+def test_sandbox_group_fails_on_missing_project_root_mount(tmp_path, monkeypatch):
+    """A name-carrying sandbox without the mount is invalid, not owned."""
+    invoker = ScriptedMsb(inspect_json=inspect_document(root_disk=None))
+    context = make_sandbox_context(
+        tmp_path, monkeypatch, invoker, workspace_mount=False
+    )
+    results = doctor_module._collect_sandbox_results(context)
+    by_id = {r.check_id: r for r in results}
+    exists = by_id["sandbox.exists"]
+    assert exists.status is FAIL
+    assert "not a valid agent-circus project" in exists.summary
+    assert by_id["sandbox.state"].status is SKIP
+
+
+def test_sandbox_group_skips_when_project_name_invalid(tmp_path, monkeypatch):
+    """A workspace directory that cannot yield a project name skips."""
+    weird = tmp_path / "..."
+    weird.mkdir()
+    invoker = ScriptedMsb()
+    context = make_sandbox_context(weird, monkeypatch, invoker)
+    results = doctor_module._collect_sandbox_results(context)
+    assert all(r.status is SKIP for r in results)
+
+
+def test_sandbox_group_skips_after_failed_list(tmp_path, monkeypatch):
+    invoker = ScriptedMsb(fail_list=True)
+    context = make_sandbox_context(tmp_path, monkeypatch, invoker)
+    assert context.sandboxes is None
+    results = doctor_module._collect_sandbox_results(context)
+    assert all(r.status is SKIP for r in results)
+
+
+def test_running_matching_sandbox_passes_all_static_and_probe_checks(
+    tmp_path, monkeypatch
+):
+    invoker = ScriptedMsb(
+        inspect_json=RUNNING_INSPECT,
+        exec_handlers={"/proc/1/comm": (0, "s6-svscan\n")},
+    )
+    context = make_sandbox_context(
+        tmp_path, monkeypatch, invoker, config_text=MIRROR_OFF_CONFIG
+    )
+    results = doctor_module._collect_sandbox_results(context)
+    by_id = {r.check_id: r for r in results}
+    assert by_id["sandbox.exists"].status is PASS
+    assert by_id["sandbox.state"].status is PASS
+    assert by_id["sandbox.ports"].status is PASS
+    assert by_id["sandbox.disks"].status is PASS
+    assert by_id["sandbox.mounts"].status is PASS
+    assert by_id["sandbox.exec"].status is PASS
+    assert by_id["sandbox.init"].status is PASS
+    assert by_id["sandbox.daemons"].status is SKIP
+    assert by_id["sandbox.router"].status is SKIP
+    assert by_id["sandbox.docker"].status is SKIP
+    assert by_id["sandbox.ssh_agent"].status is SKIP
+
+
+def test_stopped_sandbox_checks_static_drift_and_skips_probes(tmp_path, monkeypatch):
+    drifted = inspect_document(
+        ports=(("127.0.0.1", 9000, 9000, "tcp"),),
+        root_disk={"kind": "managed", "size_mib": 4096},
+    )
+    invoker = ScriptedMsb(inspect_json=drifted)
+    context = make_sandbox_context(
+        tmp_path, monkeypatch, invoker, config_text=MATCHING_CONFIG, status="Stopped"
+    )
+    results = doctor_module._collect_sandbox_results(context)
+    by_id = {r.check_id: r for r in results}
+    assert by_id["sandbox.state"].status is WARN
+    assert "agent-circus start" in field(by_id["sandbox.state"], "remedy")
+    assert by_id["sandbox.ports"].status is WARN
+    assert by_id["sandbox.exec"].status is SKIP
+    assert by_id["sandbox.init"].status is SKIP
+
+
+def test_sandbox_port_disk_and_mount_drift_warn_with_recreate_remedy(
+    tmp_path, monkeypatch
+):
+    drifted = inspect_document(
+        ports=(("127.0.0.1", 9000, 9000, "tcp"),),
+        root_disk={"kind": "flat", "size_mib": 32768},
+    )
+    invoker = ScriptedMsb(inspect_json=drifted)
+    config_text = (
+        MATCHING_CONFIG + "[git]\nworktree_mirror = true\n[msb.sandbox]\n"
+        'docker_disk = "10G"\n'
+    )
+    context = make_sandbox_context(
+        tmp_path, monkeypatch, invoker, config_text=config_text
+    )
+    results = doctor_module._collect_sandbox_results(context)
+    by_id = {r.check_id: r for r in results}
+    assert by_id["sandbox.ports"].status is WARN
+    assert "rm -f" in field(by_id["sandbox.ports"], "remedy")
+    assert by_id["sandbox.disks"].status is WARN
+    assert "rm -f" in field(by_id["sandbox.disks"], "remedy")
+    assert by_id["sandbox.mounts"].status is WARN
+    assert "worktree mirror" in field(by_id["sandbox.mounts"], "detail")
+
+
+def test_sandbox_mounts_warn_on_missing_agent_config_mount(tmp_path, monkeypatch):
+    home = tmp_path / "home"
+    (home / ".codex").mkdir(parents=True)
+    monkeypatch.setenv("HOME", str(home))
+    invoker = ScriptedMsb(inspect_json=RUNNING_INSPECT)
+    context = make_sandbox_context(
+        tmp_path, monkeypatch, invoker, config_text=MATCHING_CONFIG
+    )
+    results = doctor_module._collect_sandbox_results(context)
+    by_id = {r.check_id: r for r in results}
+    assert by_id["sandbox.mounts"].status is WARN
+    assert ".codex" in field(by_id["sandbox.mounts"], "detail")
+
+
+def test_sandbox_host_cas_warns_on_drift(tmp_path, monkeypatch):
+    invoker = ScriptedMsb(
+        inspect_json=RUNNING_INSPECT,
+        exec_handlers={"host-cas": (0, "present\n")},
+    )
+    config_text = MATCHING_CONFIG + "[msb.network]\ntrust_host_cas = false\n"
+    context = make_sandbox_context(
+        tmp_path, monkeypatch, invoker, config_text=config_text
+    )
+    results = doctor_module._collect_sandbox_results(context)
+    by_id = {r.check_id: r for r in results}
+    assert by_id["sandbox.host_cas"].status is WARN
+    assert "rm -f" in field(by_id["sandbox.host_cas"], "remedy")
+
+
+def test_sandbox_exec_fails_when_probe_fails(tmp_path, monkeypatch):
+    invoker = ScriptedMsb(inspect_json=RUNNING_INSPECT, exec_handlers={"true": (7, "")})
+    context = make_sandbox_context(
+        tmp_path, monkeypatch, invoker, config_text=MATCHING_CONFIG
+    )
+    results = doctor_module._collect_sandbox_results(context)
+    by_id = {r.check_id: r for r in results}
+    assert by_id["sandbox.exec"].status is FAIL
+    assert "7" in field(by_id["sandbox.exec"], "detail")
+
+
+def test_sandbox_init_fails_when_pid1_is_not_s6(tmp_path, monkeypatch):
+    invoker = ScriptedMsb(
+        inspect_json=RUNNING_INSPECT, exec_handlers={"/proc/1/comm": (0, "systemd\n")}
+    )
+    context = make_sandbox_context(
+        tmp_path, monkeypatch, invoker, config_text=MATCHING_CONFIG
+    )
+    results = doctor_module._collect_sandbox_results(context)
+    by_id = {r.check_id: r for r in results}
+    assert by_id["sandbox.init"].status is FAIL
+    assert field(by_id["sandbox.init"], "remedy")
+
+
+def test_sandbox_docker_passes_and_fails(tmp_path, monkeypatch):
+    config_text = MATCHING_CONFIG + '[msb.sandbox]\ndocker_disk = "10G"\n'
+    ok = ScriptedMsb(
+        inspect_json=RUNNING_INSPECT, exec_handlers={"docker info": (0, "")}
+    )
+    context = make_sandbox_context(tmp_path, monkeypatch, ok, config_text=config_text)
+    by_id = {r.check_id: r for r in doctor_module._collect_sandbox_results(context)}
+    assert by_id["sandbox.docker"].status is PASS
+
+    bad = ScriptedMsb(
+        inspect_json=RUNNING_INSPECT, exec_handlers={"docker info": (1, "")}
+    )
+    context = make_sandbox_context(tmp_path, monkeypatch, bad, config_text=config_text)
+    by_id = {r.check_id: r for r in doctor_module._collect_sandbox_results(context)}
+    assert by_id["sandbox.docker"].status is FAIL
+    assert "dockerd.log" in field(by_id["sandbox.docker"], "remedy")
+
+
+def test_sandbox_ssh_agent_states(tmp_path, monkeypatch):
+    config_text = MATCHING_CONFIG + "[ssh]\n"
+    no_keys = ScriptedMsb(
+        inspect_json=RUNNING_INSPECT, exec_handlers={"ssh-add": (1, "")}
+    )
+    context = make_sandbox_context(
+        tmp_path, monkeypatch, no_keys, config_text=config_text
+    )
+    by_id = {r.check_id: r for r in doctor_module._collect_sandbox_results(context)}
+    assert by_id["sandbox.ssh_agent"].status is PASS
+    assert "ssh-add" in (by_id["sandbox.ssh_agent"].detail or "")
+
+    unreachable = ScriptedMsb(
+        inspect_json=RUNNING_INSPECT, exec_handlers={"ssh-add": (2, "")}
+    )
+    context = make_sandbox_context(
+        tmp_path, monkeypatch, unreachable, config_text=config_text
+    )
+    by_id = {r.check_id: r for r in doctor_module._collect_sandbox_results(context)}
+    assert by_id["sandbox.ssh_agent"].status is FAIL
+
+
+def test_sandbox_daemons_states(tmp_path, monkeypatch):
+    config_text = (
+        MATCHING_CONFIG
+        + '[[daemons]]\nname = "web"\ncommand = ["sleep", "1"]\nport = 8000\n'
+    )
+    running = ScriptedMsb(
+        inspect_json=RUNNING_INSPECT,
+        exec_handlers={
+            "circus-daemon": (0, "web 0 true true 123 45\n"),
+            "socat": (0, ""),
+        },
+    )
+    context = make_sandbox_context(
+        tmp_path, monkeypatch, running, config_text=config_text
+    )
+    by_id = {r.check_id: r for r in doctor_module._collect_sandbox_results(context)}
+    assert by_id["sandbox.daemons"].status is PASS
+
+    crashed = ScriptedMsb(
+        inspect_json=RUNNING_INSPECT,
+        exec_handlers={"circus-daemon": (0, "web 1 false false 0 0\n")},
+    )
+    context = make_sandbox_context(
+        tmp_path, monkeypatch, crashed, config_text=config_text
+    )
+    by_id = {r.check_id: r for r in doctor_module._collect_sandbox_results(context)}
+    assert by_id["sandbox.daemons"].status is FAIL
+    assert "daemon restart" in field(by_id["sandbox.daemons"], "remedy")
+
+    stopped = ScriptedMsb(
+        inspect_json=RUNNING_INSPECT,
+        exec_handlers={"circus-daemon": (0, "web 0 false false 0 0\n")},
+    )
+    context = make_sandbox_context(
+        tmp_path, monkeypatch, stopped, config_text=config_text
+    )
+    by_id = {r.check_id: r for r in doctor_module._collect_sandbox_results(context)}
+    assert by_id["sandbox.daemons"].status is WARN
+    assert "daemon start" in field(by_id["sandbox.daemons"], "remedy")
+
+    closed_port = ScriptedMsb(
+        inspect_json=RUNNING_INSPECT,
+        exec_handlers={
+            "circus-daemon": (0, "web 0 true true 123 45\n"),
+            "socat": (1, ""),
+        },
+    )
+    context = make_sandbox_context(
+        tmp_path, monkeypatch, closed_port, config_text=config_text
+    )
+    by_id = {r.check_id: r for r in doctor_module._collect_sandbox_results(context)}
+    assert by_id["sandbox.daemons"].status is WARN
+    assert "closed" in field(by_id["sandbox.daemons"], "detail")
+
+
+def test_sandbox_daemons_skip_without_config_or_when_stopped(tmp_path, monkeypatch):
+    invoker = ScriptedMsb(inspect_json=RUNNING_INSPECT)
+    context = make_sandbox_context(tmp_path, monkeypatch, invoker)
+    by_id = {r.check_id: r for r in doctor_module._collect_sandbox_results(context)}
+    assert by_id["sandbox.daemons"].status is SKIP
+
+    context = make_sandbox_context(tmp_path, monkeypatch, invoker, status="Stopped")
+    by_id = {r.check_id: r for r in doctor_module._collect_sandbox_results(context)}
+    assert by_id["sandbox.daemons"].status is SKIP
+
+
+def test_sandbox_router_states(tmp_path, monkeypatch):
+    config_text = (
+        MATCHING_CONFIG
+        + '[[daemons]]\nname = "web"\ncommand = ["sleep", "1"]\nport = 8000\nexpose = true\n'
+    )
+    missing_port = ScriptedMsb(
+        inspect_json=inspect_document(
+            ports=(), root_disk={"kind": "managed", "size_mib": 4096}
+        )
+    )
+    context = make_sandbox_context(
+        tmp_path, monkeypatch, missing_port, config_text=config_text
+    )
+    by_id = {r.check_id: r for r in doctor_module._collect_sandbox_results(context)}
+    assert by_id["sandbox.router"].status is FAIL
+    assert "router port" in field(by_id["sandbox.router"], "summary")
+
+    down = ScriptedMsb(
+        inspect_json=inspect_document(
+            ports=(
+                ("127.0.0.1", 8000, 8000, "tcp"),
+                ("127.0.0.1", 19000, ROUTER_GUEST_PORT, "tcp"),
+            ),
+            root_disk={"kind": "managed", "size_mib": 4096},
+        ),
+        exec_handlers={"circus-router": (0, "down\n")},
+    )
+    context = make_sandbox_context(tmp_path, monkeypatch, down, config_text=config_text)
+    by_id = {r.check_id: r for r in doctor_module._collect_sandbox_results(context)}
+    assert by_id["sandbox.router"].status is FAIL
+
+    up = ScriptedMsb(
+        inspect_json=inspect_document(
+            ports=(
+                ("127.0.0.1", 8000, 8000, "tcp"),
+                ("127.0.0.1", 19000, ROUTER_GUEST_PORT, "tcp"),
+            ),
+            root_disk={"kind": "managed", "size_mib": 4096},
+        ),
+        exec_handlers={"circus-router": (0, "up\n")},
+    )
+    context = make_sandbox_context(tmp_path, monkeypatch, up, config_text=config_text)
+    by_id = {r.check_id: r for r in doctor_module._collect_sandbox_results(context)}
+    assert by_id["sandbox.router"].status is PASS
+
+
+def test_sandbox_group_skips_router_and_daemon_probes_when_stopped(
+    tmp_path, monkeypatch
+):
+    config_text = (
+        MATCHING_CONFIG
+        + '[[daemons]]\nname = "web"\ncommand = ["sleep", "1"]\nport = 8000\nexpose = true\n'
+    )
+    invoker = ScriptedMsb(inspect_json=RUNNING_INSPECT)
+    context = make_sandbox_context(
+        tmp_path, monkeypatch, invoker, config_text=config_text, status="Stopped"
+    )
+    by_id = {r.check_id: r for r in doctor_module._collect_sandbox_results(context)}
+    assert by_id["sandbox.router"].status is SKIP
+    assert by_id["sandbox.daemons"].status is SKIP
+    exec_calls = [c for c in invoker.calls if c and c[0] == "exec"]
+    assert exec_calls == []
+
+
+def test_sandbox_reports_do_not_leak_env_secrets(tmp_path, monkeypatch):
+    config_text = (
+        MATCHING_CONFIG
+        + '[env]\nSECRET_TOKEN = "hunter2-secret"\n'
+        + '[[daemons]]\nname = "web"\ncommand = ["sleep", "1"]\nport = 8000\n'
+    )
+    invoker = ScriptedMsb(
+        inspect_json=RUNNING_INSPECT,
+        exec_handlers={"circus-daemon": (0, "web 0 true true 1 1\n")},
+    )
+    context = make_sandbox_context(
+        tmp_path, monkeypatch, invoker, config_text=config_text
+    )
+    report = DoctorReport(
+        results=tuple(doctor_module._collect_sandbox_results(context))
+    )
+    assert "hunter2-secret" not in report.to_text()
+    assert "hunter2-secret" not in _json.dumps(report.to_json())
+
+
+def test_sandbox_group_list_runs_once(tmp_path, monkeypatch):
+    invoker = ScriptedMsb(inspect_json=RUNNING_INSPECT)
+    context = make_sandbox_context(
+        tmp_path, monkeypatch, invoker, config_text=MATCHING_CONFIG
+    )
+    before = len([c for c in invoker.calls if c[0] in ("list", "inspect")])
+    doctor_module._collect_sandbox_results(context)
+    after = [c for c in invoker.calls if c[0] in ("list", "inspect")]
+    assert len(after) == before  # The group reuses the fetched snapshot.
+
+
+def test_collect_results_full_order_with_running_sandbox(tmp_path, monkeypatch):
+    invoker = ScriptedMsb(inspect_json=RUNNING_INSPECT)
+    context = make_sandbox_context(
+        tmp_path, monkeypatch, invoker, config_text=MATCHING_CONFIG
+    )
+    results = collect_results(context)
+    ids = [r.check_id for r in results]
+    assert ids == list(CHECK_ORDER)
+    assert ids[-1] == "sandbox.router"
+
+
+# --- Stopped-sandbox port ownership (review fix 3) -----------------------------
+
+
+@pytest.mark.parametrize(
+    ("status", "expected"),
+    [
+        ("Running", PASS),
+        ("Stopped", WARN),
+        ("Failed", WARN),
+        ("Unknown", WARN),
+    ],
+)
+def test_port_ownership_depends_on_sandbox_state(
+    tmp_path, monkeypatch, status, expected
+):
+    """Only a running sandbox owns its published host ports."""
+    host_port = pick_free_port()
+    blocker = socket.socket()
+    blocker.bind(("127.0.0.1", host_port))
+    blocker.listen(1)
+    try:
+        inspect = inspect_document(
+            ports=(("127.0.0.1", host_port, 8000, "tcp"),),
+            root_disk={"kind": "managed", "size_mib": 4096},
+        )
+        invoker = ScriptedMsb(inspect_json=inspect)
+        context = make_sandbox_context(
+            tmp_path,
+            monkeypatch,
+            invoker,
+            config_text=(
+                f"[[port_forwards]]\nguest_port = 8000\nhost_port = {host_port}\n"
+            ),
+            status=status,
+        )
+        results = collect_results(context)
+        by_id = {r.check_id: r for r in results}
+        assert by_id["ports.forwarded"].status is expected
+        list_calls = [c for c in invoker.calls if c[0] == "list"]
+        inspect_calls = [c for c in invoker.calls if c[0] == "inspect"]
+        assert len(list_calls) == 1
+        assert len(inspect_calls) == 1
+    finally:
+        blocker.close()
+
+
+def test_stopped_sandbox_with_free_port_passes(tmp_path, monkeypatch):
+    host_port = pick_free_port()
+    inspect = inspect_document(
+        ports=(("127.0.0.1", host_port, 8000, "tcp"),),
+        root_disk={"kind": "managed", "size_mib": 4096},
+    )
+    invoker = ScriptedMsb(inspect_json=inspect)
+    context = make_sandbox_context(
+        tmp_path,
+        monkeypatch,
+        invoker,
+        config_text=(
+            f"[[port_forwards]]\nguest_port = 8000\nhost_port = {host_port}\n"
+        ),
+        status="Stopped",
+    )
+    results = collect_results(context)
+    by_id = {r.check_id: r for r in results}
+    assert by_id["ports.forwarded"].status is PASS
+
+
+def test_missing_sandbox_never_exempts_occupied_ports(tmp_path, monkeypatch):
+    """Without a workspace sandbox no port is owned by agent-circus."""
+    host_port = pick_free_port()
+    blocker = socket.socket()
+    blocker.bind(("127.0.0.1", host_port))
+    blocker.listen(1)
+    try:
+        invoker = ScriptedMsb()
+        context = make_sandbox_context(
+            tmp_path,
+            monkeypatch,
+            invoker,
+            config_text=(
+                f"[[port_forwards]]\nguest_port = 8000\nhost_port = {host_port}\n"
+            ),
+            present=False,
+        )
+        results = collect_results(context)
+        by_id = {r.check_id: r for r in results}
+        assert by_id["ports.forwarded"].status is WARN
+    finally:
+        blocker.close()

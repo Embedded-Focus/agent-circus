@@ -1,29 +1,77 @@
-"""Custom exceptions for Agent Circus CLI."""
+"""Exceptions for agent-circus."""
+
+from __future__ import annotations
+
+from pathlib import Path
 
 
 class AgentCircusError(Exception):
-    """Base exception for all Agent Circus errors."""
-
-
-class DockerConnectionError(AgentCircusError):
-    """Raised when connection to Docker daemon fails."""
+    """Base class for all agent-circus errors."""
 
 
 class ConfigurationError(AgentCircusError):
-    """Raised when configuration is invalid or missing."""
+    """Raised when configuration is missing, malformed, or contradictory."""
 
 
-class ContainerNotFoundError(AgentCircusError):
-    """Raised when a required container is not found."""
+class ProjectWorkspaceConflictError(AgentCircusError):
+    """Raised when a project sandbox belongs to a different workspace.
+
+    agent-circus never adopts a sandbox after its workspace moved: a
+    workspace-scoped command stops before its first side effect when
+    the recorded workspace of the sandbox differs from the current one.
+
+    :ivar project_name: Public name of the project that owns the
+        sandbox.
+    :ivar current_workspace: Workspace the command ran for, or ``None``
+        when unknown.
+    :ivar recorded_workspace: Host workspace recorded in the sandbox's
+        project-root mount, or ``None`` when unknown.
+    """
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        project_name: str,
+        current_workspace: Path | None,
+        recorded_workspace: Path | None,
+    ) -> None:
+        """Initialize the error.
+
+        :param message: Human-readable description with both paths and
+            the ``[project]`` name remedy.
+        :param project_name: Public project name.
+        :param current_workspace: Current workspace path, if known.
+        :param recorded_workspace: Recorded workspace path, if known.
+        """
+        super().__init__(message)
+        self.project_name = project_name
+        self.current_workspace = current_workspace
+        self.recorded_workspace = recorded_workspace
 
 
-class ContainerOperationError(AgentCircusError):
-    """Raised when a container operation fails."""
+class MsbNotFoundError(AgentCircusError):
+    """Raised when no usable ``msb`` binary can be located."""
 
 
-class BuildError(AgentCircusError):
-    """Raised when building container images fails."""
+class MsbCommandError(AgentCircusError):
+    """Raised when an ``msb`` invocation fails.
+
+    :ivar returncode: Exit status of the failed process.
+    :ivar stderr: Captured stderr, if any.
+    """
+
+    def __init__(self, message: str, *, returncode: int, stderr: str = "") -> None:
+        """Initialize the error.
+
+        :param message: Human-readable error description.
+        :param returncode: Exit status of the failed process.
+        :param stderr: Captured stderr, if any.
+        """
+        super().__init__(message)
+        self.returncode = returncode
+        self.stderr = stderr
 
 
-class ComposeError(AgentCircusError):
-    """Raised when Docker Compose operations fail."""
+class BuildEngineError(AgentCircusError):
+    """Raised when no working container engine can be found for a build."""
