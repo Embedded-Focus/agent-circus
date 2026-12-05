@@ -142,7 +142,7 @@ Signed-off-by: <name> <email>
 
 ## Version Bumps
 
-Version bumps prepare a release (for example `2.0.0rc7`). Look at a
+Version bumps prepare a release (for example `2.1.0rc1`). Look at a
 previous bump commit (`git log --grep="bump version"`) to see the
 current set of files, because it can grow over time. The known places:
 
