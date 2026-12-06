@@ -2,6 +2,7 @@
 
 import socket
 from pathlib import Path
+from types import SimpleNamespace
 from typing import cast
 
 import pytest
@@ -24,10 +25,12 @@ from agent_circus.doctor import (
     check_host_kvm,
     check_host_platform,
     check_msb_binary,
+    check_msb_image,
     check_msb_storage,
     check_msb_version,
     check_ports_forwarded,
     check_ports_proxy,
+    check_sandbox_image,
     check_workspace_skill_links,
     check_workspace_worktree,
     check_workspace_worktrees,
@@ -43,7 +46,8 @@ from agent_circus.exceptions import (
     MsbNotFoundError,
 )
 from agent_circus.hostports import pick_free_port
-from agent_circus.msb import KvmProblem, MsbCommandError
+from agent_circus.msb import KvmProblem, MsbCommandError, MsbInvoker
+from agent_circus.sandbox import SandboxInfo
 
 PASS = DoctorStatus.PASS
 WARN = DoctorStatus.WARN
@@ -393,6 +397,99 @@ def test_check_msb_storage_fails_with_safe_detail():
     assert result.remedy is not None
 
 
+class ImageProbeInvoker:
+    """Fake invoker that scripts the ``image inspect`` exit code."""
+
+    def __init__(self, returncode: int = 0, fail: bool = False) -> None:
+        self.returncode = returncode
+        self.fail = fail
+
+    def run(self, args, **kwargs):
+        if args[:2] == ["image", "inspect"]:
+            if self.fail:
+                raise AgentCircusError("msb image inspect failed")
+            return SimpleNamespace(returncode=self.returncode, stdout="", stderr="")
+        raise AssertionError(f"unexpected command: {args}")
+
+
+def test_msb_image_passes_when_image_is_cached():
+    result = check_msb_image(cast(MsbInvoker, ImageProbeInvoker(0)), "img:1")
+    assert result.status is PASS
+    assert result.summary == "Image img:1 is in the msb cache."
+
+
+def test_msb_image_warns_when_image_is_missing():
+    result = check_msb_image(cast(MsbInvoker, ImageProbeInvoker(1)), "img:1")
+    assert result.status is WARN
+    assert result.summary == "Image img:1 is not in the msb cache."
+    assert result.remedy is not None
+    assert "agent-circus build" in result.remedy
+
+
+def test_msb_image_skips_when_inspect_fails():
+    result = check_msb_image(cast(MsbInvoker, ImageProbeInvoker(fail=True)), "img:1")
+    assert result.status is SKIP
+    assert result.summary == "Skipped: msb image inspect failed."
+    assert result.detail is not None
+
+
+def test_msb_image_fails_when_tag_cannot_be_computed(tmp_path, monkeypatch):
+    invoker = ScriptedMsb(inspect_json=inspect_document())
+    context = make_sandbox_context(
+        tmp_path,
+        monkeypatch,
+        invoker,
+        config_text='[image]\ndockerfile = "missing/Dockerfile"\n',
+    )
+    assert context.image_tag is None
+    assert context.image_tag_error is not None
+    monkeypatch.setattr(doctor_module, "probe_version", lambda _b: "0.7.12")
+    results = collect_results(context)
+    by_id = {r.check_id: r for r in results}
+    assert by_id["msb.image"].status is FAIL
+    assert by_id["msb.image"].summary == "The image tag cannot be computed."
+    assert field(by_id["msb.image"], "remedy").startswith("Check [image] dockerfile")
+    sandbox_image_result = by_id["sandbox.image"]
+    assert sandbox_image_result.status is SKIP
+    assert sandbox_image_result.summary == (
+        "Skipped: the image tag cannot be computed."
+    )
+
+
+def test_sandbox_image_passes_for_current_image():
+    sandbox = SandboxInfo(name="agents-demo", status="Running", raw={"image": "img:1"})
+    result = check_sandbox_image("agents-demo", sandbox, "img:1")
+    assert result.status is PASS
+    assert result.summary == "Sandbox agents-demo uses the current image."
+
+
+def test_sandbox_image_warns_for_other_image():
+    sandbox = SandboxInfo(
+        name="agents-demo",
+        status="Stopped",
+        raw={"image": "docker.io/library/msb-agents:26"},
+    )
+    result = check_sandbox_image("agents-demo", sandbox, "img:2")
+    assert result.status is WARN
+    assert (
+        result.summary
+        == "Sandbox agents-demo uses image docker.io/library/msb-agents:26, "
+        "not the current image img:2."
+    )
+    assert result.remedy is not None
+    assert "agent-circus rm -f && agent-circus up --build" in result.remedy
+
+
+def test_sandbox_image_skips_without_reported_image():
+    sandbox = SandboxInfo(name="agents-demo", status="Running")
+    result = check_sandbox_image("agents-demo", sandbox, "img:1")
+    assert result.status is SKIP
+    assert result.summary == ("Skipped: msb does not report the image of the sandbox.")
+    result = check_sandbox_image("agents-demo", sandbox, None)
+    assert result.status is SKIP
+    assert result.summary == "Skipped: the image tag cannot be computed."
+
+
 # --- Orchestration -----------------------------------------------------------
 
 
@@ -429,6 +526,7 @@ def test_collect_results_runs_host_checks_without_msb(isolated_doctor, monkeypat
     assert by_id["msb.binary"].status is FAIL
     assert by_id["msb.version"].status is SKIP
     assert by_id["msb.storage"].status is SKIP
+    assert by_id["msb.image"].status is SKIP
     assert DoctorReport(results=results).ok is False
 
 
@@ -830,7 +928,6 @@ def test_collect_results_skips_config_dependent_checks_on_bad_config(
 # --- Sandbox checks (commit 3) ------------------------------------------------
 
 import json as _json
-from types import SimpleNamespace
 
 
 def inspect_document(*, ports=(), binds=(), root_disk=None, owned=()):

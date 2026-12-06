@@ -19,9 +19,9 @@ from contextlib import contextmanager
 from pathlib import Path
 
 from .config import INIT_NONE, AgentCircusConfig
-from .exceptions import AgentCircusError
+from .exceptions import AgentCircusError, ConfigurationError
 from .exec_ import build_exec_args
-from .images import build_image_inspect_args
+from .images import build_image_inspect_args, resolve_image_tag
 from .msb import MsbInvoker
 from .sandbox import (
     build_list_args,
@@ -91,7 +91,10 @@ def installer_lock(path: Path) -> Generator[None, None, None]:
 
 
 def run_skills_installer(
-    invoker: MsbInvoker, config: AgentCircusConfig, args: Sequence[str]
+    invoker: MsbInvoker,
+    config: AgentCircusConfig,
+    args: Sequence[str],
+    workspace: Path | None = None,
 ) -> int:
     """Run the ``skills`` CLI in the short-lived installer sandbox.
 
@@ -104,12 +107,20 @@ def run_skills_installer(
     :param invoker: Invoker bound to the resolved msb binary.
     :param config: Resolved agent-circus configuration.
     :param args: Forwarded user arguments (subcommand first).
+    :param workspace: Workspace directory; base for a relative configured
+        Dockerfile path (see :func:`resolve_image_tag`). Defaults to the
+        current directory, which matches how the ``skills`` command loads
+        its configuration.
     :returns: Exit code of the ``skills`` CLI.
-    :raises InstallerError: On a disallowed subcommand (code 2), a
-        missing image, an msb failure (list, leftover removal, boot)
-        (code 1), or when another agent-circus skills command holds the
-        installer lock (code 1).
+    :raises InstallerError: On a disallowed subcommand (code 2), an
+        unreadable Dockerfile, a missing image, an msb failure (list,
+        leftover removal, boot) (code 1), or when another agent-circus
+        skills command holds the installer lock (code 1).
     """
+    try:
+        image_tag = resolve_image_tag(config.image, workspace or Path.cwd())
+    except ConfigurationError as e:
+        raise InstallerError(str(e)) from e
     try:
         command = build_skills_command(args)
     except ValueError as e:
@@ -121,11 +132,10 @@ def run_skills_installer(
         raise InstallerError(
             f"cannot create the system skill store {store}: {e}"
         ) from e
-    probe = invoker.run(build_image_inspect_args(config.image.tag), check=False)
+    probe = invoker.run(build_image_inspect_args(image_tag), check=False)
     if probe.returncode != 0:
         raise InstallerError(
-            f"image {config.image.tag} is not in the msb cache. Run "
-            "agent-circus build first."
+            f"image {image_tag} is not in the msb cache. Run agent-circus build first."
         )
     with installer_lock(installer_lock_path()):
         try:
@@ -155,7 +165,7 @@ def run_skills_installer(
                 invoker.run(
                     build_run_args(
                         name=INSTALLER_SANDBOX_NAME,
-                        image=config.image.tag,
+                        image=image_tag,
                         memory=config.sandbox.memory,
                         cpus=config.sandbox.cpus,
                         mounts=installer_mounts(store),
