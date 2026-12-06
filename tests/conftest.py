@@ -1,9 +1,11 @@
 """Shared test isolation fixtures."""
 
+from collections.abc import Iterator
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
+import oci_helpers
 import pytest
 
 import agent_circus.cli as cli_module
@@ -107,3 +109,13 @@ def isolate_user_data(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """
     monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "xdg-data"))
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "xdg-config"))
+
+
+@pytest.fixture()
+def oci_registry() -> Iterator[oci_helpers.FakeRegistry]:
+    """Serve one fake Registry v2 server on 127.0.0.1 for the test.
+
+    :yields: The fake registry; ``host`` is ``127.0.0.1:<port>``.
+    """
+    with oci_helpers.serve_fake_registry() as fake:
+        yield fake
