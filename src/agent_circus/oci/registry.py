@@ -1,0 +1,333 @@
+"""Minimal Registry v2 client for anonymous pulls of public images."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import logging
+import re
+import urllib.error
+import urllib.parse
+import urllib.request
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Protocol
+
+from agent_circus.exceptions import OciError
+from agent_circus.oci.blobs import BlobCache
+from agent_circus.oci.platform import (
+    INDEX_MEDIA_TYPES,
+    MANIFEST_MEDIA_TYPES,
+    host_platform,
+)
+from agent_circus.oci.reference import ImageReference
+
+logger = logging.getLogger(__name__)
+
+_ZSTD_MARKER = "zstd"
+
+_TOKEN_PARAMS = re.compile(r'(\w+)="([^"]*)"')
+
+
+class CredentialProvider(Protocol):
+    """Source of the Authorization value for registry token requests."""
+
+    def token_request_auth(self, registry: str) -> str | None:
+        """Return the Authorization header value for the token request.
+
+        :param registry: Registry host that issued the challenge.
+        :returns: Header value such as ``Basic ...``, or ``None`` for
+            anonymous access.
+        """
+        ...
+
+
+class AnonymousCredentials:
+    """Credential provider for anonymous pulls of public images."""
+
+    def token_request_auth(self, registry: str) -> str | None:
+        """Return ``None``: anonymous token requests carry no header."""
+        return None
+
+
+@dataclass(frozen=True)
+class PulledImage:
+    """Description of a pulled image; its blobs are in the cache.
+
+    :ivar reference: The image reference that was pulled.
+    :ivar manifest_digest: Digest of the platform manifest.
+    :ivar platform: Platform of the manifest, for example ``linux/amd64``.
+    :ivar config_digest: Digest of the image config blob.
+    :ivar config: Parsed image config JSON.
+    :ivar layer_digests: Digests of the layer blobs, in manifest order.
+    :ivar layer_media_types: Media type of each layer, in the same order.
+    """
+
+    reference: ImageReference
+    manifest_digest: str
+    platform: str
+    config_digest: str
+    config: dict[str, Any]
+    layer_digests: tuple[str, ...]
+    layer_media_types: tuple[str, ...]
+
+
+class _NoAuthOnCrossHostRedirect(urllib.request.HTTPRedirectHandler):
+    """Redirect handler that drops the Authorization header on a new host.
+
+    Blob requests can redirect to a different host (ghcr.io does this).
+    A bearer token is issued for one registry and must not be sent to
+    another host.
+    """
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # type: ignore[override]
+        new = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if new is not None:
+            old_host = urllib.parse.urlsplit(req.full_url).hostname
+            new_host = urllib.parse.urlsplit(new.full_url).hostname
+            if old_host != new_host:
+                new.headers.pop("Authorization", None)
+        return new
+
+
+class RegistryClient:
+    """Pulls one image reference from a Registry v2 server.
+
+    The client follows the bearer-token challenge, keeps the token for
+    later requests, picks the platform manifest from an image index, and
+    checks every digest. Downloaded blobs go into the given cache; blobs
+    that the cache already holds are not downloaded again.
+    """
+
+    def __init__(
+        self,
+        reference: ImageReference,
+        *,
+        credentials: CredentialProvider | None = None,
+        timeout: float = 60.0,
+        scheme: str = "https",
+    ) -> None:
+        """Prepare a client for one image reference.
+
+        :param reference: Image to pull.
+        :param credentials: Credential provider for the token request;
+            defaults to :class:`AnonymousCredentials`.
+        :param timeout: Timeout in seconds for each HTTP request.
+        :param scheme: URL scheme of the registry; tests use ``http``.
+        """
+        self._reference = reference
+        self._credentials = (
+            credentials if credentials is not None else AnonymousCredentials()
+        )
+        self._timeout = timeout
+        self._scheme = scheme
+        self._token: str | None = None
+        self._opener = urllib.request.build_opener(_NoAuthOnCrossHostRedirect())
+
+    @property
+    def _base(self) -> str:
+        return (
+            f"{self._scheme}://{self._reference.registry}"
+            f"/v2/{self._reference.repository}"
+        )
+
+    def resolve(self, platform: str) -> tuple[str, dict[str, Any]]:
+        """Fetch the manifest of one platform.
+
+        When the registry answers with an image index, the entry whose
+        ``os`` and ``architecture`` match is fetched next and checked
+        against its digest.
+
+        :param platform: Platform such as ``linux/amd64``.
+        :returns: ``(manifest digest, manifest)``; the digest is the
+            SHA-256 of the raw manifest bytes.
+        :raises OciError: When the image is not in the registry, the
+            platform has no variant, the answer is not valid JSON, a
+            digest does not match, or the registry cannot be reached.
+        """
+        url = f"{self._base}/manifests/{self._reference.reference}"
+        raw = self._read(url, accept=INDEX_MEDIA_TYPES + MANIFEST_MEDIA_TYPES)
+        doc = self._parse_json(raw)
+        if isinstance(doc.get("manifests"), list):
+            os_name, _, arch = platform.partition("/")
+            for entry in doc["manifests"]:
+                entry_platform = entry.get("platform", {})
+                if (
+                    entry_platform.get("os") == os_name
+                    and entry_platform.get("architecture") == arch
+                ):
+                    return self._fetch_manifest(entry["digest"])
+            raise OciError(f"Image {self._reference} has no variant for {platform}.")
+        return f"sha256:{hashlib.sha256(raw).hexdigest()}", doc
+
+    def pull(self, cache: BlobCache, platform: str | None = None) -> PulledImage:
+        """Pull the image into the blob cache.
+
+        The manifest is resolved first. Zstd layers are rejected before
+        any blob download. The config blob and every layer blob land in
+        the cache unless it already holds them.
+
+        :param cache: Cache that receives the config and layer blobs.
+        :param platform: Platform to pull; defaults to the host platform.
+        :returns: Description of the pulled image.
+        :raises OciError: When the image is not found, access is
+            denied, a layer is zstd-compressed, a digest does not match,
+            the manifest or config is not valid, or the registry cannot
+            be reached.
+        """
+        if platform is None:
+            platform = host_platform()
+        manifest_digest, manifest = self.resolve(platform)
+        config_info = manifest.get("config")
+        layer_entries = manifest.get("layers")
+        if not isinstance(config_info, dict) or not isinstance(layer_entries, list):
+            raise OciError(f"Unexpected manifest for {self._reference}.")
+        for layer in layer_entries:
+            if _ZSTD_MARKER in str(layer.get("mediaType", "")):
+                raise OciError(
+                    f"Image {self._reference} uses zstd-compressed layers, "
+                    "which are not supported."
+                )
+        layer_digests = tuple(str(layer["digest"]) for layer in layer_entries)
+        layer_media_types = tuple(str(layer["mediaType"]) for layer in layer_entries)
+        config_digest = str(config_info["digest"])
+        self._fetch_blob(cache, config_digest)
+        config = self._read_json(cache.path(config_digest), "config")
+        for digest in layer_digests:
+            self._fetch_blob(cache, digest)
+        return PulledImage(
+            reference=self._reference,
+            manifest_digest=manifest_digest,
+            platform=platform,
+            config_digest=config_digest,
+            config=config,
+            layer_digests=layer_digests,
+            layer_media_types=layer_media_types,
+        )
+
+    def _fetch_manifest(self, digest: str) -> tuple[str, dict[str, Any]]:
+        url = f"{self._base}/manifests/{digest}"
+        raw = self._read(url, accept=MANIFEST_MEDIA_TYPES)
+        if f"sha256:{hashlib.sha256(raw).hexdigest()}" != digest:
+            raise OciError(f"Digest mismatch for {digest}")
+        return digest, self._parse_json(raw)
+
+    def _fetch_blob(self, cache: BlobCache, digest: str) -> None:
+        if cache.has(digest):
+            logger.debug("Blob %s is already in the cache", digest)
+            return
+        url = f"{self._base}/blobs/{digest}"
+        with self._open(url) as response:
+            cache.add_stream(digest, response)
+
+    def _read(self, url: str, accept: tuple[str, ...]) -> bytes:
+        with self._open(url, accept=accept) as response:
+            return response.read()
+
+    def _open(self, url: str, accept: tuple[str, ...] = ()) -> Any:
+        """Open ``url`` and handle the bearer-token challenge once.
+
+        :param url: URL to open.
+        :param accept: Media types for the ``Accept`` header.
+        :returns: A binary response object; the caller closes it.
+        :raises OciError: On HTTP errors, a denied access, or network
+            failures; the message names the image reference or registry.
+        """
+        for _ in range(2):
+            request = urllib.request.Request(url)
+            if accept:
+                request.add_header("Accept", ", ".join(accept))
+            if self._token:
+                request.add_header("Authorization", f"Bearer {self._token}")
+            try:
+                return self._opener.open(request, timeout=self._timeout)
+            except urllib.error.HTTPError as error:
+                if error.code == 404:
+                    raise OciError(
+                        f"Image {self._reference} was not found in the registry."
+                    ) from error
+                if error.code in (401, 403):
+                    if self._token:
+                        raise OciError(
+                            f"Access to {self._reference} was denied. "
+                            "Only public images are supported."
+                        ) from error
+                    self._authenticate(error.headers.get("WWW-Authenticate", ""))
+                    continue
+                raise OciError(
+                    f"Cannot reach {self._reference.registry}: "
+                    f"HTTP {error.code} {error.reason}"
+                ) from error
+            except (OSError, TimeoutError) as error:
+                reason = getattr(error, "reason", error)
+                raise OciError(
+                    f"Cannot reach {self._reference.registry}: {reason}"
+                ) from error
+        raise OciError(
+            f"Access to {self._reference} was denied. Only public images are supported."
+        )
+
+    def _authenticate(self, challenge: str) -> None:
+        """Fetch a bearer token from the challenge realm.
+
+        :param challenge: Value of the ``WWW-Authenticate`` header.
+        :raises OciError: When the challenge is not understood, the
+            token endpoint cannot be reached, or no token is granted.
+        """
+        params = dict(_TOKEN_PARAMS.findall(challenge))
+        realm = params.get("realm")
+        if not realm:
+            raise OciError(
+                f"Cannot reach {self._reference.registry}: "
+                "the registry sent an unsupported authentication challenge"
+            )
+        query = {
+            "service": params.get("service", ""),
+            "scope": params.get(
+                "scope", f"repository:{self._reference.repository}:pull"
+            ),
+        }
+        url = f"{realm}?{urllib.parse.urlencode(query)}"
+        request = urllib.request.Request(url)
+        auth = self._credentials.token_request_auth(self._reference.registry)
+        if auth:
+            request.add_header("Authorization", auth)
+        try:
+            with self._opener.open(request, timeout=self._timeout) as response:
+                body = json.load(response)
+        except json.JSONDecodeError as error:
+            raise OciError(
+                f"Cannot reach {self._reference.registry}: "
+                "the token endpoint sent no JSON answer"
+            ) from error
+        except (OSError, TimeoutError) as error:
+            reason = getattr(error, "reason", error)
+            raise OciError(
+                f"Cannot reach {self._reference.registry}: {reason}"
+            ) from error
+        token = body.get("token") or body.get("access_token")
+        if not token:
+            raise OciError(
+                f"Access to {self._reference} was denied. "
+                "Only public images are supported."
+            )
+        logger.debug("Got a bearer token for %s", self._reference.registry)
+        self._token = token
+
+    def _parse_json(self, raw: bytes) -> dict[str, Any]:
+        try:
+            document = json.loads(raw)
+        except json.JSONDecodeError as error:
+            raise OciError(f"Unexpected manifest for {self._reference}.") from error
+        if not isinstance(document, dict):
+            raise OciError(f"Unexpected manifest for {self._reference}.")
+        return document
+
+    def _read_json(self, path: Path, what: str) -> dict[str, Any]:
+        try:
+            document = json.loads(path.read_bytes())
+        except (json.JSONDecodeError, OSError) as error:
+            raise OciError(f"Unexpected {what} for {self._reference}.") from error
+        if not isinstance(document, dict):
+            raise OciError(f"Unexpected {what} for {self._reference}.")
+        return document
