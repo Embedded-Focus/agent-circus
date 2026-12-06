@@ -1188,12 +1188,14 @@ def build(
     """
     config, invoker = _resolve_invoker(workspace)
     try:
-        image_tag = resolve_image_tag(config.image, tag=tag, dockerfile=dockerfile)
+        image_tag = resolve_image_tag(
+            config.image, workspace, tag=tag, dockerfile=dockerfile
+        )
     except ConfigurationError as e:
         typer.echo(f"Error: {e}", err=True)
         raise typer.Exit(code=1) from e
     build_platform = platform or config.image.platform
-    dockerfile_path = image_dockerfile_path(config.image, dockerfile)
+    dockerfile_path = image_dockerfile_path(config.image, workspace, dockerfile)
     build_context = str(context or workspace)
 
     if not force:
@@ -3284,11 +3286,15 @@ def _ensure_sandbox_running(
     _warn_on_missing_worktrees(workspace)
     _warn_on_broken_skill_links(config, workspace)
     _prepare_sandbox_worktrees(config, workspace)
+    # An unreadable Dockerfile must not stop up/exec for an existing
+    # sandbox: the tag is only needed to create one. Keep the error and
+    # let the branches decide (skip the drift check, or fail on create).
+    image_tag: str | None = None
+    image_tag_error: ConfigurationError | None = None
     try:
-        image_tag = resolve_image_tag(config.image)
+        image_tag = resolve_image_tag(config.image, workspace)
     except ConfigurationError as e:
-        typer.echo(f"Error: {e}", err=True)
-        raise typer.Exit(code=1) from e
+        image_tag_error = e
     try:
         effective_mounts(config, workspace)
     except ConfigurationError as e:
@@ -3330,7 +3336,15 @@ def _ensure_sandbox_running(
         _warn_on_disk_drift(invoker, config, name)
         _warn_on_mount_drift(invoker, config, name, workspace)
         _warn_on_trust_host_cas_drift(invoker, config, name)
-        _warn_on_image_drift(existing, image_tag)
+        if image_tag is None:
+            logger.debug(
+                "Cannot compute the current image tag; skipping the image "
+                "drift check for %s: %s",
+                name,
+                image_tag_error,
+            )
+        else:
+            _warn_on_image_drift(existing, image_tag)
         _check_dockerd(invoker, config, name)
         if not _ensure_hooks(
             invoker, config, name, workspace, run_provision=sync_daemons, quiet=quiet
@@ -3365,8 +3379,19 @@ def _ensure_sandbox_running(
         _warn_on_disk_drift(invoker, config, name)
         _warn_on_mount_drift(invoker, config, name, workspace)
         _warn_on_trust_host_cas_drift(invoker, config, name)
-        _warn_on_image_drift(existing, image_tag)
+        if image_tag is None:
+            logger.debug(
+                "Cannot compute the current image tag; skipping the image "
+                "drift check for %s: %s",
+                name,
+                image_tag_error,
+            )
+        else:
+            _warn_on_image_drift(existing, image_tag)
     else:
+        if image_tag is None:
+            typer.echo(f"Error: {image_tag_error}", err=True)
+            raise typer.Exit(code=1)
         _fail_on_missing_kvm_access()
         probe = invoker.run(build_image_inspect_args(image_tag), check=False)
         if probe.returncode != 0:
@@ -3381,7 +3406,7 @@ def _ensure_sandbox_running(
             _build_and_import_image(
                 invoker,
                 engine=engine,
-                dockerfile_path=image_dockerfile_path(config.image),
+                dockerfile_path=image_dockerfile_path(config.image, workspace),
                 platform=config.image.platform,
                 image_tag=image_tag,
                 build_context=str(workspace),
@@ -3898,7 +3923,7 @@ def start(
     _warn_on_mount_drift(invoker, config, name, workspace)
     _warn_on_trust_host_cas_drift(invoker, config, name)
     try:
-        image_tag = resolve_image_tag(config.image)
+        image_tag = resolve_image_tag(config.image, workspace)
     except ConfigurationError as e:
         logger.debug(
             "Cannot compute the current image tag; skipping the image "

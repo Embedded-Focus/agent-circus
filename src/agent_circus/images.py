@@ -60,21 +60,36 @@ def derive_image_tag(dockerfile: Path) -> str:
     )
 
 
-def image_dockerfile_path(image: ImageConfig, dockerfile: Path | None = None) -> Path:
+def image_dockerfile_path(
+    image: ImageConfig, workspace: Path, dockerfile: Path | None = None
+) -> Path:
     """Return the Dockerfile that a build uses.
 
-    Precedence: the *dockerfile* argument (``build --dockerfile``), then
-    the configured ``[image] dockerfile``, then the bundled template.
+    Precedence: the *dockerfile* argument (``build --dockerfile``, used
+    as given, relative to the current directory), then the configured
+    ``[image] dockerfile`` (resolved against *workspace*, so the config
+    is independent of the CLI's working directory), then the bundled
+    template.
 
     :param image: Resolved ``[image]`` configuration.
+    :param workspace: Workspace directory; base for a relative configured
+        Dockerfile path.
     :param dockerfile: Optional Dockerfile path from the command line.
     :returns: Path of the Dockerfile to build.
     """
-    return Path(dockerfile or image.dockerfile or bundled_dockerfile_path())
+    if dockerfile is not None:
+        return Path(dockerfile)
+    if image.dockerfile is not None:
+        return workspace / image.dockerfile
+    return bundled_dockerfile_path()
 
 
 def resolve_image_tag(
-    image: ImageConfig, *, tag: str | None = None, dockerfile: Path | None = None
+    image: ImageConfig,
+    workspace: Path,
+    *,
+    tag: str | None = None,
+    dockerfile: Path | None = None,
 ) -> str:
     """Return the image tag that build and boot commands use.
 
@@ -83,6 +98,8 @@ def resolve_image_tag(
     :func:`derive_image_tag`).
 
     :param image: Resolved ``[image]`` configuration.
+    :param workspace: Workspace directory; base for a relative configured
+        Dockerfile path (see :func:`image_dockerfile_path`).
     :param tag: Optional tag from the command line.
     :param dockerfile: Optional Dockerfile path from the command line;
         used only for the derived tag.
@@ -94,7 +111,7 @@ def resolve_image_tag(
         return tag
     if image.tag is not None:
         return image.tag
-    return derive_image_tag(image_dockerfile_path(image, dockerfile))
+    return derive_image_tag(image_dockerfile_path(image, workspace, dockerfile))
 
 
 def bundled_dockerfile_path() -> Path:

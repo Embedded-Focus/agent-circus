@@ -41,10 +41,10 @@ def test_derive_image_tag_raises_configuration_error_for_missing_file(tmp_path):
 def test_resolve_image_tag_prefers_flag_then_config_then_derived(tmp_path):
     dockerfile = tmp_path / "Dockerfile"
     dockerfile.write_bytes(b"FROM x\n")
-    assert resolve_image_tag(ImageConfig(), tag="flag:1") == "flag:1"
-    assert resolve_image_tag(ImageConfig(tag="cfg:2")) == "cfg:2"
+    assert resolve_image_tag(ImageConfig(), tmp_path, tag="flag:1") == "flag:1"
+    assert resolve_image_tag(ImageConfig(tag="cfg:2"), tmp_path) == "cfg:2"
     flag_wins_over_config = resolve_image_tag(
-        ImageConfig(tag="cfg:2"), tag="flag:1", dockerfile=dockerfile
+        ImageConfig(tag="cfg:2"), tmp_path, tag="flag:1", dockerfile=dockerfile
     )
     assert flag_wins_over_config == "flag:1"
 
@@ -52,16 +52,26 @@ def test_resolve_image_tag_prefers_flag_then_config_then_derived(tmp_path):
 def test_resolve_image_tag_uses_dockerfile_flag_for_hash(tmp_path):
     dockerfile = tmp_path / "Dockerfile"
     dockerfile.write_bytes(b"FROM custom\n")
-    assert resolve_image_tag(ImageConfig(), dockerfile=dockerfile) == (
+    assert resolve_image_tag(ImageConfig(), tmp_path, dockerfile=dockerfile) == (
         derive_image_tag(dockerfile)
     )
-    assert resolve_image_tag(ImageConfig(dockerfile=str(dockerfile))) == (
+    assert resolve_image_tag(ImageConfig(dockerfile=str(dockerfile)), tmp_path) == (
         derive_image_tag(dockerfile)
     )
 
 
 def test_image_dockerfile_path_prefers_flag_then_config_then_bundled(tmp_path):
     dockerfile = tmp_path / "Dockerfile"
-    assert image_dockerfile_path(ImageConfig(), dockerfile) == dockerfile
-    assert image_dockerfile_path(ImageConfig(dockerfile=str(dockerfile))) == dockerfile
-    assert image_dockerfile_path(ImageConfig()) == Path(bundled_dockerfile_path())
+    assert image_dockerfile_path(ImageConfig(), tmp_path, dockerfile) == dockerfile
+    assert (
+        image_dockerfile_path(ImageConfig(dockerfile=str(dockerfile)), tmp_path)
+        == dockerfile
+    )
+    assert image_dockerfile_path(ImageConfig(), tmp_path) == Path(
+        bundled_dockerfile_path()
+    )
+
+
+def test_image_dockerfile_path_resolves_config_path_against_workspace(tmp_path):
+    config = ImageConfig(dockerfile="docker/Dockerfile")
+    assert image_dockerfile_path(config, tmp_path) == tmp_path / "docker" / "Dockerfile"

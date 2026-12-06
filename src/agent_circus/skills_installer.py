@@ -91,7 +91,10 @@ def installer_lock(path: Path) -> Generator[None, None, None]:
 
 
 def run_skills_installer(
-    invoker: MsbInvoker, config: AgentCircusConfig, args: Sequence[str]
+    invoker: MsbInvoker,
+    config: AgentCircusConfig,
+    args: Sequence[str],
+    workspace: Path | None = None,
 ) -> int:
     """Run the ``skills`` CLI in the short-lived installer sandbox.
 
@@ -104,6 +107,10 @@ def run_skills_installer(
     :param invoker: Invoker bound to the resolved msb binary.
     :param config: Resolved agent-circus configuration.
     :param args: Forwarded user arguments (subcommand first).
+    :param workspace: Workspace directory; base for a relative configured
+        Dockerfile path (see :func:`resolve_image_tag`). Defaults to the
+        current directory, which matches how the ``skills`` command loads
+        its configuration.
     :returns: Exit code of the ``skills`` CLI.
     :raises InstallerError: On a disallowed subcommand (code 2), an
         unreadable Dockerfile, a missing image, an msb failure (list,
@@ -111,7 +118,7 @@ def run_skills_installer(
         skills command holds the installer lock (code 1).
     """
     try:
-        image_tag = resolve_image_tag(config.image)
+        image_tag = resolve_image_tag(config.image, workspace or Path.cwd())
     except ConfigurationError as e:
         raise InstallerError(str(e)) from e
     try:
