@@ -6,10 +6,12 @@ import dataclasses
 import json
 import logging
 import os
+import re
 import tempfile
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 from agent_circus.exceptions import OciError
 from agent_circus.images import IMAGE_API_LABEL
@@ -21,49 +23,70 @@ _STATE_VERSION = 1
 
 _STATE_FIELDS = ("reference", "manifest_digest", "platform", "image_api", "pulled_at")
 
+#: One to three ASCII numbers without leading zeros, then an optional
+#: prerelease suffix ``-rc.N`` (N starts at 1) or ``-dev``.
+_NUMBER_PART = re.compile(r"0|[1-9][0-9]*")
+_PRERELEASE_PART = re.compile(r"rc\.[1-9][0-9]*|dev")
+
 
 @dataclass(frozen=True)
 class ImageApiVersion:
     """A semantic version of the image contract.
 
-    :ivar major: Major version; a change means a reinstatement of the
+    :ivar major: Major version; a change means a reinstall of the
         harness layers.
     :ivar minor: Minor version.
     :ivar patch: Patch version.
+    :ivar prerelease: Suffix of a pre-release label, ``rc.1`` or
+        ``dev``, or ``None`` for a final version.
     """
 
     major: int
     minor: int
     patch: int
+    prerelease: str | None = None
 
 
 def parse_image_api(text: str) -> ImageApiVersion:
     """Parse an image-api version string.
 
     Short forms are padded with zeros: ``1`` becomes 1.0.0 and ``1.4``
-    becomes 1.4.0.
+    becomes 1.4.0. A suffix ``-rc.N`` (N starts at 1) or ``-dev`` marks
+    a pre-release and is kept in the prerelease field. Numbers are ASCII
+    digits without leading zeros; other characters, such as ``²``, are
+    rejected.
 
-    :param text: Version string such as ``1``, ``1.4``, or ``1.4.2``.
+    :param text: Version string such as ``1``, ``1.4``, ``1.4.2``, or
+        ``1.0.0-rc.1``.
     :returns: The parsed version.
     :raises OciError: When the text is not one to three non-negative
-        numbers separated by dots.
+        numbers separated by dots, with an optional ``-rc.N`` or
+        ``-dev`` suffix.
     """
-    parts = text.split(".")
-    if not 1 <= len(parts) <= 3 or not all(part.isdigit() for part in parts):
+    core, _, suffix = text.partition("-")
+    parts = core.split(".")
+    if not 1 <= len(parts) <= 3 or not all(
+        _NUMBER_PART.fullmatch(part) for part in parts
+    ):
         raise OciError(
             f"Invalid image-api version {text!r}: "
             "expected one to three numbers separated by dots"
         )
+    if suffix and not _PRERELEASE_PART.fullmatch(suffix):
+        raise OciError(
+            f"Invalid image-api version {text!r}: the suffix must be rc.N or dev"
+        )
     numbers = [int(part) for part in parts]
     numbers += [0] * (3 - len(numbers))
-    return ImageApiVersion(numbers[0], numbers[1], numbers[2])
+    return ImageApiVersion(numbers[0], numbers[1], numbers[2], suffix or None)
 
 
 def image_api_supported(version: ImageApiVersion, minimum: ImageApiVersion) -> bool:
     """Return whether a version fits a required minimum.
 
     The major version must be the same, and the minor and patch
-    versions must not be lower than the minimum's.
+    versions must not be lower than the minimum's. The prerelease
+    suffix is ignored: ``1.0.0-rc.1`` fits a minimum of ``1.0.0``.
 
     :param version: Version of the image.
     :param minimum: Lowest version that agent-circus supports.
@@ -75,7 +98,7 @@ def image_api_supported(version: ImageApiVersion, minimum: ImageApiVersion) -> b
 
 
 def image_api_of(
-    config: Mapping[str, Mapping[str, Mapping[str, str]]],
+    config: Mapping[str, Any],
 ) -> ImageApiVersion | None:
     """Read the image-api version from the label of an image config.
 

@@ -28,6 +28,9 @@ DIGEST = "sha256:" + "ab" * 32
         ("1.4", ImageApiVersion(1, 4, 0)),
         ("1.4.2", ImageApiVersion(1, 4, 2)),
         ("0.0", ImageApiVersion(0, 0, 0)),
+        ("1.0.0-rc.1", ImageApiVersion(1, 0, 0, "rc.1")),
+        ("0.0.0-dev", ImageApiVersion(0, 0, 0, "dev")),
+        ("2-rc.10", ImageApiVersion(2, 0, 0, "rc.10")),
     ],
 )
 def test_parse_image_api_accepts_short_forms(
@@ -38,7 +41,24 @@ def test_parse_image_api_accepts_short_forms(
 
 @pytest.mark.parametrize(
     "text",
-    ["", "abc", "1.x", "-1", "1.-2", "+1", "1.2.3.4", " 1", "1 ", "1..2"],
+    [
+        "",
+        "abc",
+        "1.x",
+        "-1",
+        "1.-2",
+        "+1",
+        "1.2.3.4",
+        " 1",
+        "1 ",
+        "1..2",
+        "01",
+        "²",
+        "1.0.0-rc.0",
+        "1.0.0-rc",
+        "1.0.0-beta",
+        "1.0.0-rc.1.2",
+    ],
 )
 def test_parse_image_api_rejects_invalid_text(text: str) -> None:
     with pytest.raises(OciError, match="Invalid image-api version"):
@@ -71,6 +91,16 @@ def test_image_api_of_reads_label_or_returns_none() -> None:
     assert image_api_of({"config": {"Labels": {}}}) is None
     assert image_api_of({"config": {}}) is None
     assert image_api_of({}) is None
+
+
+def test_image_api_of_reads_release_candidate_label() -> None:
+    config = {"config": {"Labels": {"io.agent-circus.image-api": "1.0.0-rc.1"}}}
+    assert image_api_of(config) == ImageApiVersion(1, 0, 0, "rc.1")
+
+
+def test_image_api_supported_ignores_the_prerelease_suffix() -> None:
+    assert image_api_supported(parse_image_api("1.0.0-rc.1"), parse_image_api("1.0.0"))
+    assert image_api_supported(parse_image_api("1.0.0"), parse_image_api("1.0.0-dev"))
 
 
 def test_image_api_of_rejects_malformed_label() -> None:
