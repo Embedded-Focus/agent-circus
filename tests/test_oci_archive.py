@@ -89,6 +89,7 @@ def test_write_leaves_no_partial_file_on_error(tmp_path: Path) -> None:
     with pytest.raises(OciError, match="Cannot write"):
         write_docker_archive(out, CONFIG, [missing], "localhost/app:1")
     assert not out.exists()
+    assert not (tmp_path / "out.tar.partial").exists()
     assert list(tmp_path.glob("*.partial")) == []
 
 
@@ -107,6 +108,90 @@ def test_read_rejects_unsafe_member_names(tmp_path: Path) -> None:
             info.size = len(data)
             tar.addfile(info, io.BytesIO(data))
     with pytest.raises(OciError, match="Unsafe member name"):
+        read_docker_archive(out, tmp_path / "work")
+
+
+@pytest.mark.parametrize(
+    "layer_name",
+    [
+        "/etc/passwd",
+        "../evil.tar",
+        "a/../../b.tar",
+        "a//b.tar",
+        "./a.tar",
+        "a/./b.tar",
+        "back\\slash.tar",
+        "",
+    ],
+)
+def test_read_rejects_unsafe_layer_names(tmp_path: Path, layer_name: str) -> None:
+    out = tmp_path / "evil.tar"
+    config_name = f"{hashlib.sha256(json.dumps(CONFIG).encode()).hexdigest()}.json"
+    manifest = json.dumps(
+        [{"Config": config_name, "RepoTags": [], "Layers": [layer_name]}]
+    ).encode()
+    with tarfile.open(out, "w") as tar:
+        for name, data in (
+            (config_name, json.dumps(CONFIG).encode()),
+            ("manifest.json", manifest),
+        ):
+            info = tarfile.TarInfo(name)
+            info.size = len(data)
+            tar.addfile(info, io.BytesIO(data))
+    with pytest.raises(OciError, match="Unsafe member name"):
+        read_docker_archive(out, tmp_path / "work")
+
+
+def test_read_accepts_docker_save_layouts(tmp_path: Path) -> None:
+    """Docker 25 lists layers as blobs/sha256/<hex>, older ones as
+    <id>/layer.tar; both must be readable."""
+    config_name = f"{hashlib.sha256(json.dumps(CONFIG).encode()).hexdigest()}.json"
+    layer_bytes = b"docker-layer"
+    layer_hex = hashlib.sha256(layer_bytes).hexdigest()
+    for index, (name, member) in enumerate(
+        (
+            ("docker25.tar", f"blobs/sha256/{layer_hex}"),
+            ("docker-old.tar", "abc123def456/layer.tar"),
+        )
+    ):
+        out = tmp_path / name
+        manifest = json.dumps(
+            [{"Config": config_name, "RepoTags": [], "Layers": [member]}]
+        ).encode()
+        with tarfile.open(out, "w") as tar:
+            for member_name, data in (
+                (config_name, json.dumps(CONFIG).encode()),
+                ("manifest.json", manifest),
+                (member, layer_bytes),
+            ):
+                info = tarfile.TarInfo(member_name)
+                info.size = len(data)
+                tar.addfile(info, io.BytesIO(data))
+        archive = read_docker_archive(out, tmp_path / f"work{index}")
+        assert len(archive.layers) == 1
+        assert archive.layers[0].source.read_bytes() == layer_bytes
+        assert "/" not in archive.layers[0].name
+
+
+def test_read_reports_missing_archive_file(tmp_path: Path) -> None:
+    with pytest.raises(OciError, match="Cannot read the docker archive"):
+        read_docker_archive(tmp_path / "missing.tar", tmp_path / "work")
+
+
+def test_read_rejects_non_object_config(tmp_path: Path) -> None:
+    out = tmp_path / "list-config.tar"
+    manifest = json.dumps(
+        [{"Config": "config.json", "RepoTags": [], "Layers": []}]
+    ).encode()
+    with tarfile.open(out, "w") as tar:
+        for name, data in (
+            ("config.json", b"[1, 2, 3]"),
+            ("manifest.json", manifest),
+        ):
+            info = tarfile.TarInfo(name)
+            info.size = len(data)
+            tar.addfile(info, io.BytesIO(data))
+    with pytest.raises(OciError, match="Unexpected config"):
         read_docker_archive(out, tmp_path / "work")
 
 

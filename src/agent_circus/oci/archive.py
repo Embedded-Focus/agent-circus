@@ -27,7 +27,9 @@ class ArchiveLayer:
 
     :ivar source: File on disk that holds the layer tar (a blob or a
         locally built layer).
-    :ivar name: Member name of the layer in the archive, ``<hex>.tar``.
+    :ivar name: File name of the layer in the working directory, a flat
+        name derived from the archive member, for example
+        ``blobs_sha256_<hex>``.
     """
 
     source: Path
@@ -59,6 +61,16 @@ def _member_info(name: str, size: int) -> tarfile.TarInfo:
     info.uname = ""
     info.gname = ""
     return info
+
+
+def _flat_name(name: str) -> str:
+    """Flatten a member name for the working directory.
+
+    :param name: Member name from a manifest, for example
+        ``blobs/sha256/<hex>``.
+    :returns: The name with ``/`` replaced by ``_``.
+    """
+    return name.replace("/", "_")
 
 
 def _add_bytes(tar: tarfile.TarFile, name: str, data: bytes) -> None:
@@ -98,7 +110,7 @@ def write_docker_archive(
     """
     config_bytes = json.dumps(config, sort_keys=True, separators=(",", ":")).encode()
     config_name = f"{hashlib.sha256(config_bytes).hexdigest()}.json"
-    partial = out.with_suffix(".partial")
+    partial = out.with_name(out.name + ".partial")
     try:
         layer_names = [_layer_name(path) for path in layers]
         manifest_bytes = json.dumps(
@@ -125,12 +137,17 @@ def write_docker_archive(
 def _check_member_name(name: str, path: Path) -> None:
     """Reject member names that could escape the working directory.
 
+    A relative name with ``/`` is fine: Docker 25 lists layers as
+    ``blobs/sha256/<hex>`` and older versions as ``<id>/layer.tar``.
+
     :param name: Member name from a manifest.
     :param path: Archive path, used in the error message.
-    :raises OciError: When the name is absolute, contains ``/``, or is
-        ``..``.
+    :raises OciError: When the name is absolute, contains a backslash,
+        or has an empty, ``.``, or ``..`` part.
     """
-    if "/" in name or name == "..":
+    if name.startswith("/") or "\\" in name:
+        raise OciError(f"Unsafe member name {name!r} in docker archive {path}")
+    if any(part in ("", ".", "..") for part in name.split("/")):
         raise OciError(f"Unsafe member name {name!r} in docker archive {path}")
 
 
@@ -162,17 +179,19 @@ def read_docker_archive(path: Path, workdir: Path) -> DockerArchive:
     or :func:`write_docker_archive`.
 
     The manifest and the config are read in place. Each layer member is
-    copied to ``workdir/<member name>`` in chunks; the archive is never
-    extracted as a whole, and member names that contain ``/`` or ``..``
-    are rejected.
+    copied to ``workdir`` under a flat name (the member name with ``/``
+    replaced by ``_``) in chunks; the archive is never extracted as a
+    whole, and member names that could escape the working directory are
+    rejected.
 
     :param path: Archive file to read.
     :param workdir: Directory that receives the layer files (created when
         missing).
     :returns: The parsed archive content.
-    :raises OciError: When ``manifest.json`` is missing or malformed,
-        the manifest does not hold exactly one image, a member is
-        missing, a member name is unsafe, or the archive is unreadable.
+    :raises OciError: When the archive is unreadable, ``manifest.json``
+        is missing or malformed, the manifest does not hold exactly one
+        image, the config is not a JSON object, a member is missing, or
+        a member name is unsafe.
     """
     workdir.mkdir(parents=True, exist_ok=True)
     try:
@@ -207,6 +226,11 @@ def read_docker_archive(path: Path, workdir: Path) -> DockerArchive:
                 raise OciError(
                     f"Unexpected config in docker archive {path}."
                 ) from error
+            if not isinstance(config, dict):
+                raise OciError(
+                    f"Unexpected config in docker archive {path}: "
+                    "expected a JSON object."
+                )
             tags = entry.get("RepoTags") or []
             layer_names = entry.get("Layers") or []
             if not isinstance(layer_names, list) or not all(
@@ -216,14 +240,14 @@ def read_docker_archive(path: Path, workdir: Path) -> DockerArchive:
             layers: list[ArchiveLayer] = []
             for name in layer_names:
                 _check_member_name(name, path)
-                destination = workdir / name
+                destination = workdir / _flat_name(name)
                 with (
                     _open_member(tar, name, path) as source,
                     destination.open("wb") as out,
                 ):
                     shutil.copyfileobj(source, out, _CHUNK)
-                layers.append(ArchiveLayer(source=destination, name=name))
-    except tarfile.TarError as error:
+                layers.append(ArchiveLayer(source=destination, name=_flat_name(name)))
+    except (tarfile.TarError, OSError) as error:
         raise OciError(f"Cannot read the docker archive {path}: {error}") from error
     return DockerArchive(
         config=config,
