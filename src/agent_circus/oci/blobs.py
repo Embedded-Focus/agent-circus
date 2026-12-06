@@ -8,7 +8,7 @@ import os
 import tempfile
 from collections.abc import Mapping
 from pathlib import Path
-from typing import BinaryIO
+from typing import Protocol
 
 from agent_circus.exceptions import OciError
 from agent_circus.oci.reference import DIGEST_PATTERN
@@ -16,6 +16,14 @@ from agent_circus.oci.reference import DIGEST_PATTERN
 logger = logging.getLogger(__name__)
 
 _CHUNK = 1 << 20
+
+
+class ByteStream(Protocol):
+    """A readable binary stream, such as an open file or an HTTP response."""
+
+    def read(self, size: int = -1, /) -> bytes:
+        """Read up to ``size`` bytes; ``-1`` reads to the end."""
+        ...
 
 
 def default_blob_cache_dir(environ: Mapping[str, str] | None = None) -> Path:
@@ -73,7 +81,7 @@ class BlobCache:
         """
         return self.path(digest).is_file()
 
-    def add_stream(self, digest: str, stream: BinaryIO) -> Path:
+    def add_stream(self, digest: str, stream: ByteStream) -> Path:
         """Verify a stream against a digest and store it as a blob.
 
         The stream is read in chunks into a temporary file in the cache

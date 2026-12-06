@@ -10,6 +10,7 @@ from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
+from agent_circus.exceptions import OciError
 from agent_circus.oci.archive import write_docker_archive
 from agent_circus.oci.blobs import BlobCache
 from agent_circus.oci.registry import PulledImage
@@ -31,19 +32,27 @@ def layer_diff_id(path: Path) -> str:
 
     :param path: Layer file, gzip-compressed or plain tar.
     :returns: ``sha256:<hex>`` of the uncompressed content.
-    :raises OciError: When the file cannot be read.
+    :raises OciError: When the file cannot be read or a gzip stream is
+        truncated.
     """
     hasher = hashlib.sha256()
-    with path.open("rb") as raw:
-        head = raw.read(2)
-        raw.seek(0)
-        if head == _GZIP_MAGIC:
-            with gzip.open(raw, "rb") as stream:
-                while chunk := stream.read(_CHUNK):
+    try:
+        with path.open("rb") as raw:
+            head = raw.read(2)
+            raw.seek(0)
+            if head == _GZIP_MAGIC:
+                with gzip.open(raw, "rb") as stream:
+                    while chunk := stream.read(_CHUNK):
+                        hasher.update(chunk)
+            else:
+                while chunk := raw.read(_CHUNK):
                     hasher.update(chunk)
-        else:
-            while chunk := raw.read(_CHUNK):
-                hasher.update(chunk)
+    except EOFError as error:
+        raise OciError(
+            f"Cannot read the layer file {path}: the gzip stream is truncated"
+        ) from error
+    except OSError as error:
+        raise OciError(f"Cannot read the layer file {path}: {error}") from error
     return f"sha256:{hasher.hexdigest()}"
 
 

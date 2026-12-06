@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import http.client
 import json
 import logging
 import re
@@ -88,6 +89,47 @@ class _NoAuthOnCrossHostRedirect(urllib.request.HTTPRedirectHandler):
             if old_host != new_host:
                 new.headers.pop("Authorization", None)
         return new
+
+
+class _VerifiedStream:
+    """A binary stream that checks the announced Content-Length.
+
+    Reading a response in chunks does not raise on a cleanly truncated
+    download: the reads just return less data. This wrapper counts the
+    received bytes and raises :class:`http.client.IncompleteRead` when
+    the stream ends before the announced length arrived, so the caller
+    can turn it into an OciError.
+    """
+
+    def __init__(self, response: Any, expected: int | None) -> None:
+        """Wrap one HTTP response.
+
+        :param response: Response object with ``read``.
+        :param expected: Announced Content-Length in bytes, or ``None``
+            when the response has none (then nothing is checked).
+        """
+        self._response = response
+        self._expected = expected
+        self._received = 0
+
+    def read(self, size: int = -1) -> bytes:
+        """Read one chunk and fail on an early end of stream.
+
+        :param size: Maximum bytes to read; ``-1`` reads to the end.
+        :returns: The chunk, possibly empty at the end of the stream.
+        :raises http.client.IncompleteRead: When the stream ends before
+            the announced Content-Length arrived.
+        """
+        chunk = self._response.read(size)
+        if not chunk and self._expected is not None and self._received < self._expected:
+            raise http.client.IncompleteRead(
+                partial=bytes(self._received), expected=self._expected
+            )
+        self._received += len(chunk)
+        return chunk
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._response, name)
 
 
 class RegistryClient:
@@ -253,12 +295,35 @@ class RegistryClient:
             logger.debug("Blob %s is already in the cache", digest)
             return
         url = f"{self._base}/blobs/{digest}"
-        with self._open(url, blob=digest) as response:
-            cache.add_stream(digest, response)
+        try:
+            with self._open(url, blob=digest) as response:
+                expected = response.headers.get("Content-Length")
+                stream = _VerifiedStream(response, int(expected) if expected else None)
+                cache.add_stream(digest, stream)
+        except (http.client.HTTPException, OSError) as error:
+            raise OciError(
+                f"Cannot reach {self._reference.registry}: "
+                f"the download of blob {digest} broke off"
+            ) from error
 
-    def _read(self, url: str, accept: tuple[str, ...]) -> bytes:
-        with self._open(url, accept=accept) as response:
-            return response.read()
+    def _read(self, url: str, accept: tuple[str, ...], what: str = "manifest") -> bytes:
+        """Read the body of one URL.
+
+        :param url: URL to open.
+        :param accept: Media types for the ``Accept`` header.
+        :param what: Name of the document, used in the error message.
+        :returns: The response body.
+        :raises OciError: When the download breaks off or cannot be
+            reached.
+        """
+        try:
+            with self._open(url, accept=accept) as response:
+                return response.read()
+        except (http.client.HTTPException, OSError) as error:
+            raise OciError(
+                f"Cannot reach {self._reference.registry}: "
+                f"the download of the {what} broke off"
+            ) from error
 
     def _open(
         self, url: str, accept: tuple[str, ...] = (), *, blob: str | None = None

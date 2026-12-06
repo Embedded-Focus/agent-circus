@@ -229,6 +229,17 @@ def test_pull_reports_missing_blob(oci_registry: FakeRegistry, tmp_path: Path) -
         make_client(oci_registry).pull(BlobCache(tmp_path), platform="linux/amd64")
 
 
+def test_pull_reports_truncated_blob_download(
+    oci_registry: FakeRegistry, tmp_path: Path
+) -> None:
+    image = add_index_image(oci_registry)
+    # The server announces more bytes than it sends and closes the
+    # connection; the read must fail with OciError, not IncompleteRead.
+    oci_registry.truncated.add(image.layers["amd64"])
+    with pytest.raises(OciError, match="the download of blob"):
+        make_client(oci_registry).pull(BlobCache(tmp_path), platform="linux/amd64")
+
+
 def test_redirect_drops_authorization_for_other_host() -> None:
     handler = _NoAuthOnCrossHostRedirect()
     request = urllib.request.Request(

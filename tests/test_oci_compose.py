@@ -12,6 +12,7 @@ from typing import Any
 
 import pytest
 
+from agent_circus.exceptions import OciError
 from agent_circus.oci.archive import read_docker_archive
 from agent_circus.oci.blobs import BlobCache
 from agent_circus.oci.compose import (
@@ -51,6 +52,15 @@ def test_layer_diff_id_hashes_uncompressed_content(tmp_path: Path) -> None:
     assert layer_diff_id(plain) == (
         f"sha256:{hashlib.sha256(plain.read_bytes()).hexdigest()}"
     )
+
+
+def test_layer_diff_id_reports_broken_layer_file(tmp_path: Path) -> None:
+    truncated = tmp_path / "truncated.tar.gz"
+    truncated.write_bytes(b"\x1f\x8b" + b"half-a-stream")
+    with pytest.raises(OciError, match="truncated"):
+        layer_diff_id(truncated)
+    with pytest.raises(OciError, match="Cannot read the layer file"):
+        layer_diff_id(tmp_path / "missing.tar")
 
 
 BASE_CONFIG: dict[str, Any] = {

@@ -56,6 +56,7 @@ class FakeRegistry:
     token_expiry_after: int | None = None
     expired_token: str | None = None
     reject_all_tokens: bool = False
+    truncated: set[str] = field(default_factory=set)
 
 
 class _Handler(BaseHTTPRequestHandler):
@@ -135,10 +136,20 @@ class _Handler(BaseHTTPRequestHandler):
             if not self._authorized():
                 return
             fake.blob_requests += 1
-            blob = fake.blobs.get(path.rsplit("/", 1)[1])
+            digest = path.rsplit("/", 1)[1]
+            blob = fake.blobs.get(digest)
             if blob is None:
                 self.send_response(404)
                 self.end_headers()
+                return
+            if digest in fake.truncated:
+                # Announce more bytes than sent, then break off.
+                self.send_response(200)
+                self.send_header("Content-Type", "application/octet-stream")
+                self.send_header("Content-Length", str(len(blob) + 100))
+                self.end_headers()
+                self.wfile.write(blob)
+                self.close_connection = True
                 return
             self._serve("application/octet-stream", blob)
             return
