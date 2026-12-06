@@ -536,4 +536,6 @@ go to PyPI as pre-releases. Stable releases come from `main`. TestPyPI
 is a manual dry run only. Fixes for both lines are cherry-picked by
 hand, and nothing merges between `v1` and `develop`. `develop` is
 merged into `main` when a release candidate has been in daily use for
-about two weeks without blocking bugs.
+about two weeks without blocking bugs. Base image releases (`base-v*`)
+can come from `develop` or `main`; the base image has its own version
+(see `images/base/README.md`).
