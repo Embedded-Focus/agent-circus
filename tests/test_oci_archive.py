@@ -1,0 +1,121 @@
+"""Tests for docker-archive reading and writing."""
+
+from __future__ import annotations
+
+import hashlib
+import io
+import json
+import tarfile
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from agent_circus.exceptions import OciError
+from agent_circus.oci.archive import read_docker_archive, write_docker_archive
+
+CONFIG: dict[str, Any] = {
+    "architecture": "amd64",
+    "os": "linux",
+    "config": {"Labels": {"io.agent-circus.image-api": "1.0.0"}},
+    "rootfs": {"type": "layers", "diff_ids": ["sha256:" + "aa" * 32]},
+}
+
+
+def _make_layer(tmp_path: Path, name: str, content: bytes) -> Path:
+    path = tmp_path / name
+    path.write_bytes(content)
+    return path
+
+
+def _member_names(tar_path: Path) -> list[str]:
+    with tarfile.open(tar_path) as tar:
+        return tar.getnames()
+
+
+def test_write_then_read_round_trips_config_layers_and_tag(tmp_path: Path) -> None:
+    first = _make_layer(tmp_path, "l1.tar", b"layer-one")
+    second = _make_layer(tmp_path, "l2.tar", b"layer-two")
+    out = tmp_path / "out.tar"
+    write_docker_archive(out, CONFIG, [first, second], "localhost/app:1")
+    workdir = tmp_path / "work"
+    archive = read_docker_archive(out, workdir)
+    assert archive.config == CONFIG
+    assert archive.repo_tags == ("localhost/app:1",)
+    assert [layer.name for layer in archive.layers] == [
+        f"{hashlib.sha256(b'layer-one').hexdigest()}.tar",
+        f"{hashlib.sha256(b'layer-two').hexdigest()}.tar",
+    ]
+    assert [layer.source.read_bytes() for layer in archive.layers] == [
+        b"layer-one",
+        b"layer-two",
+    ]
+
+
+def test_write_is_deterministic(tmp_path: Path) -> None:
+    layer = _make_layer(tmp_path, "l.tar", b"layer-bytes")
+    first = tmp_path / "first.tar"
+    second = tmp_path / "second.tar"
+    write_docker_archive(first, CONFIG, [layer], "localhost/app:1")
+    write_docker_archive(second, CONFIG, [layer], "localhost/app:1")
+    assert first.read_bytes() == second.read_bytes()
+
+
+def test_write_uses_fixed_member_metadata(tmp_path: Path) -> None:
+    layer = _make_layer(tmp_path, "l.tar", b"layer-bytes")
+    out = tmp_path / "out.tar"
+    write_docker_archive(out, CONFIG, [layer], "localhost/app:1")
+    with tarfile.open(out) as tar:
+        for member in tar.getmembers():
+            assert member.mtime == 0
+            assert member.uid == 0
+            assert member.gid == 0
+            assert member.uname == ""
+            assert member.gname == ""
+            assert member.mode == 0o644
+
+
+def test_write_stores_duplicate_layer_once(tmp_path: Path) -> None:
+    layer = _make_layer(tmp_path, "l.tar", b"layer-bytes")
+    out = tmp_path / "out.tar"
+    write_docker_archive(out, CONFIG, [layer, layer], "localhost/app:1")
+    name = f"{hashlib.sha256(b'layer-bytes').hexdigest()}.tar"
+    assert _member_names(out).count(name) == 1
+
+
+def test_write_leaves_no_partial_file_on_error(tmp_path: Path) -> None:
+    missing = tmp_path / "missing.tar"
+    out = tmp_path / "out.tar"
+    with pytest.raises(OciError, match="Cannot write"):
+        write_docker_archive(out, CONFIG, [missing], "localhost/app:1")
+    assert not out.exists()
+    assert list(tmp_path.glob("*.partial")) == []
+
+
+def test_read_rejects_unsafe_member_names(tmp_path: Path) -> None:
+    out = tmp_path / "evil.tar"
+    config_name = f"{hashlib.sha256(json.dumps(CONFIG).encode()).hexdigest()}.json"
+    manifest = json.dumps(
+        [{"Config": config_name, "RepoTags": [], "Layers": ["../evil.tar"]}]
+    ).encode()
+    with tarfile.open(out, "w") as tar:
+        for name, data in (
+            (config_name, json.dumps(CONFIG).encode()),
+            ("manifest.json", manifest),
+        ):
+            info = tarfile.TarInfo(name)
+            info.size = len(data)
+            tar.addfile(info, io.BytesIO(data))
+    with pytest.raises(OciError, match="Unsafe member name"):
+        read_docker_archive(out, tmp_path / "work")
+
+
+def test_read_rejects_archive_without_manifest(tmp_path: Path) -> None:
+    out = tmp_path / "empty.tar"
+    with tarfile.open(out, "w") as tar:
+        data = b"not-a-manifest"
+        info = tarfile.TarInfo("other.txt")
+        info.size = len(data)
+        tar.addfile(info, io.BytesIO(data))
+    with pytest.raises(OciError, match="manifest"):
+        read_docker_archive(out, tmp_path / "work")
