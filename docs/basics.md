@@ -172,8 +172,9 @@ as a conflict instead of being adopted. The commands are:
 
 `up` never replaces an existing sandbox. Guest state survives every `up`.
 Your workspace files come from the host and stay on the host, so `rm` and
-`destroy` do not touch them. To reclaim the space of cached images, run
-`msb image prune`.
+`destroy` do not touch them. After a build, agent-circus removes old
+agent-circus images that no sandbox uses. `msb image prune` removes all
+images that no sandbox uses, also images of other tools.
 
 `ps` prints a `docker compose ps`-style table (`PROJECT`, `CREATED`,
 `STATUS`, `PORTS`) with relative creation ages. The `PROJECT` column

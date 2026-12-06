@@ -9,9 +9,16 @@ changes the tag and the next build really builds.
 from __future__ import annotations
 
 import hashlib
+import json
+import re
 from pathlib import Path
 
-from .config import DEFAULT_IMAGE_REPOSITORY, DEFAULT_IMAGE_TAG_PREFIX, ImageConfig
+from .config import (
+    DEFAULT_IMAGE_REPOSITORY,
+    DEFAULT_IMAGE_TAG_PREFIX,
+    LEGACY_IMAGE_TAG,
+    ImageConfig,
+)
 from .engines import BUILD_ENGINES
 from .exceptions import ConfigurationError
 
@@ -213,3 +220,73 @@ def build_image_list_args() -> list[str]:
     :returns: Argv list producing machine-readable output.
     """
     return ["image", "list", "--format", "json"]
+
+
+def build_image_remove_args(reference: str) -> list[str]:
+    """Build argv for removing one cached image.
+
+    Never sends ``-f``: msb then refuses to remove an image that a
+    sandbox (also a stopped one) still uses, which agent-circus treats
+    as "keep" instead of forcing.
+
+    :param reference: Full image reference to remove.
+    :returns: Argv list for :class:`agent_circus.msb.MsbInvoker`.
+    """
+    return ["image", "remove", reference]
+
+
+def parse_image_list_output(output: str) -> list[str]:
+    """Parse ``msb image list --format json`` output.
+
+    Entries without a non-empty string ``reference`` field are skipped,
+    so a schema change cannot crash the caller.
+
+    :param output: Raw stdout of ``msb image list --format json``.
+    :returns: The ``reference`` values in document order.
+    :raises ConfigurationError: If the output is not valid JSON or not a
+        JSON array.
+    """
+    try:
+        document = json.loads(output)
+    except json.JSONDecodeError as e:
+        raise ConfigurationError(f"Cannot parse msb image list output: {e}") from e
+    if not isinstance(document, list):
+        raise ConfigurationError("msb image list output is not a JSON array")
+    references: list[str] = []
+    for entry in document:
+        if isinstance(entry, dict):
+            reference = entry.get("reference")
+            if isinstance(reference, str) and reference:
+                references.append(reference)
+    return references
+
+
+#: Derived agent tag grammar used to detect outdated images after a
+#: build (see :func:`outdated_agent_images`).
+_DERIVED_AGENT_TAG_PATTERN = re.compile(
+    rf"{re.escape(DEFAULT_IMAGE_REPOSITORY)}:{DEFAULT_IMAGE_TAG_PREFIX}-"
+    rf"[0-9a-f]{{{IMAGE_TAG_HASH_LENGTH}}}"
+)
+
+
+def outdated_agent_images(references: list[str], current: str) -> list[str]:
+    """Select agent images that are outdated relative to *current*.
+
+    An outdated image is the legacy agent-circus 2.0.0 tag, or a derived
+    agent tag (``<repository>:<prefix>-<hash>``), except *current*.
+    Foreign images (for example a user's custom tag) are never returned.
+
+    :param references: Image references from ``msb image list``.
+    :param current: The image tag agent-circus would use now.
+    :returns: Outdated references in input order, without duplicates.
+    """
+    outdated: list[str] = []
+    for reference in references:
+        if reference == current:
+            continue
+        is_agent_tag = reference == LEGACY_IMAGE_TAG or bool(
+            _DERIVED_AGENT_TAG_PATTERN.fullmatch(reference)
+        )
+        if is_agent_tag and reference not in outdated:
+            outdated.append(reference)
+    return outdated

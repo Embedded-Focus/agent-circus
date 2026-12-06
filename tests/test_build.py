@@ -1,5 +1,6 @@
 """Tests for the agent-circus build and import commands."""
 
+import json
 from pathlib import Path
 from types import SimpleNamespace
 from typing import ClassVar
@@ -9,6 +10,7 @@ from typer.testing import CliRunner
 
 import agent_circus.cli as cli_module
 from agent_circus.cli import app
+from agent_circus.config import LEGACY_IMAGE_TAG
 from agent_circus.exceptions import BuildEngineError
 from agent_circus.images import (
     IMAGE_API_LABEL,
@@ -36,6 +38,18 @@ class FakeInvoker:
                 returncode=self.behavior.get("inspect_rc", 1),
                 stdout="",
                 stderr="",
+            )
+        if args[:2] == ["image", "list"]:
+            return SimpleNamespace(
+                returncode=0,
+                stdout=self.behavior.get("image_list", "[]"),
+                stderr="",
+            )
+        if args[:2] == ["image", "remove"]:
+            return SimpleNamespace(
+                returncode=self.behavior.get("remove_rc", 0),
+                stdout="",
+                stderr=self.behavior.get("remove_stderr", ""),
             )
         if args[0] == "load":
             if self.behavior.get("load_fail"):
@@ -92,7 +106,9 @@ def test_build_uses_bundled_dockerfile_and_workspace_context(tmp_path, fake_msb)
     # build -> save -> load order
     assert fake_msb["host_calls"][1][0] == "podman"
     assert fake_msb["host_calls"][1][1] == "save"
-    assert fake_msb["calls"][-1][:2] == ["load", "--input"]
+    # The image-list cleanup call after the import may follow; find load.
+    load_calls = [c for c in fake_msb["calls"] if c[:2] == ["load", "--input"]]
+    assert len(load_calls) == 1
 
 
 def test_build_removes_temp_tar_on_success(tmp_path, fake_msb):
@@ -214,6 +230,53 @@ def test_build_keep_tar_writes_to_requested_path(tmp_path, fake_msb):
     assert save_call[save_call.index("--output") + 1] == str(tar_path)
 
 
+def test_build_removes_outdated_images_after_import(tmp_path, fake_msb):
+    current = derive_image_tag(bundled_dockerfile_path())
+    fake_msb["image_list"] = json.dumps(
+        [
+            {"reference": LEGACY_IMAGE_TAG},
+            {"reference": current},
+            {"reference": "docker.io/library/node:26"},
+        ]
+    )
+    result = runner.invoke(app, ["build", "--workspace", str(tmp_path)])
+    assert result.exit_code == 0
+    removes = [c for c in fake_msb["calls"] if c[:2] == ["image", "remove"]]
+    assert removes == [["image", "remove", LEGACY_IMAGE_TAG]]
+    assert f"Removed old image {LEGACY_IMAGE_TAG}." in result.output
+
+
+def test_build_keeps_image_that_a_sandbox_uses(tmp_path, fake_msb):
+    fake_msb["image_list"] = json.dumps([{"reference": LEGACY_IMAGE_TAG}])
+    fake_msb["remove_rc"] = 1
+    fake_msb["remove_stderr"] = (
+        "error: image in use by sandbox(es): sandbox or snapshot dependency"
+    )
+    result = runner.invoke(app, ["build", "--workspace", str(tmp_path)])
+    assert result.exit_code == 0
+    assert (
+        f"Kept old image {LEGACY_IMAGE_TAG}: a sandbox still uses it." in result.output
+    )
+
+
+def test_build_with_explicit_tag_removes_no_images(tmp_path, fake_msb):
+    fake_msb["image_list"] = json.dumps([{"reference": LEGACY_IMAGE_TAG}])
+    result = runner.invoke(
+        app, ["build", "--workspace", str(tmp_path), "--tag", "custom:1"]
+    )
+    assert result.exit_code == 0
+    assert not [c for c in fake_msb["calls"] if c[:2] == ["image", "remove"]]
+    assert not [c for c in fake_msb["calls"] if c[:2] == ["image", "list"]]
+
+
+def test_build_skipped_for_cached_image_removes_no_images(tmp_path, fake_msb):
+    fake_msb["inspect_rc"] = 0
+    fake_msb["image_list"] = json.dumps([{"reference": LEGACY_IMAGE_TAG}])
+    result = runner.invoke(app, ["build", "--workspace", str(tmp_path)])
+    assert result.exit_code == 0
+    assert not [c for c in fake_msb["calls"] if c[:2] == ["image", "remove"]]
+
+
 def test_build_force_skips_cache_probe(tmp_path, fake_msb):
     fake_msb["inspect_rc"] = 0  # would be skippable, but --force ignores it
     result = runner.invoke(app, ["build", "--workspace", str(tmp_path), "--force"])
@@ -221,7 +284,8 @@ def test_build_force_skips_cache_probe(tmp_path, fake_msb):
     assert fake_msb["calls"] == [
         call for call in fake_msb["calls"] if call[:2] != ["image", "inspect"]
     ]
-    assert fake_msb["calls"][-1][:2] == ["load", "--input"]
+    load_calls = [c for c in fake_msb["calls"] if c[:2] == ["load", "--input"]]
+    assert len(load_calls) == 1
 
 
 def test_build_engine_option_switches_host_commands(tmp_path, fake_msb):

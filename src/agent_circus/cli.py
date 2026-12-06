@@ -150,10 +150,14 @@ from .hosts import (
 )
 from .images import (
     build_image_inspect_args,
+    build_image_list_args,
+    build_image_remove_args,
     build_load_args,
     build_podman_build_args,
     build_podman_save_args,
     image_dockerfile_path,
+    outdated_agent_images,
+    parse_image_list_output,
     resolve_image_tag,
 )
 from .logs import (
@@ -1221,7 +1225,40 @@ def build(
         build_context=build_context,
         keep_tar=keep_tar,
         tar_dir=tar_dir,
+        remove_outdated=(tag is None and config.image.tag is None),
     )
+
+
+def _remove_outdated_images(invoker: MsbInvoker, current_tag: str) -> None:
+    """Remove cached agent images that are outdated and no longer used.
+
+    Only derived and legacy agent tags are candidates (see
+    :func:`agent_circus.images.outdated_agent_images`). msb refuses to
+    remove an image that a sandbox still uses; agent-circus then keeps
+    it and says so. Never raises for msb problems: a failed cleanup must
+    not fail a successful build.
+
+    :param invoker: Invoker bound to the resolved msb binary.
+    :param current_tag: The image tag agent-circus just imported.
+    """
+    try:
+        result = invoker.run(build_image_list_args())
+        references = parse_image_list_output(result.stdout)
+    except AgentCircusError as e:
+        logger.debug("Cannot list msb images; skipping old-image cleanup: %s", e)
+        return
+    for reference in outdated_agent_images(references, current_tag):
+        removal = invoker.run(build_image_remove_args(reference), check=False)
+        if removal.returncode == 0:
+            typer.echo(f"Removed old image {reference}.")
+        elif "in use" in (removal.stderr or ""):
+            typer.echo(f"Kept old image {reference}: a sandbox still uses it.")
+        else:
+            logger.warning(
+                "Could not remove old image %s: %s",
+                reference,
+                (removal.stderr or "").strip(),
+            )
 
 
 def _build_and_import_image(
@@ -1234,6 +1271,7 @@ def _build_and_import_image(
     build_context: str,
     keep_tar: Path | None,
     tar_dir: Path | None = None,
+    remove_outdated: bool = False,
 ) -> None:
     """Build an image on the host and import it into the msb cache.
 
@@ -1248,6 +1286,8 @@ def _build_and_import_image(
     :param tar_dir: Directory for the temporary archive; see
         :func:`image_tar_dir` for the resolution order. Ignored when
         *keep_tar* is set.
+    :param remove_outdated: Remove outdated agent images from the msb
+        cache after a successful import (see :func:`_remove_outdated_images`).
     :raises AgentCircusError: If the msb import fails.
     :raises typer.Exit: If a host build/save step fails.
     """
@@ -1300,6 +1340,9 @@ def _build_and_import_image(
         typer.echo(f"✓ Imported {image_tag} (archive removed)")
     else:
         typer.echo(f"✓ Imported {image_tag} (archive kept at {tar_path})")
+
+    if remove_outdated:
+        _remove_outdated_images(invoker, image_tag)
 
 
 @app.command(name="import")
@@ -3412,6 +3455,7 @@ def _ensure_sandbox_running(
                 build_context=str(workspace),
                 keep_tar=None,
                 tar_dir=tar_dir,
+                remove_outdated=(config.image.tag is None),
             )
         _log_unused_host_agent_skills()
         logger.info("Booting sandbox %s from %s...", name, image_tag)
