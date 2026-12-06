@@ -70,6 +70,7 @@ from .gitworktree import (
     find_missing_worktrees,
 )
 from .hostports import find_occupied_ports
+from .images import build_image_inspect_args, resolve_image_tag
 from .msb import (
     KvmProblem,
     MsbCommandError,
@@ -97,6 +98,7 @@ from .sandbox import (
     parse_inspect_ports_ordered,
     parse_sandbox_list_output,
     router_forward,
+    sandbox_image,
 )
 from .skills import (
     CONFIG_MOUNT_SKILL_DIRS,
@@ -514,6 +516,39 @@ def check_msb_storage(
     )
 
 
+def check_msb_image(invoker: MsbInvoker, image_tag: str) -> DoctorResult:
+    """Report whether the current image tag is in the msb image cache.
+
+    A missing image warns (instead of failing), because doctor is
+    read-only and ``agent-circus build`` fixes the condition.
+
+    :param invoker: Invoker bound to the resolved msb binary.
+    :param image_tag: Image tag the configuration resolves to.
+    :returns: The ``msb.image`` result.
+    """
+    try:
+        probe = invoker.run(build_image_inspect_args(image_tag), check=False)
+    except AgentCircusError as e:
+        return DoctorResult(
+            "msb.image",
+            DoctorStatus.SKIP,
+            "Skipped: msb image inspect failed.",
+            detail=safe_error_detail(e),
+        )
+    if probe.returncode == 0:
+        return DoctorResult(
+            "msb.image",
+            DoctorStatus.PASS,
+            f"Image {image_tag} is in the msb cache.",
+        )
+    return DoctorResult(
+        "msb.image",
+        DoctorStatus.WARN,
+        f"Image {image_tag} is not in the msb cache.",
+        remedy="Run: agent-circus build",
+    )
+
+
 @dataclass
 class DoctorContext:
     """Shared inputs for one doctor run.
@@ -549,6 +584,10 @@ class DoctorContext:
         mount), or ``None``.
     :ivar recorded_workspace: Host workspace recorded in the sandbox's
         project-root mount, or ``None`` when unknown.
+    :ivar image_tag: Image tag the configuration resolves to, or
+        ``None`` when it cannot be computed.
+    :ivar image_tag_error: Sanitized error from the tag computation, if
+        any.
     """
 
     workspace: Path
@@ -567,6 +606,8 @@ class DoctorContext:
     identity: ProjectIdentity | None = None
     project_invalid_reason: str | None = None
     recorded_workspace: Path | None = None
+    image_tag: str | None = None
+    image_tag_error: str | None = None
 
 
 def build_context(workspace: Path, *, verbose: bool = False) -> DoctorContext:
@@ -587,6 +628,13 @@ def build_context(workspace: Path, *, verbose: bool = False) -> DoctorContext:
         context.config = load_config(context.workspace)
     except AgentCircusError as e:
         context.config_error = safe_error_detail(e)
+    if context.config is not None:
+        try:
+            context.image_tag = resolve_image_tag(
+                context.config.image, context.workspace
+            )
+        except ConfigurationError as e:
+            context.image_tag_error = safe_error_detail(e)
     try:
         context.binary = resolve_msb_binary(
             context.config.binary if context.config else None
@@ -663,10 +711,12 @@ CHECK_ORDER: tuple[str, ...] = (
     "msb.binary",
     "msb.version",
     "msb.storage",
+    "msb.image",
     "ports.forwarded",
     "ports.proxy",
     "sandbox.exists",
     "sandbox.state",
+    "sandbox.image",
     "sandbox.ports",
     "sandbox.disks",
     "sandbox.mounts",
@@ -745,6 +795,7 @@ def collect_results(context: DoctorContext) -> tuple[DoctorResult, ...]:
             (
                 skip_result("msb.version", "Skipped: no msb binary was found."),
                 skip_result("msb.storage", "Skipped: no msb binary was found."),
+                skip_result("msb.image", "Skipped: no msb binary was found."),
             )
         )
     else:
@@ -754,6 +805,24 @@ def collect_results(context: DoctorContext) -> tuple[DoctorResult, ...]:
                 check_msb_storage(context.sandboxes, context.list_error),
             )
         )
+    if context.binary is not None:
+        if context.config is None:
+            results.append(
+                skip_result("msb.image", "Skipped: the configuration is invalid.")
+            )
+        elif context.image_tag_error is not None:
+            results.append(
+                DoctorResult(
+                    "msb.image",
+                    DoctorStatus.FAIL,
+                    "The image tag cannot be computed.",
+                    detail=context.image_tag_error,
+                    remedy="Check [image] dockerfile in the configuration.",
+                )
+            )
+        else:
+            assert context.image_tag is not None and context.invoker is not None
+            results.append(check_msb_image(context.invoker, context.image_tag))
     if context.config is None:
         # resolve_proxy_port does not need the config, but an invalid
         # proxy port is a configuration problem, and the config is
@@ -867,6 +936,7 @@ def _collect_sandbox_results(context: DoctorContext) -> list[DoctorResult]:
     return [
         check_sandbox_exists(name, sandbox, discoverable=True),
         check_sandbox_state(name, sandbox),
+        check_sandbox_image(name, sandbox, context.image_tag),
         check_sandbox_ports(context.config, context.published_ports),
         check_sandbox_disks(context.config, name, context.inspect_output),
         check_sandbox_mounts(context.config, context.workspace, context.inspect_output),
@@ -1246,6 +1316,7 @@ def check_ports_forwarded(
 _SANDBOX_CHECK_IDS: tuple[str, ...] = (
     "sandbox.exists",
     "sandbox.state",
+    "sandbox.image",
     "sandbox.ports",
     "sandbox.disks",
     "sandbox.mounts",
@@ -1341,6 +1412,47 @@ def check_sandbox_state(name: str, sandbox: SandboxInfo) -> DoctorResult:
         DoctorStatus.WARN,
         f"Sandbox {name} is {status}.",
         remedy=remedy,
+    )
+
+
+def check_sandbox_image(
+    name: str, sandbox: SandboxInfo, expected_tag: str | None
+) -> DoctorResult:
+    """Compare the sandbox's image with the current image tag.
+
+    This is a static check: it reads the ``msb list`` entry and runs for
+    a stopped sandbox too. A missing image field means "unknown" and
+    skips, because msb releases before the image field report none.
+
+    :param name: Sandbox name.
+    :param sandbox: The sandbox entry.
+    :param expected_tag: Image tag the configuration resolves to, or
+        ``None`` when it cannot be computed.
+    :returns: The ``sandbox.image`` result.
+    """
+    if expected_tag is None:
+        return skip_result(
+            "sandbox.image", "Skipped: the image tag cannot be computed."
+        )
+    actual = sandbox_image(sandbox)
+    if actual is None:
+        return skip_result(
+            "sandbox.image",
+            "Skipped: msb does not report the image of the sandbox.",
+        )
+    if actual == expected_tag:
+        return DoctorResult(
+            "sandbox.image",
+            DoctorStatus.PASS,
+            f"Sandbox {name} uses the current image.",
+        )
+    return DoctorResult(
+        "sandbox.image",
+        DoctorStatus.WARN,
+        f"Sandbox {name} uses image {actual}, not the current image {expected_tag}.",
+        remedy="To use the new image, re-create the sandbox: agent-circus "
+        "rm -f && agent-circus up --build. This deletes the files inside "
+        "the sandbox.",
     )
 
 
