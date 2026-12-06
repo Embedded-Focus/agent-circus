@@ -8,6 +8,9 @@ from unittest.mock import MagicMock
 import pytest
 from update_templates import (
     ALL_PINS,
+    BASE_IMAGE_DOCKERFILE,
+    BASE_IMAGE_PINS,
+    MSB_AGENTS_DOCKERFILE,
     MSB_AGENTS_PINS,
     VersionPin,
     apply_version,
@@ -112,6 +115,40 @@ def test_apply_version_raises_when_pattern_missing() -> None:
     pin = MSB_AGENTS_PINS[0]
     with pytest.raises(ValueError, match=r"node \(msb-agents\)"):
         apply_version("no version here", pin, "1.0.0")
+
+
+def test_base_image_pins_have_same_values_as_template() -> None:
+    """The base Dockerfile repeats the base pins; the two must not drift apart."""
+    for base_pin in BASE_IMAGE_PINS:
+        template_name = base_pin.name.replace("(base image)", "(msb-agents)")
+        template_pin = next(pin for pin in MSB_AGENTS_PINS if pin.name == template_name)
+        base_version = read_current_version(base_pin.file.read_text(), base_pin)
+        template_version = read_current_version(
+            template_pin.file.read_text(), template_pin
+        )
+        assert base_version == template_version
+
+
+def test_base_image_pins_exclude_harnesses() -> None:
+    """Harnesses are layered on the user's machine; only base pins are tracked."""
+    assert {pin.name for pin in BASE_IMAGE_PINS} == {
+        "node (base image)",
+        "uv (base image)",
+        "docker (base image)",
+        "skills (base image)",
+        "s6-overlay (base image)",
+        "s6-overlay noarch sha256 (base image)",
+        "s6-overlay x86_64 sha256 (base image)",
+        "s6-overlay aarch64 sha256 (base image)",
+    }
+    for pin in BASE_IMAGE_PINS:
+        assert pin.file == BASE_IMAGE_DOCKERFILE
+
+
+def test_all_pins_cover_both_dockerfiles() -> None:
+    """The updater must check the pins of both Dockerfiles."""
+    files = {pin.file for pin in ALL_PINS}
+    assert files == {MSB_AGENTS_DOCKERFILE, BASE_IMAGE_DOCKERFILE}
 
 
 def test_msb_pins_cover_every_pinned_component_in_msb_dockerfile() -> None:
