@@ -182,6 +182,27 @@ def test_load_base_state_returns_none_for_broken_file(
     assert load_base_state(path) is None
 
 
+def test_save_base_state_reports_unwritable_path_and_leaves_no_temp(
+    tmp_path: Path,
+) -> None:
+    from agent_circus.exceptions import OciError
+    from agent_circus.oci.state import BaseImageState, save_base_state
+
+    blocker = tmp_path / "blocker"
+    blocker.write_text("a file, not a folder")
+    state = BaseImageState(
+        reference="ghcr.io/example/base:1",
+        manifest_digest=DIGEST,
+        platform="linux/amd64",
+        image_api="1.4.2",
+        pulled_at="2026-12-06T00:00:00Z",
+    )
+    with pytest.raises(OciError, match="Cannot write the image state file"):
+        save_base_state(blocker / "image-state.json", state)
+    assert list(tmp_path.iterdir()) == [blocker]
+    assert list(tmp_path.rglob(".tmp-*")) == []
+
+
 def test_default_state_path_ignores_relative_xdg_state_home() -> None:
     environ = {"XDG_STATE_HOME": "relative/state", "HOME": "/home/u"}
     assert default_state_path(environ) == Path(

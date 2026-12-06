@@ -210,19 +210,24 @@ def save_base_state(path: Path, state: BaseImageState) -> None:
 
     :param path: State file path.
     :param state: State to store.
-    :raises OciError: When the file cannot be written.
+    :raises OciError: When the file cannot be written; no temporary
+        file is left behind in that case.
     """
     document = {
         "version": _STATE_VERSION,
         "base": dataclasses.asdict(state),
     }
-    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_name: str | None = None
     try:
+        path.parent.mkdir(parents=True, exist_ok=True)
         with tempfile.NamedTemporaryFile(
             "w", dir=path.parent, prefix=".tmp-", delete=False
         ) as tmp:
+            tmp_name = tmp.name
             json.dump(document, tmp, indent=2)
             tmp.write("\n")
-        os.replace(tmp.name, path)
+        os.replace(tmp_name, path)
     except OSError as error:
+        if tmp_name is not None:
+            Path(tmp_name).unlink(missing_ok=True)
         raise OciError(f"Cannot write the image state file {path}: {error}") from error
