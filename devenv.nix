@@ -24,6 +24,7 @@ in
     pkgs.ffmpeg
     pkgs.gifsicle
     pkgs.oxipng
+    pkgs.cosign
     uvs.uv
   ];
 
