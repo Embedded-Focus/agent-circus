@@ -38,6 +38,17 @@ def test_base_dockerfile_ends_with_init_and_empty_cmd() -> None:
     assert instructions[-2:] == ['ENTRYPOINT ["/init"]', "CMD []"]
 
 
+def test_base_dockerfile_declares_version_args_after_last_run() -> None:
+    """A changed ARG value is a cache miss for every later RUN; declaring the
+    version args after the last RUN keeps the layer cache across releases."""
+    lines = BASE_DOCKERFILE.read_text().splitlines()
+    arg_line = next(
+        i for i, line in enumerate(lines) if line.startswith("ARG BASE_VERSION")
+    )
+    run_lines_after = [line for line in lines[arg_line:] if line.startswith("RUN")]
+    assert run_lines_after == []
+
+
 def test_base_dockerfile_sets_version_labels_from_build_args() -> None:
     """The publish workflow feeds the release version in via build args."""
     content = BASE_DOCKERFILE.read_text()

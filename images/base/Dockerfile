@@ -10,11 +10,6 @@
 #   arm64: sha256:3591f3d5d65d087d01271d05ee93b6ee693c05a27b7cf80b4de363a1a9c13954
 FROM docker.io/library/node:26-slim@sha256:0266f6c9d930c7e62881a56f737231ea23fc02b0e96703da0784a09032f71389
 
-# Set by the publish workflow from the release tag (base-v<version>)
-# and the commit. The defaults keep a local build working.
-ARG BASE_VERSION=0.0.0-dev
-ARG BASE_REVISION=unknown
-
 # uv, pinned to the 0.13.6 multi-arch image digest
 COPY --from=ghcr.io/astral-sh/uv:0.13.13@sha256:b22461f453ec935bce4a4c3f81f6a0b108868936a28d19ba268187a561bb27af \
     /uv /uvx /usr/local/bin/
@@ -230,6 +225,14 @@ RUN mkdir -p /opt/harnesses
 COPY README.md /usr/share/doc/agent-circus-base/README.md
 RUN dpkg-query -W -f='${Package}\t${Version}\t${source:Package}\t${source:Version}\n' \
     | sort > /usr/share/doc/agent-circus-base/packages.tsv
+
+# Version build arguments, set by the publish workflow from the release tag
+# (base-v<version>) and the commit. The defaults keep a local build working.
+# A changed ARG value is a cache miss for every later RUN, so the arguments
+# must come after the last RUN; otherwise each release rebuilds all layers,
+# and users download the whole image again.
+ARG BASE_VERSION=0.0.0-dev
+ARG BASE_REVISION=unknown
 
 # The image-api label names the version of the contract between agent-circus
 # and the image; it must change when that contract changes. It carries the
