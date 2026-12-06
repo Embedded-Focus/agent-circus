@@ -1,28 +1,31 @@
-"""Refresh pinned tool versions in the bundled msb-agents Dockerfile.
+"""Refresh pinned tool versions in the agent-circus Dockerfiles.
 
-Covers ``src/agent_circus/templates/Dockerfile.msb-agents``. Looks up the
-latest release for each pinned component and rewrites the corresponding
-version string. Most components are backed by GitHub releases; npm-packaged
-components (npm itself, the OpenCode CLI) are resolved from the npm registry;
-container image pins are resolved through the registry API, so a new tag is
-always accompanied by its fresh multi-arch manifest-list digest.
+Covers ``src/agent_circus/templates/Dockerfile.msb-agents`` (the bundled
+2.x image) and ``images/base/Dockerfile`` (the published base image).
+Looks up the latest release for each pinned component and rewrites the
+corresponding version string. Most components are backed by GitHub
+releases; npm-packaged components (npm itself, the OpenCode CLI) are
+resolved from the npm registry; container image pins are resolved through
+the registry API, so a new tag is always accompanied by its fresh
+multi-arch manifest-list digest.
 
 A maintainer script, not part of the wheel: it edits the Dockerfile
 *source* in a repository checkout, so users never need it. Run it from
 the repository root with ``uv run python scripts/update_templates.py``
 (or ``make update-templates-dryrun`` / ``make update-templates``).
 
-Shortcomings: the Dockerfile path is derived from this script's location
-in the checkout (``scripts/`` next to ``src/``). The node
-base image in the msb-agents Dockerfile is digest-refreshed in place; its
-major tag (26-slim) is never bumped automatically. s6-overlay is tracked as
-four pins (release tag plus one sha256 per release asset); if the tag moves
-but an asset's ``.sha256`` lookup fails, ``--apply`` can leave the URLs
-ahead of the hashes — the Dockerfile build then fails loudly at
-``sha256sum -c`` instead of silently trusting an unverified tarball, and
-the updater's non-zero exit names the failed pin.
+Shortcomings: the Dockerfile paths are derived from this script's
+location in the checkout (``scripts/`` next to ``src/``). The node
+base image is digest-refreshed in place; its major tag (26-slim) is
+never bumped automatically. s6-overlay is tracked as four pins (release
+tag plus one sha256 per release asset); if the tag moves but an asset's
+``.sha256`` lookup fails, ``--apply`` can leave the URLs ahead of the
+hashes — the Dockerfile build then fails loudly at ``sha256sum -c``
+instead of silently trusting an unverified tarball, and the updater's
+non-zero exit names the failed pin.
 """
 
+import dataclasses
 import json
 import os
 import re
@@ -43,6 +46,10 @@ MSB_AGENTS_DOCKERFILE = (
     / "agent_circus"
     / "templates"
     / "Dockerfile.msb-agents"
+)
+
+BASE_IMAGE_DOCKERFILE = (
+    Path(__file__).resolve().parent.parent / "images" / "base" / "Dockerfile"
 )
 
 
@@ -220,8 +227,23 @@ MSB_AGENTS_PINS: list[VersionPin] = [
     ),
 ]
 
-# Every tracked pin, in report order: all pins of the msb-agents Dockerfile.
-ALL_PINS: list[VersionPin] = [*MSB_AGENTS_PINS]
+# Pins in the base image Dockerfile (images/base/): the same base tools as
+# the msb-agents Dockerfile, without the harness packages (the base image
+# ships no harnesses). Built from MSB_AGENTS_PINS below, so the two pin
+# sets cannot drift apart in shape.
+BASE_IMAGE_PINS: list[VersionPin] = [
+    dataclasses.replace(
+        pin,
+        name=pin.name.replace("(msb-agents)", "(base image)"),
+        file=BASE_IMAGE_DOCKERFILE,
+    )
+    for pin in MSB_AGENTS_PINS
+    if pin.name.split(" (")[0] in {"node", "uv", "docker", "skills"}
+    or pin.name.startswith("s6-overlay")
+]
+
+# Every tracked pin, in report order: all pins of both Dockerfiles.
+ALL_PINS: list[VersionPin] = [*MSB_AGENTS_PINS, *BASE_IMAGE_PINS]
 
 
 def normalize_tag(tag_name: str, strip_prefix: str) -> str:

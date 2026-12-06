@@ -1,0 +1,343 @@
+name: Publish base image
+
+# Builds the agent-circus base image (images/base) for amd64 and arm64 on
+# native runners. A push of a tag base-v<version> checks the release, pushes
+# the image to ghcr.io, signs it with cosign, and creates a GitHub release
+# with the Debian package lists. Pull requests and manual runs only build,
+# smoke test, and check, without pushing.
+
+on:
+  push:
+    tags:
+      - "base-v*"
+  pull_request:
+    branches: [develop, main]
+    paths:
+      - images/base/**
+      - scripts/check_base_image_release.py
+      - .github/workflows/publish-base-image.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  IMAGE: ghcr.io/embedded-focus/agent-circus-base
+
+concurrency:
+  group: publish-base-image-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  # Validates the version and computes the image tags (1, 1.4, 1.4.2, or the
+  # full version of a pre-release). Non-tag events use a dry-run version.
+  version:
+    name: Compute version and image tags
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      push: ${{ steps.version.outputs.push }}
+      tags: ${{ steps.version.outputs.tags }}
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Compute the version and the image tags
+        id: version
+        env:
+          REF_NAME: ${{ github.ref_name }}
+          IS_TAG_PUSH: ${{ github.event_name == 'push' && github.ref_type == 'tag' }}
+        run: |
+          if [ "$IS_TAG_PUSH" = "true" ]; then
+            # Strip the base-v prefix; the labels and tags use the plain version.
+            version="$(python3 scripts/check_base_image_release.py version "$REF_NAME")"
+          else
+            version="0.0.0-rc.1"
+          fi
+          tags="$(python3 scripts/check_base_image_release.py tags "$version")"
+          {
+            echo "version=$version"
+            echo "push=$IS_TAG_PUSH"
+            echo "tags<<EOF"
+            echo "$tags"
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
+
+  # Builds one architecture per native runner, loads it locally, smoke tests
+  # it, and runs the release check against the last published image. Only a
+  # tag push pushes the image by digest.
+  build:
+    name: Build and check (${{ matrix.arch }})
+    needs: version
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - platform: linux/amd64
+            runner: ubuntu-24.04
+            arch: amd64
+          - platform: linux/arm64
+            runner: ubuntu-24.04-arm
+            arch: arm64
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Set up buildx
+        uses: docker/setup-buildx-action@v4
+
+      - name: Build the image locally
+        uses: docker/build-push-action@v7
+        with:
+          context: images/base
+          platforms: ${{ matrix.platform }}
+          load: true
+          tags: agent-circus-base:ci
+          build-args: |
+            BASE_VERSION=${{ needs.version.outputs.version }}
+            BASE_REVISION=${{ github.sha }}
+          provenance: false
+          sbom: false
+          cache-from: type=gha,scope=base-${{ matrix.arch }}
+          cache-to: type=gha,scope=base-${{ matrix.arch }},mode=max
+
+      - name: Smoke test the image
+        run: |
+          docker run --rm --entrypoint sh agent-circus-base:ci -c '
+            set -e
+            test -x /init
+            test -d /opt/harnesses
+            node --version; python3 --version; uv --version
+            docker --version; skills --version
+            test -s /usr/share/doc/agent-circus-base/packages.tsv'
+
+      - name: Read the facts of the new image
+        id: facts
+        run: |
+          node_major="$(docker run --rm --entrypoint sh agent-circus-base:ci \
+            -c 'node -p "process.versions.node.split(\".\")[0]"')"
+          debian_codename="$(docker run --rm --entrypoint sh agent-circus-base:ci \
+            -c '. /etc/os-release; echo "$VERSION_CODENAME"')"
+          echo "node-major=$node_major" >> "$GITHUB_OUTPUT"
+          echo "debian-codename=$debian_codename" >> "$GITHUB_OUTPUT"
+
+      # Pulling public images works without login, but a private first
+      # package needs it, so this step runs on all events.
+      - name: Log in to ghcr.io
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      # The release check compares against the last published image of the
+      # same major. If that tag does not exist yet, this is the first release
+      # of the major and the comparison is skipped.
+      - name: Read the last published image of the same major
+        id: existing
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          major="${VERSION%%.*}"
+          if ! output="$(docker manifest inspect "$IMAGE:$major" 2>&1)"; then
+            case "$output" in
+              # Only a missing manifest means the first release of this major;
+              # any other error (auth, network, rate limit) fails the step.
+              *"manifest unknown"*|*"not found"*)
+                echo "No published image with tag $major; first release of this major."
+                exit 0
+                ;;
+            esac
+            echo "docker manifest inspect failed for $IMAGE:$major:" >&2
+            echo "$output" >&2
+            exit 1
+          fi
+          docker pull "$IMAGE:$major"
+          existing_version="$(docker inspect \
+            -f '{{ index .Config.Labels "io.agent-circus.image-api" }}' "$IMAGE:$major")"
+          existing_node="$(docker run --rm --entrypoint sh "$IMAGE:$major" \
+            -c 'node -p "process.versions.node.split(\".\")[0]"')"
+          existing_debian="$(docker run --rm --entrypoint sh "$IMAGE:$major" \
+            -c '. /etc/os-release; echo "$VERSION_CODENAME"')"
+          echo "existing=$existing_version $existing_node $existing_debian" \
+            >> "$GITHUB_OUTPUT"
+
+      - name: Check the release
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+          NODE_MAJOR: ${{ steps.facts.outputs.node-major }}
+          DEBIAN_CODENAME: ${{ steps.facts.outputs.debian-codename }}
+          EXISTING: ${{ steps.existing.outputs.existing }}
+        run: |
+          existing_args=()
+          if [ -n "$EXISTING" ]; then
+            existing_args=(--existing $EXISTING)
+          fi
+          python3 scripts/check_base_image_release.py check "$VERSION" \
+            --facts "$NODE_MAJOR" "$DEBIAN_CODENAME" "${existing_args[@]}"
+
+      - name: Save the Debian package list
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: |
+          docker run --rm --entrypoint cat agent-circus-base:ci \
+            /usr/share/doc/agent-circus-base/packages.tsv > "packages-$ARCH.tsv"
+
+      - name: Upload the Debian package list
+        uses: actions/upload-artifact@v7
+        with:
+          name: packages-${{ matrix.arch }}
+          path: packages-${{ matrix.arch }}.tsv
+          if-no-files-found: error
+          retention-days: 1
+
+      - name: Push the image by digest
+        id: push
+        if: needs.version.outputs.push == 'true'
+        uses: docker/build-push-action@v7
+        with:
+          context: images/base
+          platforms: ${{ matrix.platform }}
+          build-args: |
+            BASE_VERSION=${{ needs.version.outputs.version }}
+            BASE_REVISION=${{ github.sha }}
+          provenance: false
+          sbom: false
+          cache-from: type=gha,scope=base-${{ matrix.arch }}
+          cache-to: type=gha,scope=base-${{ matrix.arch }},mode=max
+          outputs: type=image,name=${{ env.IMAGE }},push-by-digest=true,name-canonical=true,push=true,compression=gzip,force-compression=true,oci-mediatypes=true
+
+      - name: Save the image digest
+        if: needs.version.outputs.push == 'true'
+        env:
+          DIGEST: ${{ steps.push.outputs.digest }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/digests"
+          digest="${DIGEST#sha256:}"
+          echo "$digest" > "$RUNNER_TEMP/digests/$digest"
+
+      - name: Upload the image digest
+        if: needs.version.outputs.push == 'true'
+        uses: actions/upload-artifact@v7
+        with:
+          name: digest-${{ matrix.arch }}
+          path: ${{ runner.temp }}/digests/*
+          if-no-files-found: error
+          retention-days: 1
+
+  # Joins the two architecture digests into one multi-arch index, adds the
+  # image tags, signs the index with cosign, and creates the GitHub release
+  # with the Debian package lists. Runs only on a base-v tag push.
+  publish:
+    name: Publish and sign the image
+    needs: [version, build]
+    if: needs.version.outputs.push == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: write # GitHub release
+      packages: write # image tags
+      id-token: write # keyless cosign signing
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Download the image digests
+        uses: actions/download-artifact@v8
+        with:
+          pattern: digest-*
+          path: digests
+          merge-multiple: true
+
+      - name: Download the Debian package lists
+        uses: actions/download-artifact@v8
+        with:
+          pattern: packages-*
+          path: packages
+          merge-multiple: true
+
+      - name: Set up buildx
+        uses: docker/setup-buildx-action@v4
+
+      - name: Log in to ghcr.io
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Create the multi-arch index with all image tags
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+          TAGS: ${{ needs.version.outputs.tags }}
+        run: |
+          args=()
+          while IFS= read -r tag; do
+            [ -n "$tag" ] && args+=(-t "$IMAGE:$tag")
+          done <<< "$TAGS"
+          for digest_file in digests/*; do
+            args+=("$IMAGE@sha256:$(basename "$digest_file")")
+          done
+          docker buildx imagetools create "${args[@]}"
+
+      - name: Read the index digest
+        id: index
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          digest="$(docker buildx imagetools inspect "$IMAGE:$VERSION" \
+            --format '{{ json .Manifest.Digest }}' | tr -d '"')"
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+
+      - name: Install cosign
+        uses: sigstore/cosign-installer@v4
+
+      - name: Sign the image index
+        env:
+          DIGEST: ${{ steps.index.outputs.digest }}
+        run: cosign sign --yes "$IMAGE@$DIGEST"
+
+      - name: Create the GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REF_NAME: ${{ github.ref_name }}
+          VERSION: ${{ needs.version.outputs.version }}
+          DIGEST: ${{ steps.index.outputs.digest }}
+          TAGS: ${{ needs.version.outputs.tags }}
+        run: |
+          release_args=()
+          case "$VERSION" in
+            *-rc.*) release_args+=(--prerelease) ;;
+          esac
+          {
+            echo "Image tags on ghcr.io:"
+            while IFS= read -r tag; do
+              [ -n "$tag" ] && echo "- \`$IMAGE:$tag\`"
+            done <<< "$TAGS"
+            echo
+            echo "Index digest: \`$DIGEST\`"
+            echo
+            echo "Verify the signature:"
+            echo '```bash'
+            echo "cosign verify $IMAGE:$VERSION \\"
+            echo "  --certificate-identity-regexp '^https://github.com/Embedded-Focus/agent-circus/\\.github/workflows/publish-base-image\\.yml@refs/tags/base-v' \\"
+            echo "  --certificate-oidc-issuer https://token.actions.githubusercontent.com"
+            echo '```'
+            echo
+            echo "See [images/base/README.md](https://github.com/Embedded-Focus/agent-circus/blob/$REF_NAME/images/base/README.md) for contents, versions, and licenses."
+          } > release-notes.md
+          gh release create "$REF_NAME" --title "agent-circus-base $VERSION" \
+            "${release_args[@]}" --notes-file release-notes.md \
+            packages/packages-amd64.tsv packages/packages-arm64.tsv

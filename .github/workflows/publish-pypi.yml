@@ -10,6 +10,8 @@ permissions:
 jobs:
   build:
     name: Build and verify distributions
+    # Base image releases (base-v*) must not start a PyPI publish.
+    if: startsWith(github.event.release.tag_name, 'v')
     runs-on: ubuntu-latest
 
     steps:
