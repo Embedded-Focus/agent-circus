@@ -131,8 +131,10 @@ tar file, imports it with `msb load`, and deletes the tar file. Use
 `--keep-tar <path>` to write the tar file to a path and keep it.
 
 The build skips itself when the image tag is already in the msb image cache.
-Use `--force` to rebuild anyway. agent-circus builds with Podman when it works,
-else with Docker. Use `--engine podman` or `--engine docker` to choose the
+A new agent-circus release with a changed Dockerfile has a new tag, so
+`build` builds again. Use `--force` to rebuild anyway. agent-circus builds
+with Podman when it works, else with Docker. Use `--engine podman` or
+`--engine docker` to choose the
 engine yourself. If your account can use Docker only with `sudo`, see
 [Troubleshooting](operations.md#troubleshooting).
 

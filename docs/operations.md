@@ -264,8 +264,9 @@ in its "Building ..." line. Then it fails, because your account cannot use
 the Docker daemon:
 
 ``` shell
-sudo docker build -f <Dockerfile> --target agents -t docker.io/library/msb-agents:26 .
-sudo docker save -o msb-agents.tar docker.io/library/msb-agents:26
+TAG="$(agent-circus build --print-tag)"
+sudo docker build -f <Dockerfile> --target agents -t "$TAG" .
+sudo docker save -o msb-agents.tar "$TAG"
 sudo chown "$USER" msb-agents.tar
 agent-circus import msb-agents.tar
 ```
