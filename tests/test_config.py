@@ -31,7 +31,7 @@ from agent_circus.exceptions import ConfigurationError
 def test_parse_config_returns_defaults_for_empty_dict():
     config = parse_config({})
     assert config.binary is None
-    assert config.image.tag == "docker.io/library/msb-agents:26"
+    assert config.image.tag is None
     assert config.image.dockerfile is None
     assert config.sandbox.memory == "4G"
     assert config.sandbox.cpus is None

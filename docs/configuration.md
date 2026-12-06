@@ -83,7 +83,14 @@ env_passthrough = ["OPENAI_API_KEY", "ANTHROPIC_API_KEY"]
 # binary = "/usr/local/bin/msb"        # default: the bundled msb binary
 
 [image]
-tag = "docker.io/library/msb-agents:26"
+# tag = "docker.io/library/msb-agents:26-custom"  # default: derived from
+                                                   # the Dockerfile
+# Without `tag`, agent-circus computes the tag from the Dockerfile, for
+# example `docker.io/library/msb-agents:26-3f9a1c2b7d4e`. A changed
+# Dockerfile gives a new tag, so `agent-circus build` builds the new
+# image. If your own Dockerfile copies files from the build context, a
+# change to those files does not change the tag. Run
+# `agent-circus build --force` then.
 # dockerfile = "Dockerfile.msb-agents" # default: the bundled Dockerfile
 # platform = "linux/arm64"             # default: the host architecture
 
