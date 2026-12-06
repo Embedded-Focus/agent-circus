@@ -5,6 +5,8 @@ maintainers before a ``base-v<version>`` tag push. Standard library only,
 so the workflow needs no dependency install; run it with ``python3``:
 
 - ``tags VERSION`` prints the image tags for the release, one per line.
+- ``version VERSION`` prints the normalized version without the ``base-v``
+  prefix (``base-v1.0.0`` becomes ``1.0.0``).
 - ``check VERSION --facts NODE_MAJOR DEBIAN_CODENAME [--existing ...]``
   fails when the release must not move the existing ``<major>`` image tag
   (plan decision 7): the version must be newer, and Node.js major and the
@@ -161,6 +163,11 @@ def _build_parser() -> _Parser:
     tags = commands.add_parser("tags", help="print the image tags for a release")
     tags.add_argument("version", help="base version, for example 1.0.0")
 
+    version_cmd = commands.add_parser(
+        "version", help="print the version without the base-v prefix"
+    )
+    version_cmd.add_argument("version", help="base version, for example base-v1.0.0")
+
     check = commands.add_parser("check", help="check a release against the last one")
     check.add_argument("version", help="base version, for example 1.0.0")
     check.add_argument(
@@ -188,6 +195,10 @@ def main(argv: list[str] | None = None) -> int:
     except ValueError as e:
         print(f"Error: {e}", file=sys.stderr)
         return 2
+
+    if args.command == "version":
+        print(version)
+        return 0
 
     if args.command == "tags":
         for tag in image_tags(version):

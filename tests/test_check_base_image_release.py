@@ -77,6 +77,20 @@ def test_check_release_rejects_changed_debian_codename() -> None:
     ]
 
 
+def test_cli_version_strips_prefix(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    # A release tag is normalized to the plain version.
+    assert main(["version", "base-v1.0.0"]) == 0
+    assert capsys.readouterr().out.strip() == "1.0.0"
+    # A plain version passes through unchanged.
+    assert main(["version", "1.4.2"]) == 0
+    assert capsys.readouterr().out.strip() == "1.4.2"
+    # Invalid input exits 2 with a one-line message.
+    assert main(["version", "v1.0.0"]) == 2
+    assert len(capsys.readouterr().err.strip().splitlines()) == 1
+
+
 def test_cli_check_exit_codes(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
