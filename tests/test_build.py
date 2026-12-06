@@ -15,6 +15,7 @@ from agent_circus.images import (
     IMAGE_API_VERSION,
     build_image_inspect_args,
     bundled_dockerfile_path,
+    derive_image_tag,
 )
 
 runner = CliRunner()
@@ -71,9 +72,8 @@ def test_build_skips_when_image_is_cached(tmp_path, fake_msb):
     result = runner.invoke(app, ["build", "--workspace", str(tmp_path)])
     assert result.exit_code == 0
     assert "already in the msb cache" in result.output
-    assert fake_msb["calls"] == [
-        ["image", "inspect", "docker.io/library/msb-agents:26"]
-    ]
+    expected_tag = derive_image_tag(bundled_dockerfile_path())
+    assert fake_msb["calls"] == [["image", "inspect", expected_tag]]
     assert fake_msb["host_calls"] == []
 
 
@@ -85,8 +85,8 @@ def test_build_uses_bundled_dockerfile_and_workspace_context(tmp_path, fake_msb)
     assert build_call[1] == "build"
     assert build_call[build_call.index("--file") + 1] == str(bundled_dockerfile_path())
     assert build_call[build_call.index("--target") + 1] == "agents"
-    assert (
-        build_call[build_call.index("--tag") + 1] == "docker.io/library/msb-agents:26"
+    assert build_call[build_call.index("--tag") + 1] == derive_image_tag(
+        bundled_dockerfile_path()
     )
     assert build_call[-1] == str(tmp_path)
     # build -> save -> load order

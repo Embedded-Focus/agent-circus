@@ -153,7 +153,8 @@ from .images import (
     build_load_args,
     build_podman_build_args,
     build_podman_save_args,
-    bundled_dockerfile_path,
+    image_dockerfile_path,
+    resolve_image_tag,
 )
 from .logs import (
     GUEST_LOG_SOURCES,
@@ -1185,11 +1186,13 @@ def build(
     ``--force``).
     """
     config, invoker = _resolve_invoker(workspace)
-    image_tag = tag or config.image.tag
+    try:
+        image_tag = resolve_image_tag(config.image, tag=tag, dockerfile=dockerfile)
+    except ConfigurationError as e:
+        typer.echo(f"Error: {e}", err=True)
+        raise typer.Exit(code=1) from e
     build_platform = platform or config.image.platform
-    dockerfile_path = Path(
-        dockerfile or config.image.dockerfile or bundled_dockerfile_path()
-    )
+    dockerfile_path = image_dockerfile_path(config.image, dockerfile)
     build_context = str(context or workspace)
 
     if not force:
@@ -3255,7 +3258,11 @@ def _ensure_sandbox_running(
     _warn_on_missing_worktrees(workspace)
     _warn_on_broken_skill_links(config, workspace)
     _prepare_sandbox_worktrees(config, workspace)
-    image_tag = config.image.tag
+    try:
+        image_tag = resolve_image_tag(config.image)
+    except ConfigurationError as e:
+        typer.echo(f"Error: {e}", err=True)
+        raise typer.Exit(code=1) from e
     try:
         effective_mounts(config, workspace)
     except ConfigurationError as e:
@@ -3293,7 +3300,7 @@ def _ensure_sandbox_running(
         _build_and_import_image(
             invoker,
             engine=engine,
-            dockerfile_path=Path(config.image.dockerfile or bundled_dockerfile_path()),
+            dockerfile_path=image_dockerfile_path(config.image),
             platform=config.image.platform,
             image_tag=image_tag,
             build_context=str(workspace),

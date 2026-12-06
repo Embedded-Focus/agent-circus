@@ -28,6 +28,7 @@ from agent_circus.gitconfig import (
     GIT_GUEST_SIGNING_KEY,
 )
 from agent_circus.gitworktree import GIT_WRAPPER_GUEST_PATH
+from agent_circus.images import bundled_dockerfile_path, derive_image_tag
 from agent_circus.msb import KvmProblem
 from agent_circus.ssh_agent import agent_link_path
 from agent_circus.volumes import format_capacity
@@ -348,7 +349,7 @@ def test_up_boots_fresh_sandbox_with_documented_workflow(tmp_path, fake_msb):
         "CIRCUS_DOCKERD_SHUTDOWN_TIMEOUT=20",
     ]
     assert "--detach" in args
-    assert args[-1] == "docker.io/library/msb-agents:26"
+    assert args[-1] == derive_image_tag(bundled_dockerfile_path())
     assert any("dockerd is ready" in message for message in debug_messages(records))
 
 
