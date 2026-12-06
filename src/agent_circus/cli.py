@@ -1113,6 +1113,13 @@ def build(
             help="Rebuild and re-import even if the image is already cached.",
         ),
     ] = False,
+    print_tag: Annotated[
+        bool,
+        typer.Option(
+            "--print-tag",
+            help="Print the image tag that build would use, then exit. Builds nothing.",
+        ),
+    ] = False,
     engine: Annotated[
         str | None,
         typer.Option(
@@ -1188,8 +1195,27 @@ def build(
     Runs a host-side podman/docker build of the msb-agents Dockerfile,
     saves the image as a docker-archive tar, and imports it via
     ``msb load``. Skipped entirely when the tag is already cached (unless
-    ``--force``).
+    ``--force``). With ``--print-tag`` it prints only the tag that a
+    build would use and runs nothing else; no msb binary is needed.
     """
+    if print_tag:
+        # Before _resolve_invoker: scripts must get the tag on hosts
+        # without the msb binary.
+        try:
+            config = load_config(workspace)
+        except AgentCircusError as e:
+            typer.echo(f"Error: {e}", err=True)
+            raise typer.Exit(code=1) from e
+        try:
+            typer.echo(
+                resolve_image_tag(
+                    config.image, workspace, tag=tag, dockerfile=dockerfile
+                )
+            )
+        except ConfigurationError as e:
+            typer.echo(f"Error: {e}", err=True)
+            raise typer.Exit(code=1) from e
+        return
     config, invoker = _resolve_invoker(workspace)
     try:
         image_tag = resolve_image_tag(

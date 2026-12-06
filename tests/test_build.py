@@ -297,6 +297,53 @@ def test_build_engine_option_switches_host_commands(tmp_path, fake_msb):
     assert fake_msb["host_calls"][1][0] == "docker"
 
 
+def test_build_print_tag_prints_only_the_derived_tag(tmp_path, fake_msb):
+    result = runner.invoke(app, ["build", "--workspace", str(tmp_path), "--print-tag"])
+    assert result.exit_code == 0
+    assert result.output == derive_image_tag(bundled_dockerfile_path()) + "\n"
+
+
+def test_build_print_tag_respects_tag_and_dockerfile_flags(tmp_path, fake_msb):
+    dockerfile = tmp_path / "Dockerfile"
+    dockerfile.write_bytes(b"FROM custom\n")
+    result = runner.invoke(
+        app,
+        [
+            "build",
+            "--workspace",
+            str(tmp_path),
+            "--print-tag",
+            "--tag",
+            "custom:1",
+            "--dockerfile",
+            str(dockerfile),
+        ],
+    )
+    assert result.exit_code == 0
+    assert result.output == "custom:1\n"
+
+    result = runner.invoke(
+        app,
+        [
+            "build",
+            "--workspace",
+            str(tmp_path),
+            "--print-tag",
+            "--dockerfile",
+            str(dockerfile),
+        ],
+    )
+    assert result.exit_code == 0
+    assert result.output == derive_image_tag(dockerfile) + "\n"
+
+
+def test_build_print_tag_runs_no_msb_or_host_command(tmp_path, fake_msb):
+    result = runner.invoke(app, ["build", "--workspace", str(tmp_path), "--print-tag"])
+    assert result.exit_code == 0
+    assert fake_msb.get("calls", []) == []
+    assert fake_msb["host_calls"] == []
+
+
 def test_import_loads_given_tar(tmp_path, fake_msb):
     tar = tmp_path / "image.tar"
     tar.write_bytes(b"")
