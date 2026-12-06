@@ -245,6 +245,99 @@ def test_up_errors_when_image_missing_without_build(tmp_path, fake_msb):
     assert "agent-circus build" in result.output
 
 
+def test_up_reuses_running_sandbox_when_current_image_is_missing(tmp_path, fake_msb):
+    name = sandbox_name_for_workspace(tmp_path)
+    fake_msb["list_output"] = json.dumps(
+        [
+            {
+                "name": name,
+                "status": "Running",
+                "image": "docker.io/library/msb-agents:26",
+            }
+        ]
+    )
+    fake_msb["inspect_rc"] = 1
+    result = runner.invoke(app, ["up", "--workspace", str(tmp_path)])
+    assert result.exit_code == 0
+    assert fake_msb["host_calls"] == []
+    assert not [c for c in fake_msb["calls"] if c[0] in ("run", "start", "load")]
+
+
+def warning_messages(records: list[logging.LogRecord]) -> list[str]:
+    """Return the messages of WARNING-level records as strings.
+
+    :param records: Records collected by :func:`capture_cli_debug_records`.
+    :returns: Message texts of the records logged at WARNING level.
+    """
+    return [
+        record.getMessage() for record in records if record.levelno == logging.WARNING
+    ]
+
+
+def test_up_warns_when_sandbox_uses_another_image(tmp_path, fake_msb):
+    name = sandbox_name_for_workspace(tmp_path)
+    fake_msb["list_output"] = json.dumps(
+        [
+            {
+                "name": name,
+                "status": "Running",
+                "image": "docker.io/library/msb-agents:26",
+            }
+        ]
+    )
+    with capture_cli_debug_records() as records:
+        result = runner.invoke(app, ["up", "--workspace", str(tmp_path)])
+    assert result.exit_code == 0
+    warnings = "\n".join(warning_messages(records))
+    assert "uses image docker.io/library/msb-agents:26" in warnings
+    assert "agent-circus rm -f && agent-circus up --build" in warnings
+
+
+def test_up_does_not_warn_when_sandbox_uses_current_image(tmp_path, fake_msb):
+    name = sandbox_name_for_workspace(tmp_path)
+    fake_msb["list_output"] = json.dumps(
+        [
+            {
+                "name": name,
+                "status": "Running",
+                "image": derive_image_tag(bundled_dockerfile_path()),
+            }
+        ]
+    )
+    with capture_cli_debug_records() as records:
+        result = runner.invoke(app, ["up", "--workspace", str(tmp_path)])
+    assert result.exit_code == 0
+    assert not any("uses image" in m for m in warning_messages(records))
+
+
+def test_up_does_not_warn_when_msb_reports_no_image(tmp_path, fake_msb):
+    name = sandbox_name_for_workspace(tmp_path)
+    fake_msb["list_output"] = json.dumps([{"name": name, "status": "Running"}])
+    with capture_cli_debug_records() as records:
+        result = runner.invoke(app, ["up", "--workspace", str(tmp_path)])
+    assert result.exit_code == 0
+    assert not any("uses image" in m for m in warning_messages(records))
+
+
+def test_start_warns_when_sandbox_uses_another_image(tmp_path, fake_msb):
+    name = sandbox_name_for_workspace(tmp_path)
+    fake_msb["list_output"] = json.dumps(
+        [
+            {
+                "name": name,
+                "status": "Stopped",
+                "image": "docker.io/library/msb-agents:26",
+            }
+        ]
+    )
+    with capture_cli_debug_records() as records:
+        result = runner.invoke(app, ["start", "--workspace", str(tmp_path)])
+    assert result.exit_code == 0
+    warnings = "\n".join(warning_messages(records))
+    assert "uses image docker.io/library/msb-agents:26" in warnings
+    assert "agent-circus rm -f && agent-circus up --build" in warnings
+
+
 def test_up_stops_before_boot_without_kvm_access(tmp_path, fake_msb, monkeypatch):
     monkeypatch.setattr(cli_module, "kvm_access_problem", kvm_group_problem)
     result = runner.invoke(app, ["up", "--workspace", str(tmp_path)])

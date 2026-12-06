@@ -218,6 +218,7 @@ from .sandbox import (
     parse_size_mib,
     parse_volume_list_output,
     router_forward,
+    sandbox_image,
 )
 from .skills import (
     find_broken_skill_links,
@@ -1702,6 +1703,31 @@ def _warn_on_mount_drift(
             "false in .agent-circus/config.toml to keep the old behavior.",
             name,
         )
+
+
+def _warn_on_image_drift(sandbox: SandboxInfo, expected_tag: str) -> None:
+    """Warn when a sandbox runs another image than the current one.
+
+    agent-circus never re-creates a sandbox on its own, because that
+    deletes the files inside the sandbox. Does nothing when msb reports
+    no image for the sandbox (unknown, not "no drift"). Never raises.
+
+    :param sandbox: Parsed ``msb list`` entry of the sandbox.
+    :param expected_tag: Image tag the current configuration resolves to.
+    """
+    actual = sandbox_image(sandbox)
+    if actual is None or actual == expected_tag:
+        return
+    logger.warning(
+        "Sandbox %s uses image %s, but the current image is %s. The sandbox "
+        "keeps its old harness versions. To use the new image, re-create "
+        "the sandbox: agent-circus rm -f && agent-circus up --build. This "
+        "deletes the files inside the sandbox; your workspace files stay "
+        "on the host.",
+        sandbox.name,
+        actual,
+        expected_tag,
+    )
 
 
 def _warn_on_trust_host_cas_drift(
@@ -3227,8 +3253,8 @@ def _ensure_sandbox_running(
         :func:`resolve_workspace_project_target`; ``None`` resolves it
         here (callers that already resolved pass it to avoid a second
         discovery round).
-    :param allow_build: Build and import the image when it is missing
-        instead of failing.
+    :param allow_build: Build and import the image when a new sandbox
+        needs it instead of failing.
     :param engine: Host engine used when building, or ``None`` to probe
         Podman first, then Docker. Resolved only when an image is built.
     :param sync_daemons: Also register daemons in an already-running
@@ -3285,29 +3311,6 @@ def _ensure_sandbox_running(
         )
         raise typer.Exit(code=1)
 
-    probe = invoker.run(build_image_inspect_args(image_tag), check=False)
-    if probe.returncode != 0:
-        if not allow_build:
-            typer.echo(
-                f"Error: image {image_tag} is not in the msb cache. Run "
-                "'agent-circus build' first, or re-run with --build.",
-                err=True,
-            )
-            raise typer.Exit(code=1)
-        # Check before the multi-minute image build, not after it.
-        _fail_on_missing_kvm_access()
-        engine = _resolve_build_engine(engine)
-        _build_and_import_image(
-            invoker,
-            engine=engine,
-            dockerfile_path=image_dockerfile_path(config.image),
-            platform=config.image.platform,
-            image_tag=image_tag,
-            build_context=str(workspace),
-            keep_tar=None,
-            tar_dir=tar_dir,
-        )
-
     sandboxes = _list_sandboxes(invoker, running_only=False)
     existing = {s.name: s for s in sandboxes}.get(name)
     if existing is not None and (existing.status or "").lower() == "running":
@@ -3327,6 +3330,7 @@ def _ensure_sandbox_running(
         _warn_on_disk_drift(invoker, config, name)
         _warn_on_mount_drift(invoker, config, name, workspace)
         _warn_on_trust_host_cas_drift(invoker, config, name)
+        _warn_on_image_drift(existing, image_tag)
         _check_dockerd(invoker, config, name)
         if not _ensure_hooks(
             invoker, config, name, workspace, run_provision=sync_daemons, quiet=quiet
@@ -3361,8 +3365,29 @@ def _ensure_sandbox_running(
         _warn_on_disk_drift(invoker, config, name)
         _warn_on_mount_drift(invoker, config, name, workspace)
         _warn_on_trust_host_cas_drift(invoker, config, name)
+        _warn_on_image_drift(existing, image_tag)
     else:
         _fail_on_missing_kvm_access()
+        probe = invoker.run(build_image_inspect_args(image_tag), check=False)
+        if probe.returncode != 0:
+            if not allow_build:
+                typer.echo(
+                    f"Error: image {image_tag} is not in the msb cache. Run "
+                    "'agent-circus build' first, or re-run with --build.",
+                    err=True,
+                )
+                raise typer.Exit(code=1)
+            engine = _resolve_build_engine(engine)
+            _build_and_import_image(
+                invoker,
+                engine=engine,
+                dockerfile_path=image_dockerfile_path(config.image),
+                platform=config.image.platform,
+                image_tag=image_tag,
+                build_context=str(workspace),
+                keep_tar=None,
+                tar_dir=tar_dir,
+            )
         _log_unused_host_agent_skills()
         logger.info("Booting sandbox %s from %s...", name, image_tag)
         docker_volume = (
@@ -3872,6 +3897,28 @@ def start(
     _warn_on_disk_drift(invoker, config, name)
     _warn_on_mount_drift(invoker, config, name, workspace)
     _warn_on_trust_host_cas_drift(invoker, config, name)
+    try:
+        image_tag = resolve_image_tag(config.image)
+    except ConfigurationError as e:
+        logger.debug(
+            "Cannot compute the current image tag; skipping the image "
+            "drift check for %s: %s",
+            name,
+            e,
+        )
+    else:
+        try:
+            entries = _list_sandboxes(invoker, running_only=False)
+        except (MsbCommandError, ConfigurationError) as e:
+            logger.debug(
+                "Cannot list sandboxes for the image drift check of %s: %s",
+                name,
+                e,
+            )
+        else:
+            entry = {s.name: s for s in entries}.get(name)
+            if entry is not None:
+                _warn_on_image_drift(entry, image_tag)
     if docker_enabled(config):
         ready, last_error = _probe_dockerd(invoker, name)
         if ready:
