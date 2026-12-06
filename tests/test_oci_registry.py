@@ -28,8 +28,6 @@ CONFIG_MEDIA_TYPE = "application/vnd.oci.image.config.v1+json"
 LAYER_MEDIA_TYPE = "application/vnd.oci.image.layer.v1.tar+gzip"
 ZSTD_LAYER_MEDIA_TYPE = "application/vnd.oci.image.layer.v1.tar+zstd"
 
-TOKEN = "t"
-
 
 def _sha256(data: bytes) -> str:
     return f"sha256:{hashlib.sha256(data).hexdigest()}"
@@ -37,13 +35,27 @@ def _sha256(data: bytes) -> str:
 
 @dataclass
 class FakeRegistry:
-    """In-memory image data and request counters for the test server."""
+    """In-memory image data and request counters for the test server.
+
+    :ivar token_issue_count: Number of tokens issued; the valid token is
+        always ``t<token_issue_count>``, so an older token is expired.
+    :ivar token_expiry_after: When set, the first issued token stops
+        being accepted after this many authorized ``/v2`` requests; a
+        later token is accepted normally.
+    :ivar reject_all_tokens: When set, every token is rejected, so a
+        pull can never succeed.
+    """
 
     host: str = ""
     manifests: dict[str, tuple[str, bytes]] = field(default_factory=dict)
     blobs: dict[str, bytes] = field(default_factory=dict)
     blob_requests: int = 0
     manifest_requests: int = 0
+    token_issue_count: int = 0
+    accepted_v2_requests: int = 0
+    token_expiry_after: int | None = None
+    expired_token: str | None = None
+    reject_all_tokens: bool = False
 
 
 class _Handler(BaseHTTPRequestHandler):
@@ -74,10 +86,27 @@ class _Handler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def _authorized(self) -> bool:
-        if self.headers.get("Authorization") == f"Bearer {TOKEN}":
-            return True
-        self._challenge()
-        return False
+        server = self.server
+        assert isinstance(server, _TestServer)
+        fake = server.fake
+        token = f"t{fake.token_issue_count}"
+        if (
+            fake.reject_all_tokens
+            or self.headers.get("Authorization") != f"Bearer {token}"
+        ):
+            self._challenge()
+            return False
+        if (
+            fake.token_expiry_after is not None
+            and fake.accepted_v2_requests >= fake.token_expiry_after
+            and fake.expired_token is None
+        ):
+            fake.expired_token = token
+        if token == fake.expired_token:
+            self._challenge()
+            return False
+        fake.accepted_v2_requests += 1
+        return True
 
     def do_GET(self) -> None:
         server = self.server
@@ -85,7 +114,11 @@ class _Handler(BaseHTTPRequestHandler):
         fake = server.fake
         path = urllib.parse.urlsplit(self.path).path
         if path == "/token":
-            self._serve("application/json", json.dumps({"token": TOKEN}).encode())
+            fake.token_issue_count += 1
+            self._serve(
+                "application/json",
+                json.dumps({"token": f"t{fake.token_issue_count}"}).encode(),
+            )
             return
         if self.path.startswith("/v2/") and "/manifests/" in self.path:
             if not self._authorized():
@@ -309,6 +342,113 @@ def test_pull_verifies_manifest_digest(registry: FakeRegistry, tmp_path: Path) -
         json.dumps(fake_manifest).encode(),
     )
     with pytest.raises(OciError, match="Digest mismatch"):
+        _client(registry).pull(BlobCache(tmp_path), platform="linux/amd64")
+
+
+def test_resolve_rejects_document_that_does_not_match_pinned_digest(
+    registry: FakeRegistry, tmp_path: Path
+) -> None:
+    image = _add_index_image(registry)
+    wrong = "sha256:" + "cd" * 32
+    # Serve the real manifest under the wrong digest so the fetch
+    # succeeds and the digest check must catch it.
+    registry.manifests[wrong] = registry.manifests[image.manifests["amd64"]]
+    client = RegistryClient(
+        parse_reference(f"{registry.host}/test/app@{wrong}"),
+        scheme="http",
+        timeout=5.0,
+    )
+    with pytest.raises(OciError, match=f"Digest mismatch for {wrong}"):
+        client.resolve("linux/amd64")
+
+
+def test_pull_refreshes_expired_token(registry: FakeRegistry, tmp_path: Path) -> None:
+    image = _add_index_image(registry)
+    # The first token is accepted for two /v2 requests only; the layer
+    # download then gets a 401 and the client must fetch a new token.
+    registry.token_expiry_after = 2
+    pulled = _client(registry).pull(BlobCache(tmp_path), platform="linux/amd64")
+    assert pulled.manifest_digest == image.manifests["amd64"]
+    assert registry.token_issue_count == 2
+
+
+def test_pull_fails_when_refreshed_token_is_also_rejected(
+    registry: FakeRegistry, tmp_path: Path
+) -> None:
+    _add_index_image(registry)
+    registry.reject_all_tokens = True
+    with pytest.raises(OciError, match="was denied"):
+        _client(registry).pull(BlobCache(tmp_path), platform="linux/amd64")
+    # Exactly one refresh after the first token, then the client stops.
+    assert registry.token_issue_count == 2
+
+
+def test_pull_reports_malformed_manifest_entries(
+    registry: FakeRegistry, tmp_path: Path
+) -> None:
+    config_bytes = json.dumps({"architecture": "amd64", "os": "linux"}).encode()
+    config_digest = _sha256(config_bytes)
+    registry.blobs[config_digest] = config_bytes
+
+    def manifest(
+        config: dict[str, Any], layers: list[dict[str, Any]]
+    ) -> dict[str, Any]:
+        return {
+            "schemaVersion": 2,
+            "mediaType": MANIFEST_MEDIA_TYPE,
+            "config": config,
+            "layers": layers,
+        }
+
+    good_config = {
+        "mediaType": CONFIG_MEDIA_TYPE,
+        "digest": config_digest,
+        "size": len(config_bytes),
+    }
+    registry.manifests["badindex"] = (
+        INDEX_MEDIA_TYPE,
+        json.dumps(
+            {
+                "schemaVersion": 2,
+                "mediaType": INDEX_MEDIA_TYPE,
+                "manifests": [
+                    {
+                        "mediaType": MANIFEST_MEDIA_TYPE,
+                        "platform": {"os": "linux", "architecture": "amd64"},
+                    }
+                ],
+            }
+        ).encode(),
+    )
+    registry.manifests["badconfig"] = (
+        MANIFEST_MEDIA_TYPE,
+        json.dumps(
+            manifest(
+                {"mediaType": CONFIG_MEDIA_TYPE, "digest": 123, "size": 3},
+                [{"mediaType": LAYER_MEDIA_TYPE, "digest": _sha256(b"x"), "size": 1}],
+            )
+        ).encode(),
+    )
+    registry.manifests["badlayer"] = (
+        MANIFEST_MEDIA_TYPE,
+        json.dumps(
+            manifest(
+                good_config,
+                [{"digest": _sha256(b"x"), "size": 1}],
+            )
+        ).encode(),
+    )
+    for tag in ("badindex", "badconfig", "badlayer"):
+        with pytest.raises(OciError, match="Unexpected manifest"):
+            _client(registry, tag=tag).pull(BlobCache(tmp_path), platform="linux/amd64")
+
+
+def test_pull_reports_missing_blob(registry: FakeRegistry, tmp_path: Path) -> None:
+    image = _add_index_image(registry)
+    del registry.blobs[image.layers["amd64"]]
+    with pytest.raises(
+        OciError, match=f"Blob {image.layers['amd64']} of .* was not found"
+    ):
         _client(registry).pull(BlobCache(tmp_path), platform="linux/amd64")
 
 

@@ -147,16 +147,22 @@ class RegistryClient:
         """
         url = f"{self._base}/manifests/{self._reference.reference}"
         raw = self._read(url, accept=INDEX_MEDIA_TYPES + MANIFEST_MEDIA_TYPES)
+        if self._reference.digest is not None:
+            self._check_digest(raw, self._reference.digest)
         doc = self._parse_json(raw)
         if isinstance(doc.get("manifests"), list):
             os_name, _, arch = platform.partition("/")
             for entry in doc["manifests"]:
+                if not isinstance(entry, dict):
+                    raise OciError(f"Unexpected manifest for {self._reference}.")
+                entry_digest = self._require_str(entry, "digest")
+                self._require_str(entry, "mediaType")
                 entry_platform = entry.get("platform", {})
                 if (
                     entry_platform.get("os") == os_name
                     and entry_platform.get("architecture") == arch
                 ):
-                    return self._fetch_manifest(entry["digest"])
+                    return self._fetch_manifest(entry_digest)
             raise OciError(f"Image {self._reference} has no variant for {platform}.")
         return f"sha256:{hashlib.sha256(raw).hexdigest()}", doc
 
@@ -182,15 +188,22 @@ class RegistryClient:
         layer_entries = manifest.get("layers")
         if not isinstance(config_info, dict) or not isinstance(layer_entries, list):
             raise OciError(f"Unexpected manifest for {self._reference}.")
+        config_digest = self._require_str(config_info, "digest")
+        self._require_str(config_info, "mediaType")
+        validated_layers: list[tuple[str, str]] = []
         for layer in layer_entries:
-            if _ZSTD_MARKER in str(layer.get("mediaType", "")):
+            if not isinstance(layer, dict):
+                raise OciError(f"Unexpected manifest for {self._reference}.")
+            digest = self._require_str(layer, "digest")
+            media_type = self._require_str(layer, "mediaType")
+            if _ZSTD_MARKER in media_type:
                 raise OciError(
                     f"Image {self._reference} uses zstd-compressed layers, "
                     "which are not supported."
                 )
-        layer_digests = tuple(str(layer["digest"]) for layer in layer_entries)
-        layer_media_types = tuple(str(layer["mediaType"]) for layer in layer_entries)
-        config_digest = str(config_info["digest"])
+            validated_layers.append((digest, media_type))
+        layer_digests = tuple(digest for digest, _ in validated_layers)
+        layer_media_types = tuple(media for _, media in validated_layers)
         self._fetch_blob(cache, config_digest)
         config = self._read_json(cache.path(config_digest), "config")
         for digest in layer_digests:
@@ -208,50 +221,96 @@ class RegistryClient:
     def _fetch_manifest(self, digest: str) -> tuple[str, dict[str, Any]]:
         url = f"{self._base}/manifests/{digest}"
         raw = self._read(url, accept=MANIFEST_MEDIA_TYPES)
+        self._check_digest(raw, digest)
+        return digest, self._parse_json(raw)
+
+    def _check_digest(self, raw: bytes, digest: str) -> None:
+        """Check raw bytes against a ``sha256:`` digest.
+
+        :param raw: Document bytes to check.
+        :param digest: Digest the bytes must have.
+        :raises OciError: When the digest does not match.
+        """
         if f"sha256:{hashlib.sha256(raw).hexdigest()}" != digest:
             raise OciError(f"Digest mismatch for {digest}")
-        return digest, self._parse_json(raw)
+
+    def _require_str(self, document: dict[str, Any], key: str) -> str:
+        """Read one manifest field that must be a non-empty string.
+
+        :param document: Manifest, index entry, config, or layer entry.
+        :param key: Field name, for example ``digest``.
+        :returns: The field value.
+        :raises OciError: When the field is missing, not a string, or
+            empty.
+        """
+        value = document.get(key)
+        if not isinstance(value, str) or not value:
+            raise OciError(f"Unexpected manifest for {self._reference}.")
+        return value
 
     def _fetch_blob(self, cache: BlobCache, digest: str) -> None:
         if cache.has(digest):
             logger.debug("Blob %s is already in the cache", digest)
             return
         url = f"{self._base}/blobs/{digest}"
-        with self._open(url) as response:
+        with self._open(url, blob=digest) as response:
             cache.add_stream(digest, response)
 
     def _read(self, url: str, accept: tuple[str, ...]) -> bytes:
         with self._open(url, accept=accept) as response:
             return response.read()
 
-    def _open(self, url: str, accept: tuple[str, ...] = ()) -> Any:
-        """Open ``url`` and handle the bearer-token challenge once.
+    def _open(
+        self, url: str, accept: tuple[str, ...] = (), *, blob: str | None = None
+    ) -> Any:
+        """Open ``url`` and handle bearer-token challenges.
+
+        A 401 without a token fetches a token from the challenge realm
+        and repeats the request. A 401 with a token fetches a new token
+        once (registries expire tokens) and repeats the request. A 403
+        is never retried.
 
         :param url: URL to open.
         :param accept: Media types for the ``Accept`` header.
+        :param blob: Digest of the blob when the URL is a blob request;
+            it names the blob in the 404 message.
         :returns: A binary response object; the caller closes it.
         :raises OciError: On HTTP errors, a denied access, or network
             failures; the message names the image reference or registry.
         """
-        for _ in range(2):
+        refreshed = False
+        for attempt in range(3):
             request = urllib.request.Request(url)
             if accept:
                 request.add_header("Accept", ", ".join(accept))
+            had_token = self._token is not None
             if self._token:
                 request.add_header("Authorization", f"Bearer {self._token}")
             try:
                 return self._opener.open(request, timeout=self._timeout)
             except urllib.error.HTTPError as error:
                 if error.code == 404:
+                    if blob is not None:
+                        raise OciError(
+                            f"Blob {blob} of {self._reference} "
+                            "was not found in the registry."
+                        ) from error
                     raise OciError(
                         f"Image {self._reference} was not found in the registry."
                     ) from error
-                if error.code in (401, 403):
-                    if self._token:
+                if error.code == 403:
+                    raise OciError(
+                        f"Access to {self._reference} was denied. "
+                        "Only public images are supported."
+                    ) from error
+                if error.code == 401:
+                    if attempt >= 2 or (had_token and refreshed):
                         raise OciError(
                             f"Access to {self._reference} was denied. "
                             "Only public images are supported."
                         ) from error
+                    if had_token:
+                        refreshed = True
                     self._authenticate(error.headers.get("WWW-Authenticate", ""))
                     continue
                 raise OciError(
