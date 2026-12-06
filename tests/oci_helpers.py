@@ -44,6 +44,10 @@ class FakeRegistry:
         later token is accepted normally.
     :ivar reject_all_tokens: When set, every token is rejected, so a
         pull can never succeed.
+    :ivar reject_with_403: When set, an authorized request gets 403
+        instead of the content.
+    :ivar truncated: Digests of blobs that the server announces larger
+        than it sends, then closes the connection.
     """
 
     host: str = ""
@@ -56,6 +60,7 @@ class FakeRegistry:
     token_expiry_after: int | None = None
     expired_token: str | None = None
     reject_all_tokens: bool = False
+    reject_with_403: bool = False
     truncated: set[str] = field(default_factory=set)
 
 
@@ -86,6 +91,14 @@ class _Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def _forbidden(self) -> None:
+        body = b'{"errors": [{"code": "DENIED"}]}'
+        self.send_response(403)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
     def _authorized(self) -> bool:
         server = self.server
         assert isinstance(server, _TestServer)
@@ -96,6 +109,9 @@ class _Handler(BaseHTTPRequestHandler):
             or self.headers.get("Authorization") != f"Bearer {token}"
         ):
             self._challenge()
+            return False
+        if fake.reject_with_403:
+            self._forbidden()
             return False
         if (
             fake.token_expiry_after is not None

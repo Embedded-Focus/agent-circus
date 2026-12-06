@@ -240,6 +240,44 @@ def test_pull_reports_truncated_blob_download(
         make_client(oci_registry).pull(BlobCache(tmp_path), platform="linux/amd64")
 
 
+def test_pull_does_not_retry_a_forbidden_request(
+    oci_registry: FakeRegistry, tmp_path: Path
+) -> None:
+    add_index_image(oci_registry)
+    oci_registry.reject_with_403 = True
+    with pytest.raises(OciError, match="was denied"):
+        make_client(oci_registry).pull(BlobCache(tmp_path), platform="linux/amd64")
+    # One token fetch for the initial 401, and no retry after the 403.
+    assert oci_registry.token_issue_count == 1
+
+
+def test_resolve_accepts_a_matching_pinned_digest(
+    oci_registry: FakeRegistry, tmp_path: Path
+) -> None:
+    image = add_index_image(oci_registry)
+    digest = image.manifests["amd64"]
+    client = RegistryClient(
+        parse_reference(f"{oci_registry.host}/test/app@{digest}"),
+        scheme="http",
+        timeout=5.0,
+    )
+    resolved_digest, _ = client.resolve("linux/amd64")
+    assert resolved_digest == digest
+
+
+def test_pull_error_message_does_not_leak_the_token(
+    oci_registry: FakeRegistry, tmp_path: Path
+) -> None:
+    add_index_image(oci_registry)
+    oci_registry.reject_all_tokens = True
+    with pytest.raises(OciError) as excinfo:
+        make_client(oci_registry).pull(BlobCache(tmp_path), platform="linux/amd64")
+    message = str(excinfo.value)
+    assert "Bearer" not in message
+    assert "t1" not in message
+    assert "t2" not in message
+
+
 def test_redirect_drops_authorization_for_other_host() -> None:
     handler = _NoAuthOnCrossHostRedirect()
     request = urllib.request.Request(
