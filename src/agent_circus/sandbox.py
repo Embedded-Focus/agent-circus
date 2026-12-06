@@ -750,6 +750,22 @@ class SandboxInfo:
     raw: dict[str, Any] = field(default_factory=dict)
 
 
+def sandbox_image(sandbox: SandboxInfo) -> str | None:
+    """Return the image reference that msb reports for a sandbox.
+
+    msb list entries carry the sandbox's image as a top-level string
+    field. Older or unexpected entries may miss it; a missing or empty
+    value means "unknown", not "no image".
+
+    :param sandbox: Parsed ``msb list`` entry.
+    :returns: The image reference, or ``None`` when msb reports none.
+    """
+    value = sandbox.raw.get("image")
+    if isinstance(value, str) and value:
+        return value
+    return None
+
+
 def parse_timestamp(value: Any) -> float | None:
     """Convert an msb timestamp field to epoch seconds.
 

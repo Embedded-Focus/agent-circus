@@ -97,7 +97,16 @@ MSB_MOVED_KEYS: dict[str, str] = {
     "env": "[env]",
 }
 
-DEFAULT_IMAGE_TAG = "docker.io/library/msb-agents:26"
+#: Repository of the agent sandbox image. The default tag appends a
+#: short Dockerfile hash, so a changed Dockerfile changes the tag.
+DEFAULT_IMAGE_REPOSITORY = "docker.io/library/msb-agents"
+#: Prefix of the derived tag part. ``26`` is the Node.js major version of
+#: the base image (``node:26-slim``).
+DEFAULT_IMAGE_TAG_PREFIX = "26"
+#: Fixed tag of agent-circus 2.0.0. Sandboxes created by that release use
+#: this tag; agent-circus treats it as an outdated agent image after a
+#: build with a derived tag.
+LEGACY_IMAGE_TAG = "docker.io/library/msb-agents:26"
 DEFAULT_MEMORY = "4G"
 DEFAULT_INIT = "auto"
 """Default ``--init`` value: msb detects s6-overlay's ``/init``."""
@@ -268,14 +277,18 @@ AGENT_SKILL_DIR_MOUNTS: tuple[tuple[str, str], ...] = (
 class ImageConfig:
     """Image build/import settings (``[image]``).
 
-    :ivar tag: Full image reference to build and import.
+    :ivar tag: Full image reference to build and import. ``None`` (the
+        default, and no ``tag`` key in the config) means "derive the tag
+        from the Dockerfile": the tag then contains a short hash of the
+        Dockerfile, so a changed Dockerfile gets a new tag. A set tag is
+        used verbatim and never changed or removed.
     :ivar dockerfile: Dockerfile path relative to the workspace; ``None``
         selects the bundled template.
     :ivar platform: Target platform (e.g. ``linux/amd64``); ``None`` lets
         the host builder pick the native architecture.
     """
 
-    tag: str = DEFAULT_IMAGE_TAG
+    tag: str | None = None
     dockerfile: str | None = None
     platform: str | None = None
 
@@ -1227,8 +1240,8 @@ def _parse_image(raw: Any) -> ImageConfig:
     if not isinstance(raw, dict):
         raise ConfigurationError("image must be a table")
     _reject_unknown_keys(raw, "image", ("tag", "dockerfile", "platform"))
-    tag = raw.get("tag", DEFAULT_IMAGE_TAG)
-    if not isinstance(tag, str) or not tag:
+    tag = raw.get("tag")
+    if tag is not None and (not isinstance(tag, str) or not tag):
         raise ConfigurationError("image.tag must be a non-empty string")
     dockerfile = raw.get("dockerfile")
     if dockerfile is not None and not isinstance(dockerfile, str):

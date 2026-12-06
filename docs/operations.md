@@ -193,10 +193,12 @@ scripts can rely on it.
 | `msb.binary` | That an msb binary was found (configured, bundled, or on `PATH`). |
 | `msb.version` | That the msb binary reports a version. Drift from the `microsandbox` package warns. |
 | `msb.storage` | That msb can read its sandbox storage. Known permission problems fail. |
+| `msb.image` | That the current image tag is in the msb image cache. A missing image warns. The summary shows the tag. |
 | `ports.forwarded` | That configured host ports are free. Ports held by this workspace's own running sandbox do not warn. |
 | `ports.proxy` | That the central proxy port answers like the agent-circus proxy. Another listener or no listener warns. |
 | `sandbox.exists` | That the workspace sandbox exists. A missing sandbox warns. |
 | `sandbox.state` | The lifecycle state of the sandbox. A stopped or failed sandbox warns. |
+| `sandbox.image` | That the sandbox uses the current image. An older image warns. |
 | `sandbox.ports` | That the sandbox's published ports match the configuration. Drift warns. |
 | `sandbox.disks` | That the sandbox's disks match the configuration. Drift warns. |
 | `sandbox.mounts` | That the sandbox has the configured mounts: the git worktree mirror, agent config directories, and skill directories. Missing mounts warn. |
@@ -208,7 +210,7 @@ scripts can rely on it.
 | `sandbox.daemons` | The s6 state of the configured daemons. A stopped daemon warns, a crash-limited daemon fails. |
 | `sandbox.router` | That the router runs in the sandbox, when the configuration exposes routes. |
 
-Static drift checks (ports, disks, mounts) also run for a stopped sandbox.
+Static drift checks (ports, disks, mounts, sandbox.image) also run for a stopped sandbox.
 Runtime probes (`sandbox.exec`, `sandbox.init`, `sandbox.docker`,
 `sandbox.ssh_agent`, `sandbox.daemons`, `sandbox.router`) only run in a
 running sandbox, and skip otherwise. Doctor never starts, stops, or
@@ -262,8 +264,9 @@ in its "Building ..." line. Then it fails, because your account cannot use
 the Docker daemon:
 
 ``` shell
-sudo docker build -f <Dockerfile> --target agents -t docker.io/library/msb-agents:26 .
-sudo docker save -o msb-agents.tar docker.io/library/msb-agents:26
+TAG="$(agent-circus build --print-tag)"
+sudo docker build -f <Dockerfile> --target agents -t "$TAG" .
+sudo docker save -o msb-agents.tar "$TAG"
 sudo chown "$USER" msb-agents.tar
 agent-circus import msb-agents.tar
 ```

@@ -28,6 +28,7 @@ from agent_circus.gitconfig import (
     GIT_GUEST_SIGNING_KEY,
 )
 from agent_circus.gitworktree import GIT_WRAPPER_GUEST_PATH
+from agent_circus.images import bundled_dockerfile_path, derive_image_tag
 from agent_circus.msb import KvmProblem
 from agent_circus.ssh_agent import agent_link_path
 from agent_circus.volumes import format_capacity
@@ -244,6 +245,137 @@ def test_up_errors_when_image_missing_without_build(tmp_path, fake_msb):
     assert "agent-circus build" in result.output
 
 
+def test_up_reuses_running_sandbox_when_current_image_is_missing(tmp_path, fake_msb):
+    name = sandbox_name_for_workspace(tmp_path)
+    fake_msb["list_output"] = json.dumps(
+        [
+            {
+                "name": name,
+                "status": "Running",
+                "image": "docker.io/library/msb-agents:26",
+            }
+        ]
+    )
+    fake_msb["inspect_rc"] = 1
+    result = runner.invoke(app, ["up", "--workspace", str(tmp_path)])
+    assert result.exit_code == 0
+    assert fake_msb["host_calls"] == []
+    assert not [c for c in fake_msb["calls"] if c[0] in ("run", "start", "load")]
+
+
+def _write_unreadable_dockerfile_config(tmp_path: Path) -> None:
+    """Write a config whose [image] dockerfile does not exist.
+
+    :param tmp_path: Workspace directory that receives the config.
+    """
+    config_dir = tmp_path / ".agent-circus"
+    config_dir.mkdir()
+    (config_dir / "config.toml").write_bytes(
+        b'[image]\ndockerfile = "missing/Dockerfile"\n'
+    )
+
+
+def test_up_reuses_running_sandbox_when_dockerfile_is_unreadable(tmp_path, fake_msb):
+    name = sandbox_name_for_workspace(tmp_path)
+    _write_unreadable_dockerfile_config(tmp_path)
+    fake_msb["list_output"] = json.dumps([{"name": name, "status": "Running"}])
+    result = runner.invoke(app, ["up", "--workspace", str(tmp_path)])
+    assert result.exit_code == 0
+    assert not [c for c in fake_msb["calls"] if c[0] in ("run", "start", "load")]
+
+
+def test_up_fails_for_new_sandbox_when_dockerfile_is_unreadable(tmp_path, fake_msb):
+    _write_unreadable_dockerfile_config(tmp_path)
+    fake_msb["list_output"] = json.dumps([])
+    result = runner.invoke(app, ["up", "--workspace", str(tmp_path)])
+    assert result.exit_code == 1
+    assert "Error: Cannot read the Dockerfile" in result.output
+    assert not [c for c in fake_msb["calls"] if c[0] == "run"]
+
+
+def test_exec_reuses_running_sandbox_when_dockerfile_is_unreadable(tmp_path, fake_msb):
+    name = sandbox_name_for_workspace(tmp_path)
+    _write_unreadable_dockerfile_config(tmp_path)
+    fake_msb["list_output"] = json.dumps([{"name": name, "status": "Running"}])
+    result = runner.invoke(app, ["exec", "--workspace", str(tmp_path), "--", "true"])
+    assert result.exit_code == 0
+
+
+def warning_messages(records: list[logging.LogRecord]) -> list[str]:
+    """Return the messages of WARNING-level records as strings.
+
+    :param records: Records collected by :func:`capture_cli_debug_records`.
+    :returns: Message texts of the records logged at WARNING level.
+    """
+    return [
+        record.getMessage() for record in records if record.levelno == logging.WARNING
+    ]
+
+
+def test_up_warns_when_sandbox_uses_another_image(tmp_path, fake_msb):
+    name = sandbox_name_for_workspace(tmp_path)
+    fake_msb["list_output"] = json.dumps(
+        [
+            {
+                "name": name,
+                "status": "Running",
+                "image": "docker.io/library/msb-agents:26",
+            }
+        ]
+    )
+    with capture_cli_debug_records() as records:
+        result = runner.invoke(app, ["up", "--workspace", str(tmp_path)])
+    assert result.exit_code == 0
+    warnings = "\n".join(warning_messages(records))
+    assert "uses image docker.io/library/msb-agents:26" in warnings
+    assert "agent-circus rm -f && agent-circus up --build" in warnings
+
+
+def test_up_does_not_warn_when_sandbox_uses_current_image(tmp_path, fake_msb):
+    name = sandbox_name_for_workspace(tmp_path)
+    fake_msb["list_output"] = json.dumps(
+        [
+            {
+                "name": name,
+                "status": "Running",
+                "image": derive_image_tag(bundled_dockerfile_path()),
+            }
+        ]
+    )
+    with capture_cli_debug_records() as records:
+        result = runner.invoke(app, ["up", "--workspace", str(tmp_path)])
+    assert result.exit_code == 0
+    assert not any("uses image" in m for m in warning_messages(records))
+
+
+def test_up_does_not_warn_when_msb_reports_no_image(tmp_path, fake_msb):
+    name = sandbox_name_for_workspace(tmp_path)
+    fake_msb["list_output"] = json.dumps([{"name": name, "status": "Running"}])
+    with capture_cli_debug_records() as records:
+        result = runner.invoke(app, ["up", "--workspace", str(tmp_path)])
+    assert result.exit_code == 0
+    assert not any("uses image" in m for m in warning_messages(records))
+
+
+def test_start_warns_when_sandbox_uses_another_image(tmp_path, fake_msb):
+    name = sandbox_name_for_workspace(tmp_path)
+    fake_msb["list_output"] = json.dumps(
+        [
+            {
+                "name": name,
+                "status": "Stopped",
+                "image": "docker.io/library/msb-agents:26",
+            }
+        ]
+    )
+    with capture_cli_debug_records() as records:
+        result = runner.invoke(app, ["start", "--workspace", str(tmp_path)])
+    assert result.exit_code == 0
+    warnings = "\n".join(warning_messages(records))
+    assert "uses image docker.io/library/msb-agents:26" in warnings
+    assert "agent-circus rm -f && agent-circus up --build" in warnings
+
+
 def test_up_stops_before_boot_without_kvm_access(tmp_path, fake_msb, monkeypatch):
     monkeypatch.setattr(cli_module, "kvm_access_problem", kvm_group_problem)
     result = runner.invoke(app, ["up", "--workspace", str(tmp_path)])
@@ -348,7 +480,7 @@ def test_up_boots_fresh_sandbox_with_documented_workflow(tmp_path, fake_msb):
         "CIRCUS_DOCKERD_SHUTDOWN_TIMEOUT=20",
     ]
     assert "--detach" in args
-    assert args[-1] == "docker.io/library/msb-agents:26"
+    assert args[-1] == derive_image_tag(bundled_dockerfile_path())
     assert any("dockerd is ready" in message for message in debug_messages(records))
 
 

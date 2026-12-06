@@ -134,7 +134,7 @@ it into the msb image cache. This takes a few minutes, for example about
 about 2 seconds. When the sandbox runs, `up` ends with this line:
 
 ``` console
-[INFO] Booting sandbox agents-demo from docker.io/library/msb-agents:26...
+[INFO] Booting sandbox agents-demo from docker.io/library/msb-agents:26-3f9a1c2b7d4e...
 ✓ Project demo is running. Start an agent with: agent-circus exec
 ```
 

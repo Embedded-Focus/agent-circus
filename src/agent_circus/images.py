@@ -1,14 +1,26 @@
-"""Pure argv builders for image build (host) and import (msb).
+"""Pure helpers for the agent sandbox image: tag derivation and argv builders.
 
 Images are built on the host with podman (preferred) or docker, saved as a
-docker-archive tar, and imported into msb with ``msb load``.
+docker-archive tar, and imported into msb with ``msb load``. The default
+image tag is derived from the Dockerfile content, so a changed Dockerfile
+changes the tag and the next build really builds.
 """
 
 from __future__ import annotations
 
+import hashlib
+import json
+import re
 from pathlib import Path
 
+from .config import (
+    DEFAULT_IMAGE_REPOSITORY,
+    DEFAULT_IMAGE_TAG_PREFIX,
+    LEGACY_IMAGE_TAG,
+    ImageConfig,
+)
 from .engines import BUILD_ENGINES
+from .exceptions import ConfigurationError
 
 DEFAULT_BUILD_TARGET = "agents"
 DEFAULT_SAVE_FORMAT = "docker-archive"
@@ -26,6 +38,87 @@ DEFAULT_ENGINE = "podman"
 #: before "1".
 IMAGE_API_LABEL = "io.agent-circus.image-api"
 IMAGE_API_VERSION = "1"
+
+#: Number of leading hex characters of the Dockerfile SHA-256 used in a
+#: derived tag (collision-safe for images a user creates in practice).
+IMAGE_TAG_HASH_LENGTH = 12
+
+
+def derive_image_tag(dockerfile: Path) -> str:
+    """Derive the default image tag from a Dockerfile's content.
+
+    The tag is ``<repository>:<prefix>-<hash>``, where ``<hash>`` are the
+    first :data:`IMAGE_TAG_HASH_LENGTH` hex characters of the SHA-256 of
+    the Dockerfile bytes. A changed Dockerfile therefore produces a new
+    tag, which makes the next build rebuild instead of reusing the cached
+    old image.
+
+    :param dockerfile: Dockerfile whose bytes are hashed.
+    :returns: The full derived image reference.
+    :raises ConfigurationError: If the Dockerfile cannot be read.
+    """
+    try:
+        digest = hashlib.sha256(dockerfile.read_bytes()).hexdigest()
+    except OSError as e:
+        raise ConfigurationError(f"Cannot read the Dockerfile {dockerfile}: {e}") from e
+    return (
+        f"{DEFAULT_IMAGE_REPOSITORY}:{DEFAULT_IMAGE_TAG_PREFIX}-"
+        f"{digest[:IMAGE_TAG_HASH_LENGTH]}"
+    )
+
+
+def image_dockerfile_path(
+    image: ImageConfig, workspace: Path, dockerfile: Path | None = None
+) -> Path:
+    """Return the Dockerfile that a build uses.
+
+    Precedence: the *dockerfile* argument (``build --dockerfile``, used
+    as given, relative to the current directory), then the configured
+    ``[image] dockerfile`` (resolved against *workspace*, so the config
+    is independent of the CLI's working directory), then the bundled
+    template.
+
+    :param image: Resolved ``[image]`` configuration.
+    :param workspace: Workspace directory; base for a relative configured
+        Dockerfile path.
+    :param dockerfile: Optional Dockerfile path from the command line.
+    :returns: Path of the Dockerfile to build.
+    """
+    if dockerfile is not None:
+        return Path(dockerfile)
+    if image.dockerfile is not None:
+        return workspace / image.dockerfile
+    return bundled_dockerfile_path()
+
+
+def resolve_image_tag(
+    image: ImageConfig,
+    workspace: Path,
+    *,
+    tag: str | None = None,
+    dockerfile: Path | None = None,
+) -> str:
+    """Return the image tag that build and boot commands use.
+
+    Precedence: the *tag* argument (``build --tag``), then the configured
+    ``[image] tag``, then the tag derived from the Dockerfile (see
+    :func:`derive_image_tag`).
+
+    :param image: Resolved ``[image]`` configuration.
+    :param workspace: Workspace directory; base for a relative configured
+        Dockerfile path (see :func:`image_dockerfile_path`).
+    :param tag: Optional tag from the command line.
+    :param dockerfile: Optional Dockerfile path from the command line;
+        used only for the derived tag.
+    :returns: The full image reference.
+    :raises ConfigurationError: If the Dockerfile for a derived tag
+        cannot be read.
+    """
+    if tag is not None:
+        return tag
+    if image.tag is not None:
+        return image.tag
+    return derive_image_tag(image_dockerfile_path(image, workspace, dockerfile))
 
 
 def bundled_dockerfile_path() -> Path:
@@ -127,3 +220,73 @@ def build_image_list_args() -> list[str]:
     :returns: Argv list producing machine-readable output.
     """
     return ["image", "list", "--format", "json"]
+
+
+def build_image_remove_args(reference: str) -> list[str]:
+    """Build argv for removing one cached image.
+
+    Never sends ``-f``: msb then refuses to remove an image that a
+    sandbox (also a stopped one) still uses, which agent-circus treats
+    as "keep" instead of forcing.
+
+    :param reference: Full image reference to remove.
+    :returns: Argv list for :class:`agent_circus.msb.MsbInvoker`.
+    """
+    return ["image", "remove", reference]
+
+
+def parse_image_list_output(output: str) -> list[str]:
+    """Parse ``msb image list --format json`` output.
+
+    Entries without a non-empty string ``reference`` field are skipped,
+    so a schema change cannot crash the caller.
+
+    :param output: Raw stdout of ``msb image list --format json``.
+    :returns: The ``reference`` values in document order.
+    :raises ConfigurationError: If the output is not valid JSON or not a
+        JSON array.
+    """
+    try:
+        document = json.loads(output)
+    except json.JSONDecodeError as e:
+        raise ConfigurationError(f"Cannot parse msb image list output: {e}") from e
+    if not isinstance(document, list):
+        raise ConfigurationError("msb image list output is not a JSON array")
+    references: list[str] = []
+    for entry in document:
+        if isinstance(entry, dict):
+            reference = entry.get("reference")
+            if isinstance(reference, str) and reference:
+                references.append(reference)
+    return references
+
+
+#: Derived agent tag grammar used to detect outdated images after a
+#: build (see :func:`outdated_agent_images`).
+_DERIVED_AGENT_TAG_PATTERN = re.compile(
+    rf"{re.escape(DEFAULT_IMAGE_REPOSITORY)}:{DEFAULT_IMAGE_TAG_PREFIX}-"
+    rf"[0-9a-f]{{{IMAGE_TAG_HASH_LENGTH}}}"
+)
+
+
+def outdated_agent_images(references: list[str], current: str) -> list[str]:
+    """Select agent images that are outdated relative to *current*.
+
+    An outdated image is the legacy agent-circus 2.0.0 tag, or a derived
+    agent tag (``<repository>:<prefix>-<hash>``), except *current*.
+    Foreign images (for example a user's custom tag) are never returned.
+
+    :param references: Image references from ``msb image list``.
+    :param current: The image tag agent-circus would use now.
+    :returns: Outdated references in input order, without duplicates.
+    """
+    outdated: list[str] = []
+    for reference in references:
+        if reference == current:
+            continue
+        is_agent_tag = reference == LEGACY_IMAGE_TAG or bool(
+            _DERIVED_AGENT_TAG_PATTERN.fullmatch(reference)
+        )
+        if is_agent_tag and reference not in outdated:
+            outdated.append(reference)
+    return outdated
