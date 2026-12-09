@@ -20,9 +20,9 @@ COPY --from=ghcr.io/astral-sh/uv:0.13.13@sha256:b22461f453ec935bce4a4c3f81f6a0b1
 # dockerd 27.x embeds containerd, so the containerd binary itself is not
 # needed (upstream excludes it from dind too). The dind helper script and the
 # alpine-oriented entrypoint are removed again right below.
-COPY --from=docker.io/library/docker:29.10.1-dind@sha256:788c403e819858c41171119a6fa32ac79431d3ea5b50596a9712a5a7db5a1679 \
+COPY --from=docker.io/library/docker:29.10.1-dind@sha256:637dfe00c0d4978768f4037864ecf8cb35f7a7ca6125f588fda21846f324141f \
     /usr/local/bin/ /usr/local/bin/
-COPY --from=docker.io/library/docker:29.10.1-dind@sha256:788c403e819858c41171119a6fa32ac79431d3ea5b50596a9712a5a7db5a1679 \
+COPY --from=docker.io/library/docker:29.10.1-dind@sha256:637dfe00c0d4978768f4037864ecf8cb35f7a7ca6125f588fda21846f324141f \
     /usr/local/libexec/docker/cli-plugins/ /usr/local/libexec/docker/cli-plugins/
 
 # Runtime dependencies for dockerd (mirrors the upstream dind image's dep
