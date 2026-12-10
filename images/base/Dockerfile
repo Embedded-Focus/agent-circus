@@ -42,6 +42,7 @@ RUN apt-get update \
         bubblewrap \
         busybox-static \
         ca-certificates \
+        curl \
         fd-find \
         git \
         htop \
