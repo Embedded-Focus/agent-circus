@@ -124,7 +124,7 @@ def write_composite_archive(
     out: Path,
     base: PulledImage,
     cache: BlobCache,
-    extra_layers: Sequence[Path],
+    extra_layers: Sequence[Path | KnownLayer],
     *,
     tag: str,
     labels: Mapping[str, str],
@@ -143,7 +143,12 @@ def write_composite_archive(
     :param base: The pulled base image; its layer blobs must be in
         ``cache``.
     :param cache: Blob cache that holds the base layer blobs.
-    :param extra_layers: Layer files to append, in order.
+    :param extra_layers: Layer files to append, in order. A
+        :class:`KnownLayer` is written under its digest and its
+        ``digest`` is used as the diff_id without hashing; that is only
+        right for an uncompressed layer, where the file digest is the
+        diff_id. A plain ``Path`` is hashed with
+        :func:`layer_diff_id`.
     :param tag: Repository tag for the composite image.
     :param labels: Labels to set on the composite image.
     :param created: Creation timestamp as an RFC 3339 string.
@@ -154,8 +159,14 @@ def write_composite_archive(
     :raises ValueError: When ``extra_layers`` and ``history_comments``
         have different lengths.
     """
-    extra = [Path(path) for path in extra_layers]
-    diff_ids = [layer_diff_id(path) for path in extra]
+    extra = [
+        Path(path) if not isinstance(path, KnownLayer) else path
+        for path in extra_layers
+    ]
+    diff_ids = [
+        layer.digest if isinstance(layer, KnownLayer) else layer_diff_id(layer)
+        for layer in extra
+    ]
     config = compose_config(
         base.config,
         diff_ids,

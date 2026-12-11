@@ -118,17 +118,21 @@ def patched_cli(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
         lambda workspace: (cli_module.load_config(workspace), FakeInvoker([])),
     )
     monkeypatch.setattr(cli_module, "ensure_stored_base", fake_ensure_stored_base)
-    monkeypatch.setattr(cli_module, "ensure_base_loaded", fake_ensure_base_loaded)
-    monkeypatch.setattr(cli_module, "run_harness_installer", fake_run_harness_installer)
+    import agent_circus.harness_installer as installer_module
 
-    original_compute = cli_module.compute_layer_key
+    monkeypatch.setattr(installer_module, "ensure_base_loaded", fake_ensure_base_loaded)
+    monkeypatch.setattr(
+        installer_module, "run_harness_installer", fake_run_harness_installer
+    )
+
+    original_compute = installer_module.compute_layer_key
 
     def fake_compute_layer_key(*args: Any, **kwargs: Any):
         if state["key_error"] is not None:
             raise state["key_error"]
         return original_compute(*args, **kwargs)
 
-    monkeypatch.setattr(cli_module, "compute_layer_key", fake_compute_layer_key)
+    monkeypatch.setattr(installer_module, "compute_layer_key", fake_compute_layer_key)
     return calls, state
 
 

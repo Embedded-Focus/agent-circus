@@ -23,7 +23,7 @@ import typer
 
 from . import __version__
 from . import doctor as doctor_module
-from .base_image import StoredBase, ensure_base_loaded, ensure_stored_base, stored_base
+from .base_image import StoredBase, ensure_stored_base, stored_base
 from .config import (
     ADDITIONAL_DIRS_GUEST_BASE,
     DEFAULT_PORT_HOST,
@@ -136,10 +136,7 @@ from .harness import (
     resolve_agent_skill_mounts,
     select_harnesses,
 )
-from .harness_installer import (
-    LayerJob,
-    run_harness_installer,
-)
+from .harness_installer import install_layers
 from .harness_scaffold import create_harness_definition
 from .hooks import (
     EXIT_RUNNER_FAILED,
@@ -175,7 +172,7 @@ from .images import (
     parse_image_list_output,
     resolve_image_tag,
 )
-from .layers import LayerCache, compute_layer_key, harness_statuses, layer_cache_dir
+from .layers import LayerCache, harness_statuses, layer_cache_dir
 from .logs import (
     GUEST_LOG_SOURCES,
     KERNEL_SOURCE,
@@ -1648,80 +1645,43 @@ def harness_install(
             f"Pulled base image {config.image.base} (image-api {base.image_api})."
         )
     selected_by_name = {selected.name: selected for selected in harnesses.harnesses}
-    for name in wanted:
-        selected = selected_by_name[name]
-        if not selected.definition.supports_image_api(base.image_api):
-            typer.echo(
-                f"Error: harness {name} needs base image-api "
-                f"{selected.definition.image_api} or newer in the same major, "
-                f"but the base has {base.image_api}.",
-                err=True,
-            )
-            raise typer.Exit(code=1)
+    wanted_harnesses = [selected_by_name[name] for name in wanted]
     cache = LayerCache(layer_cache_dir())
-    jobs: list[LayerJob] = []
-    for name in wanted:
-        selected = selected_by_name[name]
-        try:
-            key = compute_layer_key(
-                selected.definition.path,
-                name,
-                selected.versions,
-                base.image_api.major,
-                base.arch,
-            )
-        except HarnessError as e:
-            typer.echo(f"Error: {e}", err=True)
-            raise typer.Exit(code=1) from e
-        if not refresh and cache.get(key) is not None:
-            typer.echo(f"{name}: cached ({key[:12]})")
-            continue
-        jobs.append(LayerJob(harness=selected, key=key))
-    if not jobs:
-        return
     try:
-        base_tag = ensure_base_loaded(
-            invoker, base, BlobCache(default_blob_cache_dir()), image_tar_dir(None)
-        )
-    except AgentCircusError as e:
-        typer.echo(f"Error: {e}", err=True)
-        raise typer.Exit(code=1) from e
-
-    def on_start(job: LayerJob) -> None:
-        typer.echo(f"{job.harness.name}: installing ...")
-
-    def on_done(record: Any) -> None:
-        typer.echo(
-            f"{record.harness}: installed in {record.seconds:.0f} s, "
-            f"{record.size / (1024 * 1024):.1f} MiB ({record.key[:12]})"
-        )
-
-    try:
-        run_harness_installer(
+        install_layers(
             invoker,
             config,
-            base_tag,
-            base.arch,
-            base.image_api.major,
-            jobs,
+            wanted_harnesses,
+            base,
             cache,
-            on_start=on_start,
-            on_done=on_done,
+            BlobCache(default_blob_cache_dir()),
+            refresh=refresh,
+            progress=typer.echo,
         )
     except HarnessInstallError as e:
-        typer.echo(f"Error: {e}", err=True)
-        if e.log_path is not None:
-            typer.echo(f"Log: {e.log_path}", err=True)
-            try:
-                lines = e.log_path.read_text(errors="replace").splitlines()
-            except OSError as read_error:
-                logger.debug(
-                    "Cannot read the install log %s: %s", e.log_path, read_error
-                )
-            else:
-                for line in lines[-40:]:
-                    typer.echo(line, err=True)
+        _print_install_failure(e)
         raise typer.Exit(code=1) from e
+    except (HarnessError, OciError, MsbCommandError) as e:
+        typer.echo(f"Error: {e}", err=True)
+        raise typer.Exit(code=1) from e
+
+
+def _print_install_failure(error: HarnessInstallError) -> None:
+    """Print the message of a failed harness install and its log tail.
+
+    :param error: The failed install.
+    """
+    typer.echo(f"Error: {error}", err=True)
+    if error.log_path is None:
+        return
+    typer.echo(f"Log: {error.log_path}", err=True)
+    try:
+        lines = error.log_path.read_text(errors="replace").splitlines()
+    except OSError as read_error:
+        logger.debug("Cannot read the install log %s: %s", error.log_path, read_error)
+        return
+    for line in lines[-40:]:
+        typer.echo(line, err=True)
 
 
 @harness_app.command("new")

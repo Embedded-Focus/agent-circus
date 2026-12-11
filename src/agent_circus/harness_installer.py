@@ -12,9 +12,11 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from agent_circus.base_image import StoredBase, ensure_base_loaded
 from agent_circus.config import INIT_NONE, AgentCircusConfig
 from agent_circus.exceptions import (
     AgentCircusError,
+    HarnessError,
     HarnessInstallError,
     MsbCommandError,
 )
@@ -22,6 +24,7 @@ from agent_circus.exec_ import build_exec_args
 from agent_circus.harness import HarnessDefinition, SelectedHarness
 from agent_circus.layers import LayerCache, LayerRecord, compute_layer_key
 from agent_circus.msb import MsbInvoker
+from agent_circus.oci.blobs import BlobCache
 from agent_circus.sandbox import (
     build_list_args,
     build_remove_args,
@@ -29,6 +32,7 @@ from agent_circus.sandbox import (
     parse_sandbox_list_output,
 )
 from agent_circus.skills_installer import InstallerError, installer_lock
+from agent_circus.utils import image_tar_dir
 
 logger = logging.getLogger(__name__)
 
@@ -446,3 +450,94 @@ def _install_failed(
         f"Installing harness {job.harness.name} failed: {reason}.{detail}",
         log_path=log_path,
     )
+
+
+def install_layers(
+    invoker: MsbInvoker,
+    config: AgentCircusConfig,
+    harnesses: Sequence[SelectedHarness],
+    base: StoredBase,
+    cache: LayerCache,
+    blob_cache: BlobCache,
+    *,
+    refresh: bool = False,
+    tar_dir: Path | None = None,
+    progress: Callable[[str], None] | None = None,
+    environ: Mapping[str, str] | None = None,
+) -> dict[str, LayerRecord]:
+    """Install the layers of the given harnesses when they are missing.
+
+    The shared layer step of ``harness install`` and the composite
+    preparation: compute each layer key, keep a cached layer unless
+    *refresh* is set, load the base into msb when anything is missing,
+    and run the installer for the missing layers.
+
+    :param invoker: Invoker bound to the resolved msb binary.
+    :param config: Resolved agent-circus configuration.
+    :param harnesses: Harnesses to install, in any order.
+    :param base: The stored base image.
+    :param cache: The layer cache.
+    :param blob_cache: Blob cache that holds the base blobs.
+    :param refresh: Build the layers again, also when they are cached.
+    :param tar_dir: Directory for the temporary base archive; ``None``
+        uses the environment-based default.
+    :param progress: Called with finished progress lines.
+    :param environ: Environment mapping for the lock path lookup;
+        defaults to :data:`os.environ`.
+    :returns: The layer record of every given harness, keyed by name, in
+        name order (cached and newly installed).
+    :raises HarnessError: When a harness does not support the base
+        image-api or a key cannot be computed.
+    :raises HarnessInstallError: When an install fails.
+    :raises OciError: When the base cannot be loaded.
+    :raises MsbCommandError: When an msb call fails.
+    """
+
+    def report(line: str) -> None:
+        if progress is not None:
+            progress(line)
+
+    for selected in harnesses:
+        if not selected.definition.supports_image_api(base.image_api):
+            raise HarnessError(
+                f"harness {selected.name} needs base image-api "
+                f"{selected.definition.image_api} or newer in the same major, "
+                f"but the base has {base.image_api}."
+            )
+    jobs: list[LayerJob] = []
+    records: dict[str, LayerRecord] = {}
+    for selected in sorted(harnesses, key=lambda entry: entry.name):
+        key = compute_layer_key(
+            selected.definition.path,
+            selected.name,
+            selected.versions,
+            base.image_api.major,
+            base.arch,
+        )
+        if not refresh:
+            record = cache.get(key)
+            if record is not None:
+                records[selected.name] = record
+                report(f"{selected.name}: cached ({key[:12]})")
+                continue
+        jobs.append(LayerJob(harness=selected, key=key))
+    if jobs:
+        base_tag = ensure_base_loaded(invoker, base, blob_cache, image_tar_dir(tar_dir))
+        installed = run_harness_installer(
+            invoker,
+            config,
+            base_tag,
+            base.arch,
+            base.image_api.major,
+            jobs,
+            cache,
+            on_start=lambda job: report(f"{job.harness.name}: installing ..."),
+            on_done=lambda record: report(
+                f"{record.harness}: installed in {record.seconds:.0f} s, "
+                f"{record.size / (1024 * 1024):.1f} MiB ({record.key[:12]})"
+            ),
+            environ=environ,
+        )
+        for record in installed:
+            records[record.harness] = record
+    return {name: records[name] for name in sorted(records)}
