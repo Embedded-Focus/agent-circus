@@ -27,7 +27,9 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from agent_circus.config import AgentCircusConfig
 from agent_circus.exceptions import HarnessError, HarnessInstallError
+from agent_circus.harness import HarnessSource
 from agent_circus.oci.compose import layer_diff_id
 
 logger = logging.getLogger(__name__)
@@ -415,3 +417,108 @@ class LayerCache:
         incoming_versions.unlink(missing_ok=True)
         logger.debug("Accepted layer %s of harness %s into the cache", key, harness)
         return record
+
+
+@dataclass(frozen=True)
+class HarnessStatus:
+    """The install state of one harness for ``harness list``.
+
+    :ivar name: Harness name.
+    :ivar source: Location of the definition, or ``None`` when the
+        definition does not load.
+    :ivar enabled: Whether the harness is in ``harnesses.enabled``.
+    :ivar versions: Effective versions; empty when the definition does
+        not load.
+    :ivar key: Layer key, or ``None`` when unknown (no stored base, or
+        a broken definition).
+    :ivar record: The cached layer, or ``None`` when it is not cached.
+    :ivar error: Definition load or key error, else ``None``.
+    """
+
+    name: str
+    source: HarnessSource | None
+    enabled: bool
+    versions: dict[str, str]
+    key: str | None
+    record: LayerRecord | None
+    error: str | None
+
+
+def harness_statuses(
+    config: AgentCircusConfig,
+    workspace: Path,
+    cache: LayerCache,
+    base: tuple[int, str] | None,
+    environ: Mapping[str, str] | None = None,
+) -> list[HarnessStatus]:
+    """Collect the install state of every known harness.
+
+    The rows cover all definitions in the three locations plus every
+    enabled name. A broken definition does not fail the run: its row
+    carries the error instead. This function never uses the network and
+    never runs msb.
+
+    :param config: Resolved agent-circus configuration.
+    :param workspace: Workspace directory.
+    :param cache: The layer cache.
+    :param base: ``(image_api_major, arch)`` of the stored base, or
+        ``None`` when no base is stored; keys are only computed when the
+        base is known.
+    :param environ: Environment mapping for the config lookup.
+    :returns: One status per harness, sorted by name.
+    """
+    from agent_circus.harness import available_harness_names, find_harness
+
+    names = set(available_harness_names(workspace, environ))
+    names.update(config.harnesses.enabled)
+    statuses: list[HarnessStatus] = []
+    for name in sorted(names):
+        try:
+            definition = find_harness(name, workspace, environ)
+        except HarnessError as error:
+            statuses.append(
+                HarnessStatus(
+                    name=name,
+                    source=None,
+                    enabled=name in config.harnesses.enabled,
+                    versions={},
+                    key=None,
+                    record=None,
+                    error=str(error),
+                )
+            )
+            continue
+        versions = dict(definition.versions)
+        pins = config.harnesses.pins.get(name, {})
+        error: str | None = None
+        for pin_key in pins:
+            if pin_key not in versions:
+                error = (
+                    f"harnesses.{name}.versions.{pin_key} is not a version key "
+                    f"of {name}"
+                )
+        versions.update(pins)
+        key: str | None = None
+        record: LayerRecord | None = None
+        if base is not None and error is None:
+            image_api_major, arch = base
+            try:
+                key = compute_layer_key(
+                    definition.path, name, versions, image_api_major, arch
+                )
+                record = cache.get(key)
+            except HarnessError as key_error:
+                error = str(key_error)
+                key = None
+        statuses.append(
+            HarnessStatus(
+                name=name,
+                source=definition.source,
+                enabled=name in config.harnesses.enabled,
+                versions=versions,
+                key=key,
+                record=record,
+                error=error,
+            )
+        )
+    return statuses

@@ -17,12 +17,13 @@ import webbrowser
 from collections.abc import Callable, Mapping
 from dataclasses import replace
 from pathlib import Path
-from typing import Annotated, NoReturn
+from typing import Annotated, Any, NoReturn
 
 import typer
 
 from . import __version__
 from . import doctor as doctor_module
+from .base_image import StoredBase, ensure_base_loaded, ensure_stored_base, stored_base
 from .config import (
     ADDITIONAL_DIRS_GUEST_BASE,
     DEFAULT_PORT_HOST,
@@ -87,7 +88,9 @@ from .exceptions import (
     BuildEngineError,
     ConfigurationError,
     HarnessError,
+    HarnessInstallError,
     MsbCommandError,
+    OciError,
 )
 from .exec_ import (
     S6_PID1_COMM,
@@ -131,6 +134,10 @@ from .harness import (
     resolve_agent_skill_mounts,
     select_harnesses,
 )
+from .harness_installer import (
+    LayerJob,
+    run_harness_installer,
+)
 from .hooks import (
     EXIT_RUNNER_FAILED,
     EXIT_TIMEOUT,
@@ -165,6 +172,7 @@ from .images import (
     parse_image_list_output,
     resolve_image_tag,
 )
+from .layers import LayerCache, compute_layer_key, harness_statuses, layer_cache_dir
 from .logs import (
     GUEST_LOG_SOURCES,
     KERNEL_SOURCE,
@@ -185,6 +193,8 @@ from .msb import (
     probe_version,
     resolve_msb_binary,
 )
+from .oci.blobs import BlobCache, default_blob_cache_dir
+from .oci.state import default_state_path
 from .project_init import write_project_config
 from .projects import (
     ProjectIdentity,
@@ -271,6 +281,12 @@ hook_app = typer.Typer(
     no_args_is_help=True,
 )
 app.add_typer(hook_app, name="hook")
+
+harness_app = typer.Typer(
+    help="Install, list, and create harness definitions and layers.",
+    no_args_is_help=True,
+)
+app.add_typer(harness_app, name="harness")
 
 logger = logging.getLogger(__name__)
 
@@ -1552,6 +1568,190 @@ def _check_dockerd(invoker: MsbInvoker, config: AgentCircusConfig, name: str) ->
         logger.debug("dockerd is ready in the guest.")
     else:
         logger.debug("%s", _dockerd_warning(name, last_error))
+
+
+def _harness_workspace_option() -> Any:
+    return typer.Option(
+        "--workspace",
+        "-w",
+        help="Workspace directory path.",
+        exists=True,
+        file_okay=False,
+        resolve_path=True,
+    )
+
+
+def _layer_column(status: Any) -> str:
+    """Build the LAYER cell of ``harness list`` for one harness status."""
+    if status.error is not None and status.key is None:
+        return f"error: {status.error}"
+    if status.key is None:
+        return "unknown"
+    key12 = status.key[:12]
+    if status.record is None:
+        return "missing"
+    installed = status.record.installed_versions
+    if installed != status.versions:
+        drift = " ".join(f"{k}={v}" for k, v in sorted(installed.items()))
+        return f"cached {key12} ({drift})"
+    return f"cached {key12}"
+
+
+@harness_app.command("install")
+def harness_install(
+    names: Annotated[
+        list[str] | None,
+        typer.Argument(help="Harness names to install; default: all enabled."),
+    ] = None,
+    refresh: Annotated[
+        bool,
+        typer.Option(
+            "--refresh",
+            help="Build the layers again, also when they are cached.",
+        ),
+    ] = False,
+    workspace: Annotated[Path, _harness_workspace_option()] = Path("."),
+) -> None:
+    """Install the harness layers now (skips layers that are cached)."""
+    config, invoker = _resolve_invoker(workspace)
+    harnesses = _select_harnesses_or_exit(config, workspace)
+    if names:
+        unknown = [name for name in names if not harnesses.is_selected(name)]
+        if unknown:
+            for name in unknown:
+                typer.echo(
+                    f"Error: harness {name} is not enabled. Add it to "
+                    "harnesses.enabled.",
+                    err=True,
+                )
+            raise typer.Exit(code=1)
+        wanted = list(names)
+    else:
+        wanted = list(harnesses.names)
+        if not wanted:
+            typer.echo("No harness is enabled.")
+            return
+    try:
+        base = ensure_stored_base(
+            config.image.base,
+            BlobCache(default_blob_cache_dir()),
+            default_state_path(),
+        )
+    except OciError as e:
+        typer.echo(f"Error: {e}", err=True)
+        raise typer.Exit(code=1) from e
+    if base.pulled:
+        typer.echo(
+            f"Pulled base image {config.image.base} (image-api {base.image_api})."
+        )
+    selected_by_name = {selected.name: selected for selected in harnesses.harnesses}
+    for name in wanted:
+        selected = selected_by_name[name]
+        if not selected.definition.supports_image_api(base.image_api):
+            typer.echo(
+                f"Error: harness {name} needs base image-api "
+                f"{selected.definition.image_api} or newer in the same major, "
+                f"but the base has {base.image_api}.",
+                err=True,
+            )
+            raise typer.Exit(code=1)
+    cache = LayerCache(layer_cache_dir())
+    jobs: list[LayerJob] = []
+    for name in wanted:
+        selected = selected_by_name[name]
+        key = compute_layer_key(
+            selected.definition.path,
+            name,
+            selected.versions,
+            base.image_api.major,
+            base.arch,
+        )
+        if not refresh and cache.get(key) is not None:
+            typer.echo(f"{name}: cached ({key[:12]})")
+            continue
+        jobs.append(LayerJob(harness=selected, key=key))
+    if not jobs:
+        return
+    base_tag = ensure_base_loaded(
+        invoker, base, BlobCache(default_blob_cache_dir()), image_tar_dir(None)
+    )
+
+    def on_start(job: LayerJob) -> None:
+        typer.echo(f"{job.harness.name}: installing ...")
+
+    def on_done(record: Any) -> None:
+        typer.echo(
+            f"{record.harness}: installed in {record.seconds:.0f} s, "
+            f"{record.size / (1024 * 1024):.1f} MiB ({record.key[:12]})"
+        )
+
+    try:
+        run_harness_installer(
+            invoker,
+            config,
+            base_tag,
+            base.arch,
+            base.image_api.major,
+            jobs,
+            cache,
+            on_start=on_start,
+            on_done=on_done,
+        )
+    except HarnessInstallError as e:
+        typer.echo(f"Error: {e}", err=True)
+        if e.log_path is not None:
+            typer.echo(f"Log: {e.log_path}", err=True)
+            try:
+                lines = e.log_path.read_text(errors="replace").splitlines()
+            except OSError as read_error:
+                logger.debug(
+                    "Cannot read the install log %s: %s", e.log_path, read_error
+                )
+            else:
+                for line in lines[-40:]:
+                    typer.echo(line, err=True)
+        raise typer.Exit(code=1) from e
+
+
+@harness_app.command("list")
+def harness_list(
+    workspace: Annotated[Path, _harness_workspace_option()] = Path("."),
+) -> None:
+    """List the known harnesses with their source and layer state."""
+    try:
+        config = load_config(workspace)
+    except AgentCircusError as e:
+        typer.echo(f"Error: {e}", err=True)
+        raise typer.Exit(code=1) from e
+    base: StoredBase | None
+    try:
+        base = stored_base(
+            config.image.base,
+            BlobCache(default_blob_cache_dir()),
+            default_state_path(),
+        )
+    except OciError:
+        base = None
+    cache = LayerCache(layer_cache_dir())
+    key_base = None if base is None else (base.image_api.major, base.arch)
+    statuses = harness_statuses(config, workspace, cache, key_base)
+    rows = [["NAME", "SOURCE", "ENABLED", "VERSIONS", "LAYER"]]
+    for status in statuses:
+        source = status.source.value if status.source is not None else "-"
+        enabled = "yes" if status.enabled else "no"
+        versions = (
+            " ".join(f"{k}={v}" for k, v in sorted(status.versions.items()))
+            if status.versions
+            else "-"
+        )
+        rows.append([status.name, source, enabled, versions, _layer_column(status)])
+    typer.echo(_format_columns(rows))
+    try:
+        select_harnesses(config.harnesses, workspace)
+    except HarnessError as e:
+        typer.echo(f"Warning: the harness selection is invalid: {e}")
+    if base is None:
+        typer.echo("No base image is stored yet. Run agent-circus harness install.")
 
 
 @app.command()

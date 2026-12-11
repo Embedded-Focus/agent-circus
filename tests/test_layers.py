@@ -287,3 +287,125 @@ def test_reset_work_dirs_empties_incoming_and_staging(
     assert cache.staging_dir.is_dir()
     assert list(cache.incoming_dir.iterdir()) == []
     assert list(cache.staging_dir.iterdir()) == []
+
+
+# --- Harness status (7a) --------------------------------------------------------
+
+
+def _statuses_environ(tmp_path: Path) -> dict[str, str]:
+    return {"HOME": str(tmp_path / "home"), "XDG_CONFIG_HOME": str(tmp_path / "config")}
+
+
+def test_harness_statuses_lists_all_with_layer_state(tmp_path: Path) -> None:
+    from agent_circus.config import parse_config
+    from agent_circus.layers import harness_statuses
+
+    config = parse_config({})
+    cache = LayerCache(tmp_path / "layers")
+    statuses = harness_statuses(
+        config, tmp_path / "ws", cache, None, _statuses_environ(tmp_path)
+    )
+    names = [status.name for status in statuses]
+    assert names == sorted(names)
+    assert {"claude-code", "codex", "opencode", "pi"} <= set(names)
+    pi = next(status for status in statuses if status.name == "pi")
+    assert pi.source is not None
+    assert pi.enabled is True
+    assert pi.versions == {"pi": "1.9.0", "pi-acp": "0.0.36"}
+    assert pi.key is None
+    assert pi.record is None
+    assert pi.error is None
+
+
+def test_harness_statuses_computes_key_and_record(tmp_path: Path) -> None:
+    from agent_circus.config import parse_config
+    from agent_circus.layers import harness_statuses
+
+    config = parse_config({})
+    cache = LayerCache(tmp_path / "layers")
+    statuses = harness_statuses(
+        config, tmp_path / "ws", cache, (1, "amd64"), _statuses_environ(tmp_path)
+    )
+    pi = next(status for status in statuses if status.name == "pi")
+    assert pi.key is not None
+    assert pi.record is None
+    # Cache the layer; the status then shows the record.
+    cache.reset_work_dirs()
+    key = pi.key
+    cache.incoming_dir.mkdir(parents=True, exist_ok=True)
+    _small_tar(cache.incoming_dir / f"{key}.tar")
+    (cache.incoming_dir / f"{key}.versions.json").write_text(
+        json.dumps({"pi": "1.9.0", "pi-acp": "0.0.36"})
+    )
+    record = cache.accept(
+        key, "pi", {"pi": "1.9.0", "pi-acp": "0.0.36"}, 1, "amd64", seconds=1.0
+    )
+    statuses = harness_statuses(
+        config, tmp_path / "ws", cache, (1, "amd64"), _statuses_environ(tmp_path)
+    )
+    pi = next(status for status in statuses if status.name == "pi")
+    assert pi.record == record
+
+
+def test_harness_statuses_reports_broken_definition(tmp_path: Path) -> None:
+    from agent_circus.config import parse_config
+    from agent_circus.layers import harness_statuses
+
+    config = parse_config({})
+    broken = tmp_path / "config" / "agent-circus" / "harnesses" / "broken"
+    broken.mkdir(parents=True)
+    (broken / "harness.toml").write_bytes(b"name = ")
+    cache = LayerCache(tmp_path / "layers")
+    statuses = harness_statuses(
+        config, tmp_path / "ws", cache, None, _statuses_environ(tmp_path)
+    )
+    broken_status = next(status for status in statuses if status.name == "broken")
+    assert broken_status.source is None
+    assert broken_status.enabled is False
+    assert broken_status.versions == {}
+    assert broken_status.error is not None
+    assert "harness.toml" in broken_status.error
+
+
+def test_harness_statuses_names_enabled_harness_without_definition(
+    tmp_path: Path,
+) -> None:
+    from agent_circus.config import parse_config
+    from agent_circus.layers import harness_statuses
+
+    config = parse_config({"harnesses": {"enabled": ["nope"]}})
+    cache = LayerCache(tmp_path / "layers")
+    statuses = harness_statuses(
+        config, tmp_path / "ws", cache, None, _statuses_environ(tmp_path)
+    )
+    nope = next(status for status in statuses if status.name == "nope")
+    assert nope.enabled is True
+    assert nope.error is not None
+
+
+def test_harness_statuses_reports_unknown_pin_key(tmp_path: Path) -> None:
+    from agent_circus.config import parse_config
+    from agent_circus.layers import harness_statuses
+
+    config = parse_config({"harnesses": {"pi": {"versions": {"nope-key": "1.0"}}}})
+    cache = LayerCache(tmp_path / "layers")
+    statuses = harness_statuses(
+        config, tmp_path / "ws", cache, (1, "amd64"), _statuses_environ(tmp_path)
+    )
+    pi = next(status for status in statuses if status.name == "pi")
+    assert pi.error is not None
+    assert "nope-key" in pi.error
+
+
+def test_harness_statuses_applies_pin_to_versions(tmp_path: Path) -> None:
+    from agent_circus.config import parse_config
+    from agent_circus.layers import harness_statuses
+
+    config = parse_config({"harnesses": {"pi": {"versions": {"pi": "1.9.1"}}}})
+    cache = LayerCache(tmp_path / "layers")
+    statuses = harness_statuses(
+        config, tmp_path / "ws", cache, (1, "amd64"), _statuses_environ(tmp_path)
+    )
+    pi = next(status for status in statuses if status.name == "pi")
+    assert pi.versions == {"pi": "1.9.1", "pi-acp": "0.0.36"}
+    assert pi.error is None
