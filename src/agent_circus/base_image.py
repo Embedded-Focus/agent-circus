@@ -68,19 +68,6 @@ class StoredBase:
         return f"{BASE_TAG_REPOSITORY}:{hex12}"
 
 
-def _format_image_api(version: ImageApiVersion) -> str:
-    """Return the RFC-style text of an image-api version.
-
-    :param version: Parsed version.
-    :returns: ``"<major>.<minor>.<patch>"`` plus ``-<prerelease>`` when
-        the version has a pre-release suffix.
-    """
-    text = f"{version.major}.{version.minor}.{version.patch}"
-    if version.prerelease:
-        text += f"-{version.prerelease}"
-    return text
-
-
 def stored_base(
     reference: str,
     cache: BlobCache,
@@ -178,7 +165,7 @@ def ensure_stored_base(
             reference=reference,
             manifest_digest=image.manifest_digest,
             platform=platform,
-            image_api=_format_image_api(version),
+            image_api=str(version),
             pulled_at=now().strftime("%Y-%m-%dT%H:%M:%SZ"),
         ),
     )

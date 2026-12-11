@@ -46,6 +46,13 @@ class ImageApiVersion:
     patch: int
     prerelease: str | None = None
 
+    def __str__(self) -> str:
+        """Return the version as plain text, for example ``1.0.0-rc.1``."""
+        text = f"{self.major}.{self.minor}.{self.patch}"
+        if self.prerelease:
+            text += f"-{self.prerelease}"
+        return text
+
 
 def parse_image_api(text: str) -> ImageApiVersion:
     """Parse an image-api version string.

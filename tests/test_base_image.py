@@ -256,7 +256,11 @@ def test_ensure_stored_base_rejects_other_major(
     _fake_registry_with_label(oci_registry, "2.0.0")
     reference = f"{oci_registry.host}/test/app:1"
     cache = BlobCache(tmp_path / "blobs")
-    with pytest.raises(OciError, match=r"needs 1\.x"):
+    with pytest.raises(
+        OciError,
+        match=r"has image-api 2\.0\.0, but this agent-circus needs 1\.x, at "
+        r"least 1\.0\.0",
+    ):
         ensure_stored_base(
             reference,
             cache,
