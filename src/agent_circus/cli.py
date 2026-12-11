@@ -1543,8 +1543,8 @@ def _dockerd_warning(name: str, last_error: str) -> str:
 def _check_dockerd(invoker: MsbInvoker, config: AgentCircusConfig, name: str) -> None:
     """Probe dockerd readiness or explain why docker is unavailable.
 
-    When the sandbox has no usable docker storage backend (no docker disk
-    and no flat root), dockerd is never started by the image's s6 services
+    When the sandbox has no usable docker storage backend (no docker
+    disk), dockerd is never started by the image's s6 services
     and ``docker`` commands in the guest fail with a socket error. That
     state
     is reported at debug level — including for already-running
@@ -1560,9 +1560,9 @@ def _check_dockerd(invoker: MsbInvoker, config: AgentCircusConfig, name: str) ->
         logger.debug(
             "docker is not enabled for sandbox %s: the guest has no usable "
             "docker storage backend, so docker commands will fail. Enable "
-            'it with docker_disk = "10G" (or root_disk = "flat:32G") under '
-            "[msb.sandbox] in .agent-circus/config.toml, then recreate the "
-            "sandbox: agent-circus rm -f && agent-circus up.",
+            'it with docker_disk = "10G" under [msb.sandbox] in '
+            ".agent-circus/config.toml, then recreate the sandbox: "
+            "agent-circus rm -f && agent-circus up.",
             name,
         )
         return
