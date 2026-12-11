@@ -48,6 +48,9 @@ class FakeRegistry:
         instead of the content.
     :ivar truncated: Digests of blobs that the server announces larger
         than it sends, then closes the connection.
+    :ivar bad_length: Digests of blobs that the server announces with
+        the invalid ``Content-Length`` ``abc``, then closes the
+        connection.
     """
 
     host: str = ""
@@ -62,6 +65,7 @@ class FakeRegistry:
     reject_all_tokens: bool = False
     reject_with_403: bool = False
     truncated: set[str] = field(default_factory=set)
+    bad_length: set[str] = field(default_factory=set)
 
 
 class _Handler(BaseHTTPRequestHandler):
@@ -157,6 +161,16 @@ class _Handler(BaseHTTPRequestHandler):
             if blob is None:
                 self.send_response(404)
                 self.end_headers()
+                return
+            if digest in fake.bad_length:
+                # Announce a Content-Length that is not a number, then
+                # break off.
+                self.send_response(200)
+                self.send_header("Content-Type", "application/octet-stream")
+                self.send_header("Content-Length", "abc")
+                self.end_headers()
+                self.wfile.write(blob)
+                self.close_connection = True
                 return
             if digest in fake.truncated:
                 # Announce more bytes than sent, then break off.
