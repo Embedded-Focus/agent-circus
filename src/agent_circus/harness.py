@@ -207,7 +207,9 @@ def available_harness_names(
     """Return the harness names that exist in any location.
 
     Only sub-folders count. Entries with an invalid or reserved name are
-    skipped with a debug log.
+    skipped with a debug log; a dangling symlink entry is skipped too,
+    but a lookup of its name still fails in the loader (see
+    :func:`find_harness`).
 
     :param workspace: Workspace directory of the project.
     :param environ: Host environment mapping for the user config lookup.
@@ -251,7 +253,7 @@ def find_harness(
     """
     for source, folder in harness_locations(workspace, environ):
         entry = folder / name
-        if entry.exists():
+        if os.path.lexists(entry):
             return load_harness_definition(entry, source)
     available = available_harness_names(workspace, environ)
     raise HarnessError(

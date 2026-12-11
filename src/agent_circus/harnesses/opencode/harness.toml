@@ -1,4 +1,4 @@
-# OpenCode with its ACP adapter support.
+# OpenCode, which has ACP support built in.
 name = "opencode"
 description = "OpenCode agent CLI"
 image_api = "1"
