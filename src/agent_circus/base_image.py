@@ -13,9 +13,10 @@ import logging
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from enum import StrEnum
 from pathlib import Path
 
-from agent_circus.exceptions import OciError
+from agent_circus.exceptions import BaseChangeDeclined, OciError
 from agent_circus.images import build_image_inspect_args, build_load_args
 from agent_circus.msb import MsbInvoker
 from agent_circus.oci.archive import KnownLayer, write_docker_archive
@@ -35,6 +36,15 @@ from agent_circus.oci.state import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+class PullPolicy(StrEnum):
+    """When agent-circus checks the registry for a new base image."""
+
+    MISSING = "missing"
+    ALWAYS = "always"
+    NEVER = "never"
+
 
 #: Lowest image-api version of the base that agent-circus supports.
 MIN_IMAGE_API = parse_image_api("1.0.0")
@@ -130,8 +140,9 @@ def ensure_stored_base(
 ) -> StoredBase:
     """Return a usable stored base, pulling the base when needed.
 
-    The pull checks the image-api label before the state file is
-    written, so a rejected base leaves no state behind.
+    Thin wrapper around :func:`obtain_base` with the ``missing`` pull
+    policy and no major-change question; the ``harness install`` command
+    keeps using it.
 
     :param reference: Configured base image reference.
     :param cache: Blob cache that receives the base blobs.
@@ -144,9 +155,93 @@ def ensure_stored_base(
     :raises OciError: When the pull fails, the base has no image-api
         label, or its image-api is not supported.
     """
-    stored = stored_base(reference, cache, state_path, platform=platform)
-    if stored is not None:
-        return stored
+    return obtain_base(
+        reference,
+        cache,
+        state_path,
+        PullPolicy.MISSING,
+        platform=platform,
+        client_factory=client_factory,
+        now=now,
+    )
+
+
+def obtain_base(
+    reference: str,
+    cache: BlobCache,
+    state_path: Path,
+    policy: PullPolicy,
+    *,
+    platform: str | None = None,
+    client_factory: Callable[[ImageReference], RegistryClient] = RegistryClient,
+    now: Callable[[], datetime] = lambda: datetime.now(UTC),
+    confirm_major_change: Callable[[str, str], bool] | None = None,
+) -> StoredBase:
+    """Return a usable stored base, following the pull policy.
+
+    ``missing`` pulls only when no usable base is stored, ``always``
+    pulls on every call (a stored base then only re-downloads the
+    manifest), and ``never`` answers from the store alone. A pull with
+    another image-api major than the stored base is only kept after the
+    caller accepts the change; otherwise the state file stays unchanged.
+
+    :param reference: Configured base image reference.
+    :param cache: Blob cache that receives the base blobs.
+    :param state_path: Path of the base image state file.
+    :param policy: Pull policy to follow.
+    :param platform: Platform to pull; defaults to the host platform.
+    :param client_factory: Builds the registry client for the reference;
+        tests inject a client for a fake registry.
+    :param now: Time source for the ``pulled_at`` field.
+    :param confirm_major_change: Called with the old and the new image-api
+        text on a major change; it returns whether the change is
+        accepted. ``None`` accepts the change without asking.
+    :returns: The stored or freshly pulled base.
+    :raises OciError: When the pull fails, the base has no image-api
+        label, or its image-api is not supported, or the policy is
+        ``never`` and no usable base is stored.
+    :raises BaseChangeDeclined: When a major change was not accepted.
+    """
+    if policy is not PullPolicy.ALWAYS:
+        stored = stored_base(reference, cache, state_path, platform=platform)
+        if stored is not None:
+            return stored
+        if policy is PullPolicy.NEVER:
+            raise OciError(
+                f"No usable base image is stored for {reference}. Run the "
+                "command without --pull=never, or set image.pull to missing."
+            )
+    return _pull_base(
+        reference,
+        cache,
+        state_path,
+        platform=platform,
+        client_factory=client_factory,
+        now=now,
+        confirm_major_change=confirm_major_change,
+    )
+
+
+def _pull_base(
+    reference: str,
+    cache: BlobCache,
+    state_path: Path,
+    *,
+    platform: str | None,
+    client_factory: Callable[[ImageReference], RegistryClient],
+    now: Callable[[], datetime],
+    confirm_major_change: Callable[[str, str], bool] | None,
+) -> StoredBase:
+    """Pull the base, check its label, and store the state.
+
+    The label checks run before the state file is written, so a
+    rejected base leaves no state behind. A major change is only kept
+    after the caller accepts it.
+
+    :raises OciError: When the pull fails, the label is missing, or the
+        image-api is not supported.
+    :raises BaseChangeDeclined: When a major change was not accepted.
+    """
     platform = platform or host_platform()
     client = client_factory(parse_reference(reference))
     image = client.pull(cache, platform)
@@ -159,6 +254,22 @@ def ensure_stored_base(
             f"agent-circus needs {MIN_IMAGE_API.major}.x, at least "
             f"{MIN_IMAGE_API}."
         )
+    old_state = load_base_state(state_path)
+    if old_state is not None and confirm_major_change is not None:
+        try:
+            old_version = parse_image_api(old_state.image_api)
+        except OciError:
+            old_version = None
+        if (
+            old_version is not None
+            and old_version.major != version.major
+            and not confirm_major_change(str(old_version), str(version))
+        ):
+            raise BaseChangeDeclined(
+                f"The base image {reference} changes from image-api "
+                f"{old_version} to {version}, and the change was not "
+                "accepted."
+            )
     save_base_state(
         state_path,
         BaseImageState(
