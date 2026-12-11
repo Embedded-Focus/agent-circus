@@ -410,7 +410,11 @@ VERSION_VALUE_PATTERN = re.compile(r"[0-9A-Za-z][0-9A-Za-z.+_-]*")
 
 DEFAULT_INSTALLER_MEMORY = "4G"
 DEFAULT_INSTALLER_CPUS = 2
-DEFAULT_INSTALLER_ROOT_DISK = "flat:16G"
+#: A plain size keeps the managed root disk and only makes it bigger.
+#: A ``flat:`` spec cannot boot images loaded with ``msb load`` (msb
+#: then wants a pre-materialized rootfs artifact that only ``msb pull``
+#: produces), and the installer does not run docker.
+DEFAULT_INSTALLER_ROOT_DISK = "16G"
 
 
 @dataclass(frozen=True)
@@ -582,7 +586,7 @@ class HarnessInstallerConfig:
     :ivar memory: Memory of the installer sandbox, for example ``"4G"``.
     :ivar cpus: Number of CPUs of the installer sandbox.
     :ivar root_disk: Root disk of the installer sandbox, for example
-        ``"flat:16G"``.
+        ``"16G"``.
     """
 
     memory: str = DEFAULT_INSTALLER_MEMORY
