@@ -1,0 +1,24 @@
+# Codex with the codex-acp ACP adapter.
+name = "codex"
+description = "Codex with the codex-acp ACP adapter"
+image_api = "1"
+
+[install]
+file = "install.sh"
+
+# Default versions. Keep them equal to the dependencies in package.json.
+[versions]
+codex = "0.174.0"
+codex-acp = "2.13.0"
+
+[commands]
+codex = "node_modules/.bin/codex"
+codex-acp = "node_modules/.bin/codex-acp"
+
+# Read-write, so token refreshes in the auth file reach the host.
+[[config_mounts]]
+host = "~/.codex"
+guest = "/root/.codex"
+
+[check]
+command = ["codex", "--version"]

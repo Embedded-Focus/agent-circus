@@ -1,0 +1,33 @@
+# Claude Code with the claude-agent-acp ACP adapter.
+name = "claude-code"
+description = "Claude Code with the claude-agent-acp ACP adapter"
+image_api = "1"
+
+[install]
+file = "install.sh"
+
+# Default versions. Keep them equal to the dependencies in package.json.
+[versions]
+claude-code = "2.1.337"
+claude-agent-acp = "0.115.0"
+
+[commands]
+claude = "node_modules/.bin/claude"
+claude-agent-acp = "node_modules/.bin/claude-agent-acp"
+
+# A large JavaScript heap for long Claude Code sessions.
+[env]
+NODE_OPTIONS = "--max-old-space-size=4096"
+
+# Read-write, so token refreshes in .credentials.json reach the host.
+[[config_mounts]]
+host = "~/.claude"
+guest = "/root/.claude"
+
+# Copied into the guest after each boot or start; guest edits are lost.
+[[config_copies]]
+host = "~/.claude.json"
+guest = "/root/.claude.json"
+
+[check]
+command = ["claude", "--version"]

@@ -1,0 +1,7 @@
+{
+  "name": "agent-circus-harness-opencode",
+  "private": true,
+  "dependencies": {
+    "@opencode/cli": "2.4.5"
+  }
+}
