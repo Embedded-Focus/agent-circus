@@ -124,8 +124,8 @@ def build_install_script(harness: SelectedHarness, key: str, arch: str) -> str:
         lines.extend(
             (
                 (
-                    f'[ -e "$p/{target}" ] || {{ echo "command {link}: {quoted_target} '
-                    'does not exist" >>"$log"; exit 12; }'
+                    f'[ -e {quoted_target} ] || {{ echo "command {link}: '
+                    f'{quoted_target} does not exist" >>"$log"; exit 12; }}'
                 ),
                 f"if [ -e {quoted_link} ] || [ -L {quoted_link} ]; then",
                 (

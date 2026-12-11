@@ -84,6 +84,8 @@ def patched_cli(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
         "base": _fake_base(tmp_path),
         "base_error": None,
         "installer_error": None,
+        "load_error": None,
+        "key_error": None,
     }
 
     def fake_ensure_stored_base(*args: Any, **kwargs: Any):
@@ -93,6 +95,8 @@ def patched_cli(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
 
     def fake_ensure_base_loaded(*args: Any, **kwargs: Any):
         calls["base_loaded"] += 1
+        if state["load_error"] is not None:
+            raise state["load_error"]
         return state["base"].msb_tag
 
     def fake_run_harness_installer(
@@ -116,6 +120,15 @@ def patched_cli(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setattr(cli_module, "ensure_stored_base", fake_ensure_stored_base)
     monkeypatch.setattr(cli_module, "ensure_base_loaded", fake_ensure_base_loaded)
     monkeypatch.setattr(cli_module, "run_harness_installer", fake_run_harness_installer)
+
+    original_compute = cli_module.compute_layer_key
+
+    def fake_compute_layer_key(*args: Any, **kwargs: Any):
+        if state["key_error"] is not None:
+            raise state["key_error"]
+        return original_compute(*args, **kwargs)
+
+    monkeypatch.setattr(cli_module, "compute_layer_key", fake_compute_layer_key)
     return calls, state
 
 
@@ -283,6 +296,45 @@ def test_harness_install_reports_base_error(
 
     assert result.exit_code == 1
     assert "Error: The base image has no image-api label." in result.output
+    assert calls["installer_runs"] == 0
+
+
+def test_harness_install_reports_load_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, patched_cli
+) -> None:
+    from agent_circus.exceptions import MsbCommandError
+
+    _calls, state = patched_cli
+    state["load_error"] = MsbCommandError("msb load failed", returncode=1)
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    environ = _environ(tmp_path)
+    for name, value in environ.items():
+        monkeypatch.setenv(name, value)
+
+    result = runner.invoke(app, ["harness", "install", "-w", str(workspace)])
+
+    assert result.exit_code == 1
+    assert "Error: msb load failed" in result.output
+
+
+def test_harness_install_reports_key_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, patched_cli
+) -> None:
+    from agent_circus.exceptions import HarnessError
+
+    calls, state = patched_cli
+    state["key_error"] = HarnessError("the folder holds the symbolic link install.sh")
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    environ = _environ(tmp_path)
+    for name, value in environ.items():
+        monkeypatch.setenv(name, value)
+
+    result = runner.invoke(app, ["harness", "install", "-w", str(workspace)])
+
+    assert result.exit_code == 1
+    assert "Error: the folder holds the symbolic link" in result.output
     assert calls["installer_runs"] == 0
 
 

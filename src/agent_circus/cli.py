@@ -1662,22 +1662,30 @@ def harness_install(
     jobs: list[LayerJob] = []
     for name in wanted:
         selected = selected_by_name[name]
-        key = compute_layer_key(
-            selected.definition.path,
-            name,
-            selected.versions,
-            base.image_api.major,
-            base.arch,
-        )
+        try:
+            key = compute_layer_key(
+                selected.definition.path,
+                name,
+                selected.versions,
+                base.image_api.major,
+                base.arch,
+            )
+        except HarnessError as e:
+            typer.echo(f"Error: {e}", err=True)
+            raise typer.Exit(code=1) from e
         if not refresh and cache.get(key) is not None:
             typer.echo(f"{name}: cached ({key[:12]})")
             continue
         jobs.append(LayerJob(harness=selected, key=key))
     if not jobs:
         return
-    base_tag = ensure_base_loaded(
-        invoker, base, BlobCache(default_blob_cache_dir()), image_tar_dir(None)
-    )
+    try:
+        base_tag = ensure_base_loaded(
+            invoker, base, BlobCache(default_blob_cache_dir()), image_tar_dir(None)
+        )
+    except AgentCircusError as e:
+        typer.echo(f"Error: {e}", err=True)
+        raise typer.Exit(code=1) from e
 
     def on_start(job: LayerJob) -> None:
         typer.echo(f"{job.harness.name}: installing ...")
