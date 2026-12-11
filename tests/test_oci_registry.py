@@ -19,13 +19,18 @@ from oci_helpers import (
     add_index_image,
     add_zstd_image,
     make_client,
+    sha256_hex,
 )
 
 from agent_circus.exceptions import OciError
 from agent_circus.oci import registry as registry_mod
 from agent_circus.oci.blobs import BlobCache
 from agent_circus.oci.reference import parse_reference
-from agent_circus.oci.registry import RegistryClient, _NoAuthOnCrossHostRedirect
+from agent_circus.oci.registry import (
+    RegistryClient,
+    _NoAuthOnCrossHostRedirect,
+    cached_image,
+)
 
 
 def test_pull_follows_token_challenge_and_index(
@@ -301,6 +306,70 @@ def test_resolve_hashes_pinned_manifest_once(
     resolved_digest, _ = client.resolve("linux/amd64")
     assert resolved_digest == digest
     assert hashed == [oci_registry.manifests[digest][1]]
+
+
+def test_pull_stores_manifest_in_cache(
+    oci_registry: FakeRegistry, tmp_path: Path
+) -> None:
+    add_index_image(oci_registry)
+    cache = BlobCache(tmp_path)
+    pulled = make_client(oci_registry).pull(cache, platform="linux/amd64")
+    assert cache.has(pulled.manifest_digest)
+    assert (
+        cache.path(pulled.manifest_digest).read_bytes()
+        == (oci_registry.manifests[pulled.manifest_digest][1])
+    )
+
+
+def test_pull_of_index_stores_platform_manifest(
+    oci_registry: FakeRegistry, tmp_path: Path
+) -> None:
+    image = add_index_image(oci_registry)
+    cache = BlobCache(tmp_path)
+    pulled = make_client(oci_registry).pull(cache, platform="linux/amd64")
+    # The cache holds the platform manifest, not the index.
+    index_digest = sha256_hex(oci_registry.manifests["1"][1])
+    assert pulled.manifest_digest == image.manifests["amd64"]
+    assert pulled.manifest_digest != index_digest
+    assert cache.has(pulled.manifest_digest)
+
+
+def test_cached_image_rebuilds_pulled_image(
+    oci_registry: FakeRegistry, tmp_path: Path
+) -> None:
+    add_index_image(oci_registry)
+    cache = BlobCache(tmp_path)
+    client = make_client(oci_registry)
+    pulled = client.pull(cache, platform="linux/amd64")
+    reference = parse_reference(f"{oci_registry.host}/test/app:1")
+    # Stop the server: cached_image must not use the network.
+    oci_registry.host = "stopped:0"
+    rebuilt = cached_image(cache, reference, pulled.manifest_digest, "linux/amd64")
+    assert rebuilt == pulled
+
+
+def test_cached_image_returns_none_when_layer_missing(
+    oci_registry: FakeRegistry, tmp_path: Path
+) -> None:
+    image = add_index_image(oci_registry)
+    cache = BlobCache(tmp_path)
+    client = make_client(oci_registry)
+    pulled = client.pull(cache, platform="linux/amd64")
+    reference = parse_reference(f"{oci_registry.host}/test/app:1")
+    cache.path(image.layers["amd64"]).unlink()
+    assert cached_image(cache, reference, pulled.manifest_digest, "linux/amd64") is None
+
+
+def test_cached_image_returns_none_when_manifest_missing(
+    oci_registry: FakeRegistry, tmp_path: Path
+) -> None:
+    add_index_image(oci_registry)
+    cache = BlobCache(tmp_path)
+    client = make_client(oci_registry)
+    pulled = client.pull(cache, platform="linux/amd64")
+    reference = parse_reference(f"{oci_registry.host}/test/app:1")
+    cache.path(pulled.manifest_digest).unlink()
+    assert cached_image(cache, reference, pulled.manifest_digest, "linux/amd64") is None
 
 
 def test_pull_error_message_does_not_leak_the_token(

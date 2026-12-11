@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import http.client
+import io
 import json
 import logging
 import re
@@ -157,6 +158,116 @@ def _digest_of(raw: bytes) -> str:
     return f"sha256:{hashlib.sha256(raw).hexdigest()}"
 
 
+def _parse_manifest(
+    manifest: dict[str, Any], label: str
+) -> tuple[str, tuple[str, ...], tuple[str, ...]]:
+    """Extract the config digest and the layers of a platform manifest.
+
+    :param manifest: Parsed platform manifest.
+    :param label: Text for the error messages, for example the image
+        reference or the cache path.
+    :returns: ``(config digest, layer digests, layer media types)``.
+    :raises OciError: When the config entry or the layer list is
+        missing, a digest or media type is not a string, or a layer is
+        zstd-compressed.
+    """
+    config_info = manifest.get("config")
+    layer_entries = manifest.get("layers")
+    if not isinstance(config_info, dict) or not isinstance(layer_entries, list):
+        raise OciError(f"Unexpected manifest for {label}.")
+    config_digest = config_info.get("digest")
+    if not isinstance(config_digest, str) or not config_digest:
+        raise OciError(f"Unexpected manifest for {label}.")
+    if (
+        not isinstance(config_info.get("mediaType"), str)
+        or not config_info["mediaType"]
+    ):
+        raise OciError(f"Unexpected manifest for {label}.")
+    validated: list[tuple[str, str]] = []
+    for layer in layer_entries:
+        if not isinstance(layer, dict):
+            raise OciError(f"Unexpected manifest for {label}.")
+        digest = layer.get("digest")
+        media_type = layer.get("mediaType")
+        if not isinstance(digest, str) or not digest:
+            raise OciError(f"Unexpected manifest for {label}.")
+        if not isinstance(media_type, str) or not media_type:
+            raise OciError(f"Unexpected manifest for {label}.")
+        if _ZSTD_MARKER in media_type:
+            raise OciError(
+                f"Image {label} uses zstd-compressed layers, which are not supported."
+            )
+        validated.append((digest, media_type))
+    return (
+        config_digest,
+        tuple(digest for digest, _ in validated),
+        tuple(media for _, media in validated),
+    )
+
+
+def cached_image(
+    cache: BlobCache,
+    reference: ImageReference,
+    manifest_digest: str,
+    platform: str,
+) -> PulledImage | None:
+    """Rebuild a pulled image from the blob cache alone.
+
+    The cache must hold the manifest, the config, and every layer blob.
+    The function never uses the network; a missing or invalid blob makes
+    the rebuild fail with ``None`` (the cache is a cache, the caller
+    pulls again).
+
+    :param cache: Blob cache that holds the image blobs.
+    :param reference: Image reference stored in the result.
+    :param manifest_digest: Digest of the platform manifest.
+    :param platform: Platform of the manifest, for example
+        ``linux/amd64``.
+    :returns: The rebuilt image, or ``None`` when the cache cannot
+        provide the image.
+    """
+    if not cache.has(manifest_digest):
+        logger.debug("Manifest %s is not in the cache", manifest_digest)
+        return None
+    try:
+        manifest_raw = cache.path(manifest_digest).read_bytes()
+        manifest = json.loads(manifest_raw)
+        if not isinstance(manifest, dict):
+            raise OciError(
+                f"Manifest {manifest_digest} in the cache is not a JSON object"
+            )
+        config_digest, layer_digests, layer_media_types = _parse_manifest(
+            manifest, str(reference)
+        )
+    except (json.JSONDecodeError, OciError) as error:
+        logger.debug(
+            "Manifest %s in the cache is not valid: %s", manifest_digest, error
+        )
+        return None
+    if not cache.has(config_digest) or not all(
+        cache.has(digest) for digest in layer_digests
+    ):
+        logger.debug("Config or layer blobs of %s are not in the cache", reference)
+        return None
+    try:
+        config = json.loads(cache.path(config_digest).read_bytes())
+    except (json.JSONDecodeError, OSError) as error:
+        logger.debug("Config blob %s is not valid JSON: %s", config_digest, error)
+        return None
+    if not isinstance(config, dict):
+        logger.debug("Config blob %s is not a JSON object", config_digest)
+        return None
+    return PulledImage(
+        reference=reference,
+        manifest_digest=manifest_digest,
+        platform=platform,
+        config_digest=config_digest,
+        config=config,
+        layer_digests=layer_digests,
+        layer_media_types=layer_media_types,
+    )
+
+
 class RegistryClient:
     """Pulls one image reference from a Registry v2 server.
 
@@ -212,6 +323,16 @@ class RegistryClient:
             platform has no variant, the answer is not valid JSON, a
             digest does not match, or the registry cannot be reached.
         """
+        _digest, _raw, manifest = self._resolve_raw(platform)
+        return _digest, manifest
+
+    def _resolve_raw(self, platform: str) -> tuple[str, bytes, dict[str, Any]]:
+        """Fetch the manifest of one platform with its raw bytes.
+
+        :param platform: Platform such as ``linux/amd64``.
+        :returns: ``(manifest digest, raw manifest bytes, manifest)``.
+        :raises OciError: Same as :meth:`resolve`.
+        """
         url = f"{self._base}/manifests/{self._reference.reference}"
         raw = self._read(url, accept=INDEX_MEDIA_TYPES + MANIFEST_MEDIA_TYPES)
         actual = None
@@ -230,18 +351,20 @@ class RegistryClient:
                     entry_platform.get("os") == os_name
                     and entry_platform.get("architecture") == arch
                 ):
-                    return self._fetch_manifest(entry_digest)
+                    entry_raw, entry_doc = self._fetch_manifest_raw(entry_digest)
+                    return _digest_of(entry_raw), entry_raw, entry_doc
             raise OciError(f"Image {self._reference} has no variant for {platform}.")
-        return actual or _digest_of(raw), doc
+        return actual or _digest_of(raw), raw, doc
 
     def pull(self, cache: BlobCache, platform: str | None = None) -> PulledImage:
         """Pull the image into the blob cache.
 
         The manifest is resolved first. Zstd layers are rejected before
-        any blob download. The config blob and every layer blob land in
+        any blob download. The manifest, config, and layer blobs land in
         the cache unless it already holds them.
 
-        :param cache: Cache that receives the config and layer blobs.
+        :param cache: Cache that receives the manifest, config, and
+            layer blobs.
         :param platform: Platform to pull; defaults to the host platform.
         :returns: Description of the pulled image.
         :raises OciError: When the image is not found, access is
@@ -251,27 +374,12 @@ class RegistryClient:
         """
         if platform is None:
             platform = host_platform()
-        manifest_digest, manifest = self.resolve(platform)
-        config_info = manifest.get("config")
-        layer_entries = manifest.get("layers")
-        if not isinstance(config_info, dict) or not isinstance(layer_entries, list):
-            raise OciError(f"Unexpected manifest for {self._reference}.")
-        config_digest = self._require_str(config_info, "digest")
-        self._require_str(config_info, "mediaType")
-        validated_layers: list[tuple[str, str]] = []
-        for layer in layer_entries:
-            if not isinstance(layer, dict):
-                raise OciError(f"Unexpected manifest for {self._reference}.")
-            digest = self._require_str(layer, "digest")
-            media_type = self._require_str(layer, "mediaType")
-            if _ZSTD_MARKER in media_type:
-                raise OciError(
-                    f"Image {self._reference} uses zstd-compressed layers, "
-                    "which are not supported."
-                )
-            validated_layers.append((digest, media_type))
-        layer_digests = tuple(digest for digest, _ in validated_layers)
-        layer_media_types = tuple(media for _, media in validated_layers)
+        manifest_digest, raw, manifest = self._resolve_raw(platform)
+        config_digest, layer_digests, layer_media_types = _parse_manifest(
+            manifest, str(self._reference)
+        )
+        if not cache.has(manifest_digest):
+            cache.add_stream(manifest_digest, io.BytesIO(raw))
         self._fetch_blob(cache, config_digest)
         config = self._read_json(cache.path(config_digest), "config")
         for digest in layer_digests:
@@ -286,11 +394,11 @@ class RegistryClient:
             layer_media_types=layer_media_types,
         )
 
-    def _fetch_manifest(self, digest: str) -> tuple[str, dict[str, Any]]:
+    def _fetch_manifest_raw(self, digest: str) -> tuple[bytes, dict[str, Any]]:
         url = f"{self._base}/manifests/{digest}"
         raw = self._read(url, accept=MANIFEST_MEDIA_TYPES)
         self._check_digest(raw, digest)
-        return digest, self._parse_json(raw)
+        return raw, self._parse_json(raw)
 
     def _check_digest(self, raw: bytes, digest: str) -> str:
         """Check raw bytes against a ``sha256:`` digest.
