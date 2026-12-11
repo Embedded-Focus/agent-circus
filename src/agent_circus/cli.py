@@ -127,8 +127,10 @@ from .gitworktree import (
     repair_guest_path_worktrees,
 )
 from .harness import (
+    HarnessSource,
     SelectedHarnesses,
     agent_config_file_copies,
+    harness_locations,
     missing_harness_config_dir,
     resolve_agent_config_mounts,
     resolve_agent_skill_mounts,
@@ -138,6 +140,7 @@ from .harness_installer import (
     LayerJob,
     run_harness_installer,
 )
+from .harness_scaffold import create_harness_definition
 from .hooks import (
     EXIT_RUNNER_FAILED,
     EXIT_TIMEOUT,
@@ -1711,6 +1714,43 @@ def harness_install(
                 for line in lines[-40:]:
                     typer.echo(line, err=True)
         raise typer.Exit(code=1) from e
+
+
+@harness_app.command("new")
+def harness_new(
+    name: Annotated[str, typer.Argument(help="Name of the new harness.")],
+    from_builtin: Annotated[
+        str | None,
+        typer.Option(
+            "--from",
+            help="Copy this built-in harness definition instead of the template.",
+        ),
+    ] = None,
+    project: Annotated[
+        bool,
+        typer.Option(
+            "--project",
+            help="Create the definition in the project folder instead of the "
+            "user folder.",
+        ),
+    ] = False,
+    workspace: Annotated[Path, _harness_workspace_option()] = Path("."),
+) -> None:
+    """Create a new harness definition folder."""
+    locations = dict(harness_locations(workspace))
+    target_root = (
+        locations[HarnessSource.PROJECT] if project else locations[HarnessSource.USER]
+    )
+    source = HarnessSource.PROJECT if project else HarnessSource.USER
+    try:
+        target = create_harness_definition(
+            name, target_root, from_builtin=from_builtin, source=source
+        )
+    except HarnessError as e:
+        typer.echo(f"Error: {e}", err=True)
+        raise typer.Exit(code=1) from e
+    typer.echo(f"Created {target}.")
+    typer.echo(f'Edit {target}/harness.toml, then add "{name}" to harnesses.enabled.')
 
 
 @harness_app.command("list")
