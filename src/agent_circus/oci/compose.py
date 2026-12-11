@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Any
 
 from agent_circus.exceptions import OciError
-from agent_circus.oci.archive import write_docker_archive
+from agent_circus.oci.archive import KnownLayer, write_docker_archive
 from agent_circus.oci.blobs import BlobCache
 from agent_circus.oci.registry import PulledImage
 
@@ -134,8 +134,10 @@ def write_composite_archive(
     """Write the docker-archive of a composite image.
 
     The archive holds the base layers from the blob cache followed by
-    the extra layers. The config is built with :func:`compose_config`
-    from the base config and the diff_ids of the extra layers.
+    the extra layers. The base layers are passed with their known
+    digests, so they are not hashed again. The config is built with
+    :func:`compose_config` from the base config and the diff_ids of the
+    extra layers.
 
     :param out: Path of the archive to write.
     :param base: The pulled base image; its layer blobs must be in
@@ -161,7 +163,10 @@ def write_composite_archive(
         created=created,
         history_comments=history_comments,
     )
-    layers = [cache.path(digest) for digest in base.layer_digests] + extra
+    layers: list[Path | KnownLayer] = [
+        KnownLayer(cache.path(digest), digest) for digest in base.layer_digests
+    ]
+    layers.extend(extra)
     write_docker_archive(out, config, layers, tag)
     logger.debug(
         "Wrote composite image %s with %d base and %d extra layers",

@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Any
 
 from agent_circus.exceptions import OciError
+from agent_circus.oci.reference import DIGEST_PATTERN
 
 logger = logging.getLogger(__name__)
 
@@ -33,6 +34,18 @@ class ArchiveLayer:
 
     source: Path
     name: str
+
+
+@dataclass(frozen=True)
+class KnownLayer:
+    """A layer file whose SHA-256 digest is already known.
+
+    :ivar path: Layer file on disk.
+    :ivar digest: ``sha256:<hex>`` of the file bytes as stored.
+    """
+
+    path: Path
+    digest: str
 
 
 @dataclass(frozen=True)
@@ -85,10 +98,26 @@ def _layer_name(path: Path) -> str:
     return f"{hasher.hexdigest()}.tar"
 
 
+def _entry_name(entry: Path | KnownLayer) -> str:
+    """Return the archive member name for one layer entry.
+
+    :param entry: A plain layer file (hashed now), or a layer whose
+        digest is already known (used as is).
+    :returns: The member name, ``<hex>.tar``.
+    :raises OciError: When the digest of a :class:`KnownLayer` is not a
+        valid ``sha256:`` digest.
+    """
+    if isinstance(entry, KnownLayer):
+        if not DIGEST_PATTERN.fullmatch(entry.digest):
+            raise OciError(f"{entry.digest!r} is not a valid sha256 digest")
+        return f"{entry.digest.removeprefix('sha256:')}.tar"
+    return _layer_name(entry)
+
+
 def write_docker_archive(
     out: Path,
     config: dict[str, Any],
-    layers: Sequence[Path],
+    layers: Sequence[Path | KnownLayer],
     tag: str,
 ) -> None:
     """Write a docker-archive that ``msb load`` accepts.
@@ -101,17 +130,20 @@ def write_docker_archive(
     :param out: Path of the archive to write.
     :param config: Image config JSON; the config member is named after
         the SHA-256 of its serialized bytes.
-    :param layers: Layer files on disk, in order; the member name of a
-        layer is the SHA-256 of its stored bytes plus ``.tar``.
+    :param layers: Layer entries on disk, in order; the member name of a
+        layer is the SHA-256 of its stored bytes plus ``.tar``. A
+        :class:`KnownLayer` is not hashed; its member name comes from
+        its ``digest``.
     :param tag: The single repository tag for ``manifest.json``.
-    :raises OciError: When the archive cannot be written; the output
-        file and any partial file are removed in that case.
+    :raises OciError: When the archive cannot be written or the digest
+        of a :class:`KnownLayer` is invalid; the output file and any
+        partial file are removed in that case.
     """
     config_bytes = json.dumps(config, sort_keys=True, separators=(",", ":")).encode()
     config_name = f"{hashlib.sha256(config_bytes).hexdigest()}.json"
     partial = out.with_name(out.name + ".partial")
     try:
-        layer_names = [_layer_name(path) for path in layers]
+        layer_names = [_entry_name(entry) for entry in layers]
         manifest_bytes = json.dumps(
             [{"Config": config_name, "RepoTags": [tag], "Layers": layer_names}],
             separators=(",", ":"),
@@ -120,10 +152,11 @@ def write_docker_archive(
             _add_bytes(tar, config_name, config_bytes)
             _add_bytes(tar, "manifest.json", manifest_bytes)
             written: set[str] = set()
-            for name, path in zip(layer_names, layers):
+            for name, entry in zip(layer_names, layers):
                 if name in written:
                     continue
                 written.add(name)
+                path = entry.path if isinstance(entry, KnownLayer) else entry
                 with path.open("rb") as stream:
                     tar.addfile(_member_info(name, path.stat().st_size), stream)
         os.replace(partial, out)

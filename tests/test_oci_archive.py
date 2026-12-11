@@ -12,7 +12,11 @@ from typing import Any
 import pytest
 
 from agent_circus.exceptions import OciError
-from agent_circus.oci.archive import read_docker_archive, write_docker_archive
+from agent_circus.oci.archive import (
+    KnownLayer,
+    read_docker_archive,
+    write_docker_archive,
+)
 
 CONFIG: dict[str, Any] = {
     "architecture": "amd64",
@@ -216,6 +220,52 @@ def test_read_copies_repeated_layer_once(tmp_path: Path) -> None:
     assert archive.layers[0].source == archive.layers[1].source
     assert archive.layers[0].source.read_bytes() == b"a/b"
     assert [path.name for path in (tmp_path / "work").iterdir()] == ["000_a_b"]
+
+
+def test_write_uses_known_digest_without_hashing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A KnownLayer is written under its digest name; the layer file is
+    not hashed again."""
+    content = b"known-layer"
+    path = _make_layer(tmp_path, "l.tar", content)
+    digest = f"sha256:{hashlib.sha256(content).hexdigest()}"
+    out = tmp_path / "out.tar"
+
+    def fail(*args: object, **kwargs: object) -> str:
+        pytest.fail("_layer_name was called for a KnownLayer")
+
+    monkeypatch.setattr("agent_circus.oci.archive._layer_name", fail)
+    write_docker_archive(out, CONFIG, [KnownLayer(path, digest)], "localhost/app:1")
+    assert _member_names(out) == [
+        f"{hashlib.sha256(json.dumps(CONFIG, sort_keys=True, separators=(',', ':')).encode()).hexdigest()}.json",
+        "manifest.json",
+        f"{digest.removeprefix('sha256:')}.tar",
+    ]
+
+
+def test_write_rejects_invalid_known_digest(tmp_path: Path) -> None:
+    path = _make_layer(tmp_path, "l.tar", b"layer-bytes")
+    out = tmp_path / "out.tar"
+    with pytest.raises(OciError, match="not a valid sha256 digest"):
+        write_docker_archive(
+            out, CONFIG, [KnownLayer(path, "sha256:nothex")], "localhost/app:1"
+        )
+    assert not out.exists()
+    assert list(tmp_path.glob("*.partial")) == []
+
+
+def test_write_gives_same_bytes_for_path_and_known_layer(tmp_path: Path) -> None:
+    content = b"layer-bytes"
+    path = _make_layer(tmp_path, "l.tar", content)
+    digest = f"sha256:{hashlib.sha256(content).hexdigest()}"
+    from_path = tmp_path / "from-path.tar"
+    from_known = tmp_path / "from-known.tar"
+    write_docker_archive(from_path, CONFIG, [path], "localhost/app:1")
+    write_docker_archive(
+        from_known, CONFIG, [KnownLayer(path, digest)], "localhost/app:1"
+    )
+    assert from_path.read_bytes() == from_known.read_bytes()
 
 
 def test_read_reports_missing_archive_file(tmp_path: Path) -> None:

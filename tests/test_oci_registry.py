@@ -22,6 +22,7 @@ from oci_helpers import (
 )
 
 from agent_circus.exceptions import OciError
+from agent_circus.oci import registry as registry_mod
 from agent_circus.oci.blobs import BlobCache
 from agent_circus.oci.reference import parse_reference
 from agent_circus.oci.registry import RegistryClient, _NoAuthOnCrossHostRedirect
@@ -277,6 +278,29 @@ def test_resolve_accepts_a_matching_pinned_digest(
     )
     resolved_digest, _ = client.resolve("linux/amd64")
     assert resolved_digest == digest
+
+
+def test_resolve_hashes_pinned_manifest_once(
+    oci_registry: FakeRegistry, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    image = add_index_image(oci_registry)
+    digest = image.manifests["amd64"]
+    client = RegistryClient(
+        parse_reference(f"{oci_registry.host}/test/app@{digest}"),
+        scheme="http",
+        timeout=5.0,
+    )
+    hashed: list[bytes] = []
+    original = registry_mod._digest_of
+
+    def counting(raw: bytes) -> str:
+        hashed.append(raw)
+        return original(raw)
+
+    monkeypatch.setattr(registry_mod, "_digest_of", counting)
+    resolved_digest, _ = client.resolve("linux/amd64")
+    assert resolved_digest == digest
+    assert hashed == [oci_registry.manifests[digest][1]]
 
 
 def test_pull_error_message_does_not_leak_the_token(

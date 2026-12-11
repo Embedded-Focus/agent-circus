@@ -152,6 +152,11 @@ class _VerifiedStream:
         return getattr(self._response, name)
 
 
+def _digest_of(raw: bytes) -> str:
+    """Return the ``sha256:`` digest of raw document bytes."""
+    return f"sha256:{hashlib.sha256(raw).hexdigest()}"
+
+
 class RegistryClient:
     """Pulls one image reference from a Registry v2 server.
 
@@ -209,8 +214,9 @@ class RegistryClient:
         """
         url = f"{self._base}/manifests/{self._reference.reference}"
         raw = self._read(url, accept=INDEX_MEDIA_TYPES + MANIFEST_MEDIA_TYPES)
+        actual = None
         if self._reference.digest is not None:
-            self._check_digest(raw, self._reference.digest)
+            actual = self._check_digest(raw, self._reference.digest)
         doc = self._parse_json(raw)
         if isinstance(doc.get("manifests"), list):
             os_name, _, arch = platform.partition("/")
@@ -226,7 +232,7 @@ class RegistryClient:
                 ):
                     return self._fetch_manifest(entry_digest)
             raise OciError(f"Image {self._reference} has no variant for {platform}.")
-        return f"sha256:{hashlib.sha256(raw).hexdigest()}", doc
+        return actual or _digest_of(raw), doc
 
     def pull(self, cache: BlobCache, platform: str | None = None) -> PulledImage:
         """Pull the image into the blob cache.
@@ -286,15 +292,18 @@ class RegistryClient:
         self._check_digest(raw, digest)
         return digest, self._parse_json(raw)
 
-    def _check_digest(self, raw: bytes, digest: str) -> None:
+    def _check_digest(self, raw: bytes, digest: str) -> str:
         """Check raw bytes against a ``sha256:`` digest.
 
         :param raw: Document bytes to check.
         :param digest: Digest the bytes must have.
+        :returns: The computed digest of ``raw``.
         :raises OciError: When the digest does not match.
         """
-        if f"sha256:{hashlib.sha256(raw).hexdigest()}" != digest:
+        actual = _digest_of(raw)
+        if actual != digest:
             raise OciError(f"Digest mismatch for {digest}")
+        return actual
 
     def _require_str(self, document: dict[str, Any], key: str) -> str:
         """Read one manifest field that must be a non-empty string.
