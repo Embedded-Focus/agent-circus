@@ -40,6 +40,21 @@ def test_parse_image_api_accepts_short_forms(
 
 
 @pytest.mark.parametrize(
+    ("version", "expected"),
+    [
+        (ImageApiVersion(1, 0, 0), "1.0.0"),
+        (ImageApiVersion(1, 4, 2), "1.4.2"),
+        (ImageApiVersion(1, 0, 0, "rc.1"), "1.0.0-rc.1"),
+        (ImageApiVersion(2, 0, 0, "dev"), "2.0.0-dev"),
+    ],
+)
+def test_image_api_version_str_is_plain_text(
+    version: ImageApiVersion, expected: str
+) -> None:
+    assert str(version) == expected
+
+
+@pytest.mark.parametrize(
     "text",
     [
         "",
