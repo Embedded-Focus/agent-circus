@@ -17,6 +17,22 @@ class HarnessError(ConfigurationError):
     """Raised when a harness definition or the harness selection is invalid."""
 
 
+class HarnessInstallError(AgentCircusError):
+    """Raised when installing a harness layer failed.
+
+    :ivar log_path: Log of the failed harness, when there is one.
+    """
+
+    def __init__(self, message: str, log_path: Path | None = None) -> None:
+        """Initialize the error.
+
+        :param message: Human-readable error description.
+        :param log_path: Log of the failed harness, when there is one.
+        """
+        super().__init__(message)
+        self.log_path = log_path
+
+
 class ProjectWorkspaceConflictError(AgentCircusError):
     """Raised when a project sandbox belongs to a different workspace.
 
