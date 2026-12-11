@@ -5,7 +5,8 @@ from __future__ import annotations
 from collections.abc import Mapping
 from pathlib import Path
 
-from agent_circus.harness import HARNESS_FILE_NAME
+from agent_circus.config import HarnessesConfig
+from agent_circus.harness import HARNESS_FILE_NAME, SelectedHarnesses, select_harnesses
 
 MINIMAL_HARNESS_TOML = """\
 name = "{name}"
@@ -47,3 +48,18 @@ def write_definition(
     for file_name, content in (files or {}).items():
         (folder / file_name).write_text(content)
     return folder
+
+
+def builtin_selection(tmp_path: Path) -> SelectedHarnesses:
+    """Select the four built-in harnesses with the default config.
+
+    :param tmp_path: Test folder that stands in for the host; the
+        project workspace and the user config folder live below it, so
+        no project or user definition can shadow a built-in one.
+    :returns: The selection of the built-in definitions.
+    """
+    return select_harnesses(
+        HarnessesConfig(),
+        tmp_path / "workspace",
+        {"XDG_CONFIG_HOME": str(tmp_path / "xdg")},
+    )
