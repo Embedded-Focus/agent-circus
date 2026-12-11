@@ -44,10 +44,10 @@ def test_parse_config_rejects_docker_disk_persist_without_docker_disk():
         parse_config({"msb": {"sandbox": {"docker_disk_persist": True}}})
 
 
-def test_parse_config_rejects_docker_disk_persist_with_flat_root_disk_only():
+def test_parse_config_rejects_docker_disk_persist_with_root_disk_only():
     with pytest.raises(ConfigurationError, match=r"requires msb.sandbox.docker_disk"):
         parse_config(
-            {"msb": {"sandbox": {"root_disk": "flat:32G", "docker_disk_persist": True}}}
+            {"msb": {"sandbox": {"root_disk": "16G", "docker_disk_persist": True}}}
         )
 
 

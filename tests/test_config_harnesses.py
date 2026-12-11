@@ -29,7 +29,7 @@ def test_parse_harnesses_reads_enabled_pins_and_installer() -> None:
         {
             "harnesses": {
                 "enabled": ["pi", "codex"],
-                "installer": {"memory": "2G", "cpus": 1, "root_disk": "flat:8G"},
+                "installer": {"memory": "2G", "cpus": 1, "root_disk": "8G"},
                 "pi": {"versions": {"pi": "1.9.0", "pi-acp": "latest"}},
                 "claude-code": {"versions": {}},
             }
@@ -42,7 +42,7 @@ def test_parse_harnesses_reads_enabled_pins_and_installer() -> None:
     }
     assert config.harnesses.installer.memory == "2G"
     assert config.harnesses.installer.cpus == 1
-    assert config.harnesses.installer.root_disk == "flat:8G"
+    assert config.harnesses.installer.root_disk == "8G"
 
 
 def test_parse_harnesses_accepts_empty_enabled_list() -> None:

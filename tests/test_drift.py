@@ -85,7 +85,7 @@ def test_disk_drift_problems_reports_smaller_docker_disk():
 
 
 def test_disk_drift_problems_reports_root_disk_kind():
-    config = parse_config({"msb": {"sandbox": {"root_disk": "flat:32G"}}})
+    config = parse_config({"msb": {"sandbox": {"root_disk": "tmpfs:2G"}}})
     guest = GuestDiskConfig(root_disk_kind="managed", root_disk_size_mib=4096)
     problems = disk_drift_problems(config, "agents-x", guest)
     assert any("root disk kind" in p for p in problems)

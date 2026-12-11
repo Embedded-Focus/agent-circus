@@ -109,6 +109,12 @@ DEFAULT_IMAGE_TAG_PREFIX = "26"
 #: Default reference of the base image that harness layers are installed
 #: on and added to.
 DEFAULT_BASE_IMAGE = "ghcr.io/embedded-focus/agent-circus-base:1"
+
+#: Valid values of ``[image] pull``: when agent-circus checks the
+#: registry for a new base image.
+PULL_POLICIES = ("missing", "always", "never")
+#: Default of ``[image] pull``: pull only when no usable base is stored.
+DEFAULT_PULL_POLICY = "missing"
 #: Fixed tag of agent-circus 2.0.0. Sandboxes created by that release use
 #: this tag; agent-circus treats it as an outdated agent image after a
 #: build with a derived tag.
@@ -223,6 +229,8 @@ class ImageConfig:
 
     :ivar base: Reference of the base image that harness layers are
         installed on and added to.
+    :ivar pull: Pull policy of the base image: missing, always, or
+        never; up and build can override it with --pull.
     :ivar tag: Full image reference to build and import. ``None`` (the
         default, and no ``tag`` key in the config) means "derive the tag
         from the Dockerfile": the tag then contains a short hash of the
@@ -235,6 +243,7 @@ class ImageConfig:
     """
 
     base: str = DEFAULT_BASE_IMAGE
+    pull: str = DEFAULT_PULL_POLICY
     tag: str | None = None
     dockerfile: str | None = None
     platform: str | None = None
@@ -277,17 +286,14 @@ class SandboxConfig:
 def docker_enabled(config: AgentCircusConfig) -> bool:
     """Return whether the sandbox provides a usable docker storage backend.
 
-    Docker 29 needs a real filesystem under ``/var/lib/docker``. That is
-    the case when a dedicated docker disk is requested, or when the root
-    disk is a flat (non-overlayfs) root.
+    Docker 29 needs a real filesystem under ``/var/lib/docker``, which
+    only a dedicated docker disk provides. A flat root disk is not
+    possible any more: msb cannot boot loaded images with one.
 
     :param config: Resolved agent-circus configuration.
     :returns: ``True`` when dockerd can create containers in the sandbox.
     """
-    if config.sandbox.docker_disk is not None:
-        return True
-    root_disk = config.sandbox.root_disk
-    return root_disk is not None and root_disk.startswith("flat:")
+    return config.sandbox.docker_disk is not None
 
 
 @dataclass(frozen=True)
@@ -1144,7 +1150,9 @@ def _parse_image(raw: Any) -> ImageConfig:
         return ImageConfig()
     if not isinstance(raw, dict):
         raise ConfigurationError("image must be a table")
-    _reject_unknown_keys(raw, "image", ("base", "tag", "dockerfile", "platform"))
+    _reject_unknown_keys(
+        raw, "image", ("base", "pull", "tag", "dockerfile", "platform")
+    )
     base = raw.get("base", DEFAULT_BASE_IMAGE)
     if not isinstance(base, str) or not base:
         raise ConfigurationError("image.base must be a non-empty string")
@@ -1152,6 +1160,9 @@ def _parse_image(raw: Any) -> ImageConfig:
         parse_reference(base)
     except OciError as error:
         raise ConfigurationError(f"image.base: {error}") from error
+    pull = raw.get("pull", DEFAULT_PULL_POLICY)
+    if pull not in PULL_POLICIES:
+        raise ConfigurationError("image.pull must be one of missing, always, never")
     tag = raw.get("tag")
     if tag is not None and (not isinstance(tag, str) or not tag):
         raise ConfigurationError("image.tag must be a non-empty string")
@@ -1161,7 +1172,9 @@ def _parse_image(raw: Any) -> ImageConfig:
     platform = raw.get("platform")
     if platform is not None and not isinstance(platform, str):
         raise ConfigurationError("image.platform must be a string")
-    return ImageConfig(base=base, tag=tag, dockerfile=dockerfile, platform=platform)
+    return ImageConfig(
+        base=base, pull=pull, tag=tag, dockerfile=dockerfile, platform=platform
+    )
 
 
 def _parse_sandbox(raw: Any) -> SandboxConfig:
@@ -1201,7 +1214,13 @@ def _parse_sandbox(raw: Any) -> SandboxConfig:
     root_disk = raw.get("root_disk")
     if root_disk is not None and (not isinstance(root_disk, str) or not root_disk):
         raise ConfigurationError(
-            'msb.sandbox.root_disk must be a non-empty string (e.g. "flat:32G")'
+            'msb.sandbox.root_disk must be a non-empty string (e.g. "16G")'
+        )
+    if isinstance(root_disk, str) and root_disk.startswith("flat:"):
+        raise ConfigurationError(
+            "msb.sandbox.root_disk: flat: root disks do not boot images that "
+            "agent-circus loads with msb load. Use docker_disk for docker, and "
+            'a plain size such as "16G" for more root space.'
         )
     docker_disk = raw.get("docker_disk")
     if docker_disk is not None and (
@@ -1972,6 +1991,12 @@ def _parse_harness_installer(raw: Any) -> HarnessInstallerConfig:
     if not isinstance(root_disk, str) or not root_disk:
         raise ConfigurationError(
             "harnesses.installer.root_disk must be a non-empty string"
+        )
+    if root_disk.startswith("flat:"):
+        raise ConfigurationError(
+            "harnesses.installer.root_disk: flat: root disks do not boot "
+            "images that agent-circus loads with msb load. Use docker_disk "
+            'for docker, and a plain size such as "16G" for more root space.'
         )
     return HarnessInstallerConfig(memory=memory, cpus=cpus, root_disk=root_disk)
 

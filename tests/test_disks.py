@@ -87,9 +87,9 @@ def test_parse_root_disk_spec(spec, expected):
 
 def test_parse_config_accepts_disk_keys():
     config = parse_config(
-        {"msb": {"sandbox": {"root_disk": "flat:32G", "docker_disk": "10G"}}}
+        {"msb": {"sandbox": {"root_disk": "16G", "docker_disk": "10G"}}}
     )
-    assert config.sandbox.root_disk == "flat:32G"
+    assert config.sandbox.root_disk == "16G"
     assert config.sandbox.docker_disk == "10G"
 
 
@@ -104,6 +104,7 @@ def test_parse_config_defaults_disks_to_none():
     [
         ({"root_disk": ""}, "root_disk"),
         ({"root_disk": 5}, "root_disk"),
+        ({"root_disk": "flat:32G"}, r"msb\.sandbox\.root_disk: flat:"),
         ({"docker_disk": ""}, "docker_disk"),
         ({"docker_disk": []}, "docker_disk"),
     ],
@@ -118,10 +119,8 @@ def test_parse_config_rejects_invalid_disk_keys(table, message):
     [
         ({}, False),
         ({"docker_disk": "10G"}, True),
-        ({"root_disk": "flat:32G"}, True),
         ({"root_disk": "16G"}, False),
         ({"root_disk": "tmpfs:2G"}, False),
-        ({"root_disk": "flat:32G", "docker_disk": "10G"}, True),
     ],
 )
 def test_docker_enabled(sandbox_table, expected):
@@ -250,3 +249,16 @@ def test_parse_inspect_disk_config_rejects_invalid_json():
 def test_parse_inspect_disk_config_rejects_missing_config():
     with pytest.raises(ConfigurationError, match="config"):
         parse_inspect_disk_config(json.dumps({"unrelated": {}}))
+
+
+def test_parse_config_rejects_flat_installer_root_disk():
+    with pytest.raises(
+        ConfigurationError, match=r"harnesses\.installer\.root_disk: flat:"
+    ):
+        parse_config({"harnesses": {"installer": {"root_disk": "flat:16G"}}})
+
+
+def test_parse_config_accepts_plain_and_tmpfs_installer_root_disk():
+    for spec in ("16G", "tmpfs:2G"):
+        config = parse_config({"harnesses": {"installer": {"root_disk": spec}}})
+        assert config.harnesses.installer.root_disk == spec
