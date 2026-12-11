@@ -43,8 +43,8 @@ def test_write_then_read_round_trips_config_layers_and_tag(tmp_path: Path) -> No
     assert archive.config == CONFIG
     assert archive.repo_tags == ("localhost/app:1",)
     assert [layer.name for layer in archive.layers] == [
-        f"{hashlib.sha256(b'layer-one').hexdigest()}.tar",
-        f"{hashlib.sha256(b'layer-two').hexdigest()}.tar",
+        f"000_{hashlib.sha256(b'layer-one').hexdigest()}.tar",
+        f"001_{hashlib.sha256(b'layer-two').hexdigest()}.tar",
     ]
     assert [layer.source.read_bytes() for layer in archive.layers] == [
         b"layer-one",
@@ -171,6 +171,51 @@ def test_read_accepts_docker_save_layouts(tmp_path: Path) -> None:
         assert len(archive.layers) == 1
         assert archive.layers[0].source.read_bytes() == layer_bytes
         assert "/" not in archive.layers[0].name
+
+
+def _make_docker_archive(tmp_path: Path, name: str, members: list[str]) -> Path:
+    """Write a docker-archive with the given layer member names."""
+    out = tmp_path / name
+    config_name = f"{hashlib.sha256(json.dumps(CONFIG).encode()).hexdigest()}.json"
+    manifest = json.dumps(
+        [{"Config": config_name, "RepoTags": [], "Layers": members}]
+    ).encode()
+    with tarfile.open(out, "w") as tar:
+        for member_name, data in (
+            (config_name, json.dumps(CONFIG).encode()),
+            ("manifest.json", manifest),
+            *[(member, member.encode()) for member in members],
+        ):
+            info = tarfile.TarInfo(member_name)
+            info.size = len(data)
+            tar.addfile(info, io.BytesIO(data))
+    return out
+
+
+def test_read_keeps_layers_apart_when_flat_names_collide(tmp_path: Path) -> None:
+    """The flat names of a/b and a_b are equal; the members must not
+    overwrite each other in the working directory."""
+    archive_path = _make_docker_archive(tmp_path, "collide.tar", ["a/b", "a_b"])
+    archive = read_docker_archive(archive_path, tmp_path / "work")
+    first, second = archive.layers
+    assert first.source != second.source
+    assert first.source.read_bytes() == b"a/b"
+    assert second.source.read_bytes() == b"a_b"
+    assert [layer.name for layer in archive.layers] == [
+        "000_a_b",
+        "001_a_b",
+    ]
+
+
+def test_read_copies_repeated_layer_once(tmp_path: Path) -> None:
+    """A member listed twice in the manifest is copied once, and both
+    entries point to the same working file."""
+    archive_path = _make_docker_archive(tmp_path, "repeat.tar", ["a/b", "a/b"])
+    archive = read_docker_archive(archive_path, tmp_path / "work")
+    assert len(archive.layers) == 2
+    assert archive.layers[0].source == archive.layers[1].source
+    assert archive.layers[0].source.read_bytes() == b"a/b"
+    assert [path.name for path in (tmp_path / "work").iterdir()] == ["000_a_b"]
 
 
 def test_read_reports_missing_archive_file(tmp_path: Path) -> None:
