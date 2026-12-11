@@ -780,10 +780,16 @@ def select_harnesses(
     for name, pins in config.pins.items():
         try:
             definition = find_harness(name, workspace, environ)
-        except HarnessError:
-            raise HarnessError(
-                f"harnesses.{name}.versions: no harness definition named {name!r}"
-            ) from None
+        except HarnessError as error:
+            found = any(
+                os.path.lexists(folder / name)
+                for _source, folder in harness_locations(workspace, environ)
+            )
+            if not found:
+                raise HarnessError(
+                    f"harnesses.{name}.versions: no harness definition named {name!r}"
+                ) from None
+            raise HarnessError(f"harnesses.{name}.versions: {error}") from error
         unknown = sorted(key for key in pins if key not in definition.versions)
         if unknown:
             known = ", ".join(sorted(definition.versions)) or "none"

@@ -214,6 +214,21 @@ def test_select_harnesses_rejects_pin_for_unknown_harness(
         select_harnesses(config, tmp_path / "ws")
 
 
+def test_select_harnesses_reports_broken_definition_behind_pin(
+    tmp_path: Path, builtin_dir: Path
+) -> None:
+    """A pin for a broken definition names the definition error, not the
+    unknown-harness message."""
+    broken = tmp_path / "ws" / CONFIG_DIR_NAME / "harnesses" / "alpha"
+    broken.mkdir(parents=True)
+    config = HarnessesConfig(enabled=(), pins={"alpha": {"alpha": "2.0.0"}})
+    with pytest.raises(
+        HarnessError,
+        match=r"harnesses\.alpha\.versions: .*harness.toml",
+    ):
+        select_harnesses(config, tmp_path / "ws")
+
+
 def test_select_harnesses_rejects_unknown_version_key(
     tmp_path: Path, builtin_dir: Path
 ) -> None:
