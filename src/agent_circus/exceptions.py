@@ -13,6 +13,10 @@ class ConfigurationError(AgentCircusError):
     """Raised when configuration is missing, malformed, or contradictory."""
 
 
+class HarnessError(ConfigurationError):
+    """Raised when a harness definition or the harness selection is invalid."""
+
+
 class ProjectWorkspaceConflictError(AgentCircusError):
     """Raised when a project sandbox belongs to a different workspace.
 

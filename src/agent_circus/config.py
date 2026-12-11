@@ -63,6 +63,7 @@ SUPPORTED_TOP_LEVEL_KEYS: frozenset[str] = frozenset(
         "daemons",
         "hooks",
         "uv",
+        "harnesses",
     }
 )
 
@@ -446,6 +447,25 @@ DAEMON_NAME_PATTERN = re.compile(r"^[a-z0-9][a-z0-9-]{0,39}$")
 #: Valid environment variable names (POSIX shell identifiers).
 _ENV_NAME_PATTERN = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 
+#: Built-in harnesses selected when ``[harnesses] enabled`` is not set.
+DEFAULT_HARNESSES: tuple[str, ...] = ("claude-code", "codex", "opencode", "pi")
+
+#: Harness names: lower case, digits, and "-", at most 40 characters.
+HARNESS_NAME_PATTERN = re.compile(r"[a-z0-9][a-z0-9-]{0,39}")
+
+#: Keys of ``[harnesses]`` that are not harness names.
+RESERVED_HARNESS_NAMES: frozenset[str] = frozenset({"enabled", "installer"})
+
+#: Keys of a ``[versions]`` table.
+VERSION_KEY_PATTERN = re.compile(r"[a-z0-9][a-z0-9-]*")
+
+#: Version values: "2.1.337", "1.0.0-rc.1", "latest", ...
+VERSION_VALUE_PATTERN = re.compile(r"[0-9A-Za-z][0-9A-Za-z.+_-]*")
+
+DEFAULT_INSTALLER_MEMORY = "4G"
+DEFAULT_INSTALLER_CPUS = 2
+DEFAULT_INSTALLER_ROOT_DISK = "flat:16G"
+
 
 @dataclass(frozen=True)
 class DaemonConfig:
@@ -608,6 +628,41 @@ class UVConfig:
 
 
 @dataclass(frozen=True)
+class HarnessInstallerConfig:
+    """Settings of the harness installer sandbox (``[harnesses.installer]``).
+
+    Nothing uses them before Phase 4.
+
+    :ivar memory: Memory of the installer sandbox, for example ``"4G"``.
+    :ivar cpus: Number of CPUs of the installer sandbox.
+    :ivar root_disk: Root disk of the installer sandbox, for example
+        ``"flat:16G"``.
+    """
+
+    memory: str = DEFAULT_INSTALLER_MEMORY
+    cpus: int = DEFAULT_INSTALLER_CPUS
+    root_disk: str = DEFAULT_INSTALLER_ROOT_DISK
+
+
+@dataclass(frozen=True)
+class HarnessesConfig:
+    """Harness selection and version pins (``[harnesses]``).
+
+    :ivar enabled: Harness names to install, in the order given; the
+        selection sorts them later. An empty tuple selects no harness.
+    :ivar pins: Harness name -> version key -> version that replaces the
+        matching default of the definition's ``[versions]`` table. Pins
+        are checked against the definitions later, in
+        :func:`agent_circus.harness.select_harnesses`.
+    :ivar installer: Settings of the installer sandbox.
+    """
+
+    enabled: tuple[str, ...] = DEFAULT_HARNESSES
+    pins: dict[str, dict[str, str]] = field(default_factory=dict)
+    installer: HarnessInstallerConfig = field(default_factory=HarnessInstallerConfig)
+
+
+@dataclass(frozen=True)
 class AgentCircusConfig:
     """Resolved agent-circus configuration.
 
@@ -644,6 +699,7 @@ class AgentCircusConfig:
         is set in the configuration.
     :ivar git: Git settings; ``None`` when the ``[git]`` table is absent.
     :ivar uv: uv project environment settings (``[uv]``).
+    :ivar harnesses: Harness selection and version pins (``[harnesses]``).
     :ivar ssh: SSH agent forwarding settings; ``None`` disables forwarding.
     :ivar hosts: Host entry forwarding; ``None`` disables it.
     :ivar logging_level: Log level for agent-circus's own logging.
@@ -669,6 +725,7 @@ class AgentCircusConfig:
     git_worktree_mirror_explicit: bool = False
     git: GitConfig | None = None
     uv: UVConfig = field(default_factory=UVConfig)
+    harnesses: HarnessesConfig = field(default_factory=HarnessesConfig)
     ssh: SshConfig | None = None
     hosts: HostsConfig | None = None
     logging_level: str = "INFO"
@@ -2035,6 +2092,115 @@ def _parse_hosts(raw: Any) -> HostsConfig | None:
     return HostsConfig(patterns=tuple(patterns), file=file)
 
 
+def _parse_harness_installer(raw: Any) -> HarnessInstallerConfig:
+    """Parse the ``[harnesses.installer]`` table.
+
+    :param raw: Raw table, or ``None`` when absent.
+    :returns: The parsed installer settings.
+    :raises ConfigurationError: When the table or one of its values has
+        a wrong type.
+    """
+    if raw is None:
+        return HarnessInstallerConfig()
+    if not isinstance(raw, dict):
+        raise ConfigurationError("harnesses.installer must be a table")
+    _reject_unknown_keys(raw, "harnesses.installer", ("memory", "cpus", "root_disk"))
+    memory = raw.get("memory", DEFAULT_INSTALLER_MEMORY)
+    if not isinstance(memory, str) or not memory:
+        raise ConfigurationError(
+            "harnesses.installer.memory must be a non-empty string"
+        )
+    cpus = raw.get("cpus", DEFAULT_INSTALLER_CPUS)
+    if isinstance(cpus, bool) or not isinstance(cpus, int) or cpus <= 0:
+        raise ConfigurationError("harnesses.installer.cpus must be a positive integer")
+    root_disk = raw.get("root_disk", DEFAULT_INSTALLER_ROOT_DISK)
+    if not isinstance(root_disk, str) or not root_disk:
+        raise ConfigurationError(
+            "harnesses.installer.root_disk must be a non-empty string"
+        )
+    return HarnessInstallerConfig(memory=memory, cpus=cpus, root_disk=root_disk)
+
+
+def _parse_harness_versions(raw: Any, name: str) -> dict[str, str]:
+    """Parse the ``[harnesses.<name>.versions]`` table.
+
+    :param raw: Raw table, or ``None`` when absent.
+    :param name: Harness name, used in error messages.
+    :returns: Version key -> version.
+    :raises ConfigurationError: When the table, a key, or a value has a
+        wrong type or format.
+    """
+    if raw is None:
+        return {}
+    if not isinstance(raw, dict):
+        raise ConfigurationError(f"harnesses.{name}.versions must be a table")
+    versions: dict[str, str] = {}
+    for key, value in raw.items():
+        if not isinstance(key, str) or not VERSION_KEY_PATTERN.fullmatch(key):
+            raise ConfigurationError(
+                f"harnesses.{name}.versions.{key} is not a valid version key"
+            )
+        if not isinstance(value, str) or not VERSION_VALUE_PATTERN.fullmatch(value):
+            raise ConfigurationError(
+                f"harnesses.{name}.versions.{key} must be a version such as "
+                '"1.2.3" or "latest"'
+            )
+        versions[key] = value
+    return versions
+
+
+def _parse_harnesses(raw: Any) -> HarnessesConfig:
+    """Parse the ``[harnesses]`` table.
+
+    Every key except ``enabled`` and ``installer`` is a harness name;
+    its table holds the version pins of that harness.
+
+    :param raw: Raw table, or ``None`` when absent.
+    :returns: The parsed harness selection.
+    :raises ConfigurationError: When the table, a name, or a pin has a
+        wrong type or format.
+    """
+    if raw is None:
+        return HarnessesConfig()
+    if not isinstance(raw, dict):
+        raise ConfigurationError("harnesses must be a table")
+    enabled_raw = raw.get("enabled", list(DEFAULT_HARNESSES))
+    if not isinstance(enabled_raw, list) or not all(
+        isinstance(name, str) for name in enabled_raw
+    ):
+        raise ConfigurationError("harnesses.enabled must be a list of harness names")
+    seen: set[str] = set()
+    enabled: list[str] = []
+    for name in enabled_raw:
+        if not HARNESS_NAME_PATTERN.fullmatch(name):
+            raise ConfigurationError(
+                f"harnesses.enabled lists {name!r}, which is not a valid harness name"
+            )
+        if name in RESERVED_HARNESS_NAMES:
+            raise ConfigurationError(
+                f"harnesses.enabled lists {name!r}, which is a reserved name"
+            )
+        if name in seen:
+            raise ConfigurationError(f"harnesses.enabled lists {name!r} twice")
+        seen.add(name)
+        enabled.append(name)
+    pins: dict[str, dict[str, str]] = {}
+    for key, value in raw.items():
+        if key in RESERVED_HARNESS_NAMES:
+            continue
+        if not HARNESS_NAME_PATTERN.fullmatch(key):
+            raise ConfigurationError(f"harnesses.{key} is not a valid harness name")
+        if not isinstance(value, dict):
+            raise ConfigurationError(f"harnesses.{key} must be a table")
+        _reject_unknown_keys(value, f"harnesses.{key}", ("versions",))
+        pins[key] = _parse_harness_versions(value.get("versions"), key)
+    return HarnessesConfig(
+        enabled=tuple(enabled),
+        pins=pins,
+        installer=_parse_harness_installer(raw.get("installer")),
+    )
+
+
 def _reject_unknown_keys(
     raw: dict[str, Any], label: str, known: frozenset[str] | tuple[str, ...]
 ) -> None:
@@ -2232,6 +2398,7 @@ def parse_config(config: dict[str, Any]) -> AgentCircusConfig:
         ),
         git=git,
         uv=_parse_uv(config.get("uv")),
+        harnesses=_parse_harnesses(config.get("harnesses")),
         ssh=_parse_ssh(config.get("ssh")),
         hosts=_parse_hosts(config.get("hosts")),
         logging_level=level,
