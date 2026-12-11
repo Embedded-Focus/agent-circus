@@ -1,0 +1,511 @@
+"""Loading of harness definitions.
+
+A harness definition is a folder that tells agent-circus how to install
+one harness (an agent program and its ACP adapter). The folder holds a
+``harness.toml`` file, the install script, and optional files such as
+npm package manifests.
+
+Definitions live in three locations: the project folder, the user
+folder, and the built-in folder that ships with agent-circus. The first
+location that has a folder with the harness name wins; agent-circus
+never merges folders and never falls back to the next location when a
+found folder is broken.
+
+This module reads definitions and never installs anything.
+"""
+
+from __future__ import annotations
+
+import os
+import re
+import tomllib
+from dataclasses import dataclass
+from enum import StrEnum
+from pathlib import Path
+from typing import Any
+
+from agent_circus.config import (
+    _ENV_NAME_PATTERN,
+    HARNESS_NAME_PATTERN,
+    RESERVED_HARNESS_NAMES,
+    VERSION_KEY_PATTERN,
+    VERSION_VALUE_PATTERN,
+    HookConfig,
+    _parse_hook_table,
+)
+from agent_circus.exceptions import ConfigurationError, HarnessError, OciError
+from agent_circus.oci.state import ImageApiVersion, image_api_supported, parse_image_api
+
+#: File name of the definition inside a harness folder.
+HARNESS_FILE_NAME = "harness.toml"
+#: Folder in the guest that holds one prefix per harness.
+HARNESS_GUEST_ROOT = "/opt/harnesses"
+#: Guest folder of the system skill store; host mappings must not use it.
+RESERVED_GUEST_DIR = "/root/.agents"
+#: Link names of ``[commands]``: letters, digits, and ``._-``,
+#: starting with a letter or digit.
+COMMAND_NAME_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
+#: Value of ``image_api``: ``"<major>"`` or ``"<major>.<minor>"``.
+IMAGE_API_PATTERN = re.compile(r"[0-9]+(\.[0-9]+)?")
+
+#: Top-level keys of ``harness.toml``.
+_KNOWN_KEYS = frozenset(
+    {
+        "name",
+        "description",
+        "image_api",
+        "install",
+        "versions",
+        "commands",
+        "env",
+        "config_mounts",
+        "config_copies",
+        "skill_mounts",
+        "check",
+        "hooks",
+    }
+)
+_REQUIRED_KEYS = ("name", "description", "image_api", "install")
+
+
+class HarnessSource(StrEnum):
+    """Where a harness definition was found."""
+
+    PROJECT = "project"
+    USER = "user"
+    BUILT_IN = "built-in"
+
+
+@dataclass(frozen=True)
+class HostMapping:
+    """A host/guest path pair of a harness definition.
+
+    :ivar host: Host path as written in ``harness.toml``; it starts with
+        ``~/`` and names a path below the user's home folder, for
+        example ``~/.claude``.
+    :ivar guest: Absolute guest path, for example ``/root/.claude``.
+    """
+
+    host: str
+    guest: str
+
+    @property
+    def below_home(self) -> str:
+        """Return the host path without the ``~/`` prefix."""
+        return self.host[2:]
+
+    def host_path(self, home: Path) -> Path:
+        """Return the absolute host path for a home folder.
+
+        :param home: Home folder of the user.
+        :returns: The path below ``home`` that the mapping names.
+        """
+        return home / self.below_home
+
+
+@dataclass(frozen=True)
+class HarnessDefinition:
+    """One harness definition, loaded from a ``harness.toml`` folder.
+
+    :ivar name: Harness name; it equals the folder name.
+    :ivar description: One-line description of the harness.
+    :ivar path: Definition folder on disk.
+    :ivar source: Location the definition was found in.
+    :ivar image_api: Minimum base-image version the harness needs,
+        inside that major version.
+    :ivar install_file: Name of the install script, a regular file in
+        :attr:`path`.
+    :ivar versions: Default versions from ``[versions]``; a user pin
+        replaces one of them later.
+    :ivar commands: Link name -> path below the prefix. agent-circus
+        links each name into the guest ``PATH`` so the user can start
+        the harness by its command.
+    :ivar env: Environment variables set for exec, hooks, and daemons
+        when the harness is selected.
+    :ivar config_mounts: Host folders mounted into the guest read-write.
+        Mounts carry credentials (for example refreshed tokens) and are
+        fixed at sandbox creation; a folder created later needs a
+        sandbox re-create.
+    :ivar config_copies: Host files copied into the guest one-way after
+        each boot or start. Guest-side edits are lost on the next
+        refresh; missing host files are skipped silently.
+    :ivar skill_mounts: Host skill folders mounted into the guest
+        read-only, so agents in the sandbox cannot change skills that
+        also run on the host. Missing host folders are skipped.
+    :ivar check_command: Command run after the install to check the
+        result, or ``None`` when the harness has no ``[check]`` table.
+    :ivar startup_hook: Startup hook of the harness, or ``None``.
+    """
+
+    name: str
+    description: str
+    path: Path
+    source: HarnessSource
+    image_api: ImageApiVersion
+    install_file: str
+    versions: dict[str, str]
+    commands: dict[str, str]
+    env: dict[str, str]
+    config_mounts: tuple[HostMapping, ...]
+    config_copies: tuple[HostMapping, ...]
+    skill_mounts: tuple[HostMapping, ...]
+    check_command: tuple[str, ...] | None
+    startup_hook: HookConfig | None
+
+    @property
+    def prefix(self) -> str:
+        """Return the guest folder the harness is installed below."""
+        return f"{HARNESS_GUEST_ROOT}/{self.name}"
+
+    def supports_image_api(self, version: ImageApiVersion) -> bool:
+        """Return whether a base-image version fits this harness.
+
+        :param version: Image-api version of the base image.
+        :returns: ``True`` when the major version is the same and the
+            version is not lower than the required minimum.
+        """
+        return image_api_supported(version, self.image_api)
+
+
+def _reject_symlinks(folder: Path, label: str) -> None:
+    """Reject a definition folder that holds anything but regular files
+    and folders.
+
+    Phase 4 hashes and copies the folder, so a symbolic link could make
+    the copy escape the folder.
+
+    :param folder: Definition folder to walk.
+    :param label: Path named in the error messages.
+    :raises HarnessError: When the folder holds a symbolic link or a
+        file that is not a regular file.
+    """
+    if folder.is_symlink():
+        raise HarnessError(f"{label}: the definition folder is a symbolic link")
+    for dirpath, dirnames, filenames in os.walk(folder, followlinks=False):
+        for name in dirnames:
+            path = Path(dirpath) / name
+            if path.is_symlink():
+                raise HarnessError(
+                    f"{label}: the folder holds the symbolic link {path}"
+                )
+        for name in filenames:
+            path = Path(dirpath) / name
+            if path.is_symlink():
+                raise HarnessError(
+                    f"{label}: the folder holds the symbolic link {path}"
+                )
+            if not path.is_file():
+                raise HarnessError(f"{label}: {path} is not a regular file")
+
+
+def _load_toml(folder: Path) -> tuple[Path, dict[str, Any]]:
+    """Read and parse the ``harness.toml`` of a definition folder.
+
+    :param folder: Definition folder.
+    :returns: The file path and the parsed table.
+    :raises HarnessError: When the file is missing or not valid TOML.
+    """
+    path = folder / HARNESS_FILE_NAME
+    if not path.is_file():
+        raise HarnessError(
+            f"{path}: the file is missing; a harness definition needs a "
+            f"{HARNESS_FILE_NAME} file"
+        )
+    try:
+        with path.open("rb") as stream:
+            return path, tomllib.load(stream)
+    except tomllib.TOMLDecodeError as error:
+        raise HarnessError(f"{path} is not valid TOML: {error}") from error
+
+
+def _plain_file_error(folder: Path, value: Any, label: str) -> str | None:
+    """Return the error message for a bad file reference, or ``None``.
+
+    :param folder: Definition folder the file must be in.
+    :param value: Raw value of the ``file`` key.
+    :param label: Config key label, for example ``[install] file``.
+    :returns: The message, or ``None`` when the value names a regular
+        file in the folder.
+    """
+    if not isinstance(value, str) or not value or "/" in value or value in (".", ".."):
+        return f"{label} must be a plain file name, not {value!r}"
+    path = folder / value
+    if path.is_symlink() or not path.is_file():
+        return f"{label} names the missing file {value!r}"
+    return None
+
+
+def _parse_versions(raw: Any, toml: Path) -> dict[str, str]:
+    """Parse the ``[versions]`` table of a harness definition.
+
+    :param raw: Raw table value, or ``None`` when absent.
+    :param toml: Path of the ``harness.toml``, used in error messages.
+    :returns: Version key -> default version.
+    :raises HarnessError: When a key or value has a wrong format.
+    """
+    if raw is None:
+        return {}
+    if not isinstance(raw, dict):
+        raise HarnessError(f"{toml}: versions must be a table")
+    versions: dict[str, str] = {}
+    for key, value in raw.items():
+        if not VERSION_KEY_PATTERN.fullmatch(key):
+            raise HarnessError(f"{toml}: versions.{key} is not a valid version key")
+        if not isinstance(value, str) or not VERSION_VALUE_PATTERN.fullmatch(value):
+            raise HarnessError(
+                f'{toml}: versions.{key} must be a version such as "1.2.3" or "latest"'
+            )
+        versions[key] = value
+    return versions
+
+
+def _parse_commands(raw: Any, toml: Path) -> dict[str, str]:
+    """Parse the ``[commands]`` table of a harness definition.
+
+    :param raw: Raw table value, or ``None`` when absent.
+    :param toml: Path of the ``harness.toml``, used in error messages.
+    :returns: Link name -> path below the prefix.
+    :raises HarnessError: When a link name or target has a wrong format.
+    """
+    if raw is None:
+        return {}
+    if not isinstance(raw, dict):
+        raise HarnessError(f"{toml}: commands must be a table")
+    commands: dict[str, str] = {}
+    for key, value in raw.items():
+        if not COMMAND_NAME_PATTERN.fullmatch(key):
+            raise HarnessError(f"{toml}: commands.{key} is not a valid command name")
+        if not isinstance(value, str) or value.startswith("/"):
+            raise HarnessError(
+                f"{toml}: commands.{key} must be a relative path below the prefix"
+            )
+        if any(part in ("", ".", "..") for part in value.split("/")):
+            raise HarnessError(
+                f"{toml}: commands.{key} must be a relative path below the prefix, "
+                f"not {value!r}"
+            )
+        commands[key] = value
+    return commands
+
+
+def _parse_env(raw: Any, toml: Path) -> dict[str, str]:
+    """Parse the ``[env]`` table of a harness definition.
+
+    :param raw: Raw table value, or ``None`` when absent.
+    :param toml: Path of the ``harness.toml``, used in error messages.
+    :returns: Environment variable name -> value.
+    :raises HarnessError: When a name is not a valid environment
+        variable name or a value is not a string.
+    """
+    if raw is None:
+        return {}
+    if not isinstance(raw, dict):
+        raise HarnessError(f"{toml}: env must be a table")
+    env: dict[str, str] = {}
+    for key, value in raw.items():
+        if not _ENV_NAME_PATTERN.fullmatch(key):
+            raise HarnessError(
+                f"{toml}: env.{key} is not a valid environment variable name"
+            )
+        if not isinstance(value, str):
+            raise HarnessError(f"{toml}: env.{key} must be a string")
+        env[key] = value
+    return env
+
+
+def _parse_mapping(table: Any, key: str, toml: Path) -> HostMapping:
+    """Parse one ``[[config_mounts]]``-style table.
+
+    :param table: Raw table value.
+    :param key: Config key label, for example ``config_mounts``.
+    :param toml: Path of the ``harness.toml``, used in error messages.
+    :returns: The parsed host/guest pair.
+    :raises HarnessError: When the table or one of the paths is invalid.
+    """
+    if not isinstance(table, dict) or set(table) != {"host", "guest"}:
+        raise HarnessError(
+            f"{toml}: every {key} entry must hold exactly the keys host and guest"
+        )
+    host = table["host"]
+    guest = table["guest"]
+    if not isinstance(host, str) or not host.startswith("~/") or host == "~/":
+        raise HarnessError(
+            f'{toml}: {key}.host must start with "~/" and name a path below '
+            f"the user's home folder, not {host!r}"
+        )
+    if ".." in host[2:].split("/"):
+        raise HarnessError(f"{toml}: {key}.host must not contain a '..' part: {host!r}")
+    if not isinstance(guest, str) or not guest.startswith("/"):
+        raise HarnessError(
+            f"{toml}: {key}.guest must be an absolute guest path, not {guest!r}"
+        )
+    parts = guest.split("/")[1:]
+    if not parts or any(part in ("", ".", "..") for part in parts):
+        raise HarnessError(
+            f"{toml}: {key}.guest must be an absolute guest path without empty "
+            f"or '..' parts, not {guest!r}"
+        )
+    if guest == RESERVED_GUEST_DIR or guest.startswith(RESERVED_GUEST_DIR + "/"):
+        raise HarnessError(
+            f"{toml}: {key}.guest must not use {RESERVED_GUEST_DIR}; that "
+            "folder belongs to the read-only system skill store"
+        )
+    return HostMapping(host=host, guest=guest)
+
+
+def _parse_mappings(raw: Any, key: str, toml: Path) -> tuple[HostMapping, ...]:
+    """Parse one host-mapping array of a harness definition.
+
+    :param raw: Raw array of tables, or ``None`` when absent.
+    :param key: Config key label, for example ``config_mounts``.
+    :param toml: Path of the ``harness.toml``, used in error messages.
+    :returns: The parsed host/guest pairs, in file order.
+    :raises HarnessError: When an entry is invalid.
+    """
+    if raw is None:
+        return ()
+    if not isinstance(raw, list):
+        raise HarnessError(f"{toml}: {key} must be an array of tables")
+    mappings = tuple(_parse_mapping(table, key, toml) for table in raw)
+    return mappings
+
+
+def _parse_check(raw: Any, toml: Path) -> tuple[str, ...] | None:
+    """Parse the ``[check]`` table of a harness definition.
+
+    :param raw: Raw table value, or ``None`` when absent.
+    :param toml: Path of the ``harness.toml``, used in error messages.
+    :returns: The check command, or ``None`` when absent.
+    :raises HarnessError: When the table is malformed.
+    """
+    if raw is None:
+        return None
+    if not isinstance(raw, dict) or set(raw) != {"command"}:
+        raise HarnessError(f"{toml}: check must be a table with only the key command")
+    command = raw["command"]
+    if (
+        not isinstance(command, list)
+        or not command
+        or not all(isinstance(word, str) and word for word in command)
+    ):
+        raise HarnessError(
+            f"{toml}: check.command must be a non-empty list of non-empty strings"
+        )
+    return tuple(command)
+
+
+def _parse_hooks(raw: Any, folder: Path, toml: Path) -> HookConfig | None:
+    """Parse the ``[hooks]`` table of a harness definition.
+
+    Only ``hooks.startup`` exists. Its value must be a table; an inline
+    script (a plain string) is not allowed in a definition. When the
+    hook names a ``file``, the file must be a regular file in the
+    definition folder.
+
+    :param raw: Raw table value, or ``None`` when absent.
+    :param folder: Definition folder the hook file must be in.
+    :param toml: Path of the ``harness.toml``, used in error messages.
+    :returns: The startup hook, or ``None`` when absent.
+    :raises HarnessError: When the table is malformed.
+    """
+    if raw is None:
+        return None
+    if not isinstance(raw, dict) or set(raw) != {"startup"}:
+        raise HarnessError(f"{toml}: hooks must be a table with only the key startup")
+    value = raw["startup"]
+    if not isinstance(value, dict):
+        raise HarnessError(
+            f"{toml}: hooks.startup must be a table; an inline script is "
+            "not allowed in a harness definition"
+        )
+    try:
+        hook = _parse_hook_table("startup", "hooks.startup", value)
+    except ConfigurationError as error:
+        raise HarnessError(f"{toml}: {error}") from error
+    if hook.file is not None:
+        problem = _plain_file_error(folder, hook.file, f"{toml}: hooks.startup file")
+        if problem is not None:
+            raise HarnessError(problem)
+    return hook
+
+
+def load_harness_definition(folder: Path, source: HarnessSource) -> HarnessDefinition:
+    """Load one harness definition from its folder.
+
+    The loader is strict: unknown keys, wrong types, and broken file
+    references fail. The folder is never modified.
+
+    :param folder: Definition folder; its name is the harness name.
+    :param source: Location the definition was found in.
+    :returns: The parsed definition.
+    :raises HarnessError: When the folder name is invalid, the folder
+        holds a symbolic link or a non-regular file, ``harness.toml`` is
+        missing or invalid, or any table breaks the definition rules.
+    """
+    label = str(folder)
+    if not folder.is_dir():
+        raise HarnessError(f"{label}: the harness definition is not a folder")
+    if not HARNESS_NAME_PATTERN.fullmatch(folder.name):
+        raise HarnessError(f"{label}: {folder.name!r} is not a valid harness name")
+    if folder.name in RESERVED_HARNESS_NAMES:
+        raise HarnessError(f"{label}: {folder.name!r} is a reserved harness name")
+    _reject_symlinks(folder, label)
+    toml, data = _load_toml(folder)
+    unknown = sorted(key for key in data if key not in _KNOWN_KEYS)
+    if unknown:
+        raise HarnessError(f"{toml}: unknown key(s): {', '.join(unknown)}")
+    missing = [key for key in _REQUIRED_KEYS if key not in data]
+    if missing:
+        raise HarnessError(f"{toml}: missing key(s): {', '.join(missing)}")
+    name = data["name"]
+    if not isinstance(name, str) or name != folder.name:
+        raise HarnessError(
+            f"{toml}: name {name!r} must equal the folder name {folder.name!r}"
+        )
+    description = data["description"]
+    if not isinstance(description, str) or not description:
+        raise HarnessError(f"{toml}: description must be a non-empty string")
+    image_api_raw = data["image_api"]
+    if not isinstance(image_api_raw, str) or not IMAGE_API_PATTERN.fullmatch(
+        image_api_raw
+    ):
+        raise HarnessError(
+            f'{toml}: image_api must be "<major>" or "<major>.<minor>", '
+            f"not {image_api_raw!r}"
+        )
+    try:
+        image_api = parse_image_api(image_api_raw)
+    except OciError as error:
+        # The regex above allows leading zeros, which parse_image_api rejects.
+        raise HarnessError(f"{toml}: image_api: {error}") from error
+    install_raw = data["install"]
+    if not isinstance(install_raw, dict) or set(install_raw) != {"file"}:
+        raise HarnessError(f"{toml}: install must be a table with only the key file")
+    problem = _plain_file_error(folder, install_raw["file"], f"{toml}: [install] file")
+    if problem is not None:
+        raise HarnessError(problem)
+    install_file = install_raw["file"]
+    config_mounts = _parse_mappings(data.get("config_mounts"), "config_mounts", toml)
+    config_copies = _parse_mappings(data.get("config_copies"), "config_copies", toml)
+    skill_mounts = _parse_mappings(data.get("skill_mounts"), "skill_mounts", toml)
+    guests = [m.guest for m in (*config_mounts, *config_copies, *skill_mounts)]
+    duplicates = sorted({guest for guest in guests if guests.count(guest) > 1})
+    if duplicates:
+        raise HarnessError(f"{toml}: the guest path {duplicates[0]!r} is used twice")
+    startup_hook = _parse_hooks(data.get("hooks"), folder, toml)
+    return HarnessDefinition(
+        name=name,
+        description=description,
+        path=folder,
+        source=source,
+        image_api=image_api,
+        install_file=install_file,
+        versions=_parse_versions(data.get("versions"), toml),
+        commands=_parse_commands(data.get("commands"), toml),
+        env=_parse_env(data.get("env"), toml),
+        config_mounts=config_mounts,
+        config_copies=config_copies,
+        skill_mounts=skill_mounts,
+        check_command=_parse_check(data.get("check"), toml),
+        startup_hook=startup_hook,
+    )
