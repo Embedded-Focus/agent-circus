@@ -27,9 +27,8 @@ class ArchiveLayer:
 
     :ivar source: File on disk that holds the layer tar (a blob or a
         locally built layer).
-    :ivar name: File name of the layer in the working directory, a flat
-        name derived from the archive member, for example
-        ``blobs_sha256_<hex>``.
+    :ivar name: File name of the layer in the working directory, for
+        example ``000_blobs_sha256_<hex>``.
     """
 
     source: Path
@@ -178,11 +177,14 @@ def read_docker_archive(path: Path, workdir: Path) -> DockerArchive:
     """Read a docker-archive written by ``docker save``, ``podman save``,
     or :func:`write_docker_archive`.
 
-    The manifest and the config are read in place. Each layer member is
-    copied to ``workdir`` under a flat name (the member name with ``/``
-    replaced by ``_``) in chunks; the archive is never extracted as a
-    whole, and member names that could escape the working directory are
-    rejected.
+    The manifest and the config are read in place. Each distinct layer
+    member is copied once to ``workdir`` under a unique flat name
+    (``<index>_<member name with / replaced by _>``); the index counts
+    distinct member names in manifest order, so members whose flat names
+    collide (``a/b`` and ``a_b``) stay apart. A member that the manifest
+    lists twice is copied once and both entries share the file. The
+    archive is never extracted as a whole, and member names that could
+    escape the working directory are rejected.
 
     :param path: Archive file to read.
     :param workdir: Directory that receives the layer files (created when
@@ -238,15 +240,19 @@ def read_docker_archive(path: Path, workdir: Path) -> DockerArchive:
             ):
                 raise OciError(f"Unexpected manifest in docker archive {path}.")
             layers: list[ArchiveLayer] = []
+            working: dict[str, Path] = {}
             for name in layer_names:
                 _check_member_name(name, path)
-                destination = workdir / _flat_name(name)
-                with (
-                    _open_member(tar, name, path) as source,
-                    destination.open("wb") as out,
-                ):
-                    shutil.copyfileobj(source, out, _CHUNK)
-                layers.append(ArchiveLayer(source=destination, name=_flat_name(name)))
+                destination = working.get(name)
+                if destination is None:
+                    destination = workdir / f"{len(working):03d}_{_flat_name(name)}"
+                    with (
+                        _open_member(tar, name, path) as source,
+                        destination.open("wb") as out,
+                    ):
+                        shutil.copyfileobj(source, out, _CHUNK)
+                    working[name] = destination
+                layers.append(ArchiveLayer(source=destination, name=destination.name))
     except (tarfile.TarError, OSError) as error:
         raise OciError(f"Cannot read the docker archive {path}: {error}") from error
     return DockerArchive(
