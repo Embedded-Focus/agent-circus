@@ -30,8 +30,6 @@ else
     npm install --no-fund --no-audit --save-exact "$@"
 fi
 
-m="$HARNESS_PREFIX/node_modules"
-
 # Record the versions that npm really installed ("latest" becomes a
 # version number here).
 mkdir -p .harness
