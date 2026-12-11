@@ -885,23 +885,23 @@ def missing_harness_config_dir(
     :param harnesses: The selected harnesses.
     :param environ: Environment mapping for the ``$HOME`` lookup,
         defaults to :data:`os.environ`.
-    :returns: ``(harness, host directory)`` when the command starts a
-        selected harness whose first config folder below ``$HOME`` does
-        not exist, else ``None``.
+    :returns: ``(harness, host directory)`` of the first config mount of
+        the owning selected harness whose host folder below ``$HOME``
+        does not exist, else ``None``.
     """
     if not command:
         return None
     harness = harnesses.command_owners().get(Path(command[0]).name)
     if harness is None:
         return None
-    mounts = [mapping for name, mapping in harnesses.config_mounts() if name == harness]
-    if not mounts:
-        return None
     home = _host_home(environ)
-    host_dir = mounts[0].host_path(home)
-    if host_dir.is_dir():
-        return None
-    return harness, host_dir
+    for name, mapping in harnesses.config_mounts():
+        if name != harness:
+            continue
+        host_dir = mapping.host_path(home)
+        if not host_dir.is_dir():
+            return harness, host_dir
+    return None
 
 
 def resolve_agent_skill_mounts(

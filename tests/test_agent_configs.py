@@ -14,7 +14,7 @@ from types import SimpleNamespace
 from typing import ClassVar, cast
 
 import pytest
-from harness_helpers import builtin_selection
+from harness_helpers import MINIMAL_HARNESS_TOML, builtin_selection, write_definition
 from typer.testing import CliRunner
 
 import agent_circus.cli as cli_module
@@ -145,6 +145,31 @@ def test_missing_harness_config_dir_ignores_unselected_harness(tmp_path, isolate
         {"XDG_CONFIG_HOME": str(tmp_path / "xdg")},
     )
     assert missing_harness_config_dir(["codex"], selection) is None
+
+
+def test_missing_harness_config_dir_reports_second_missing_mount(
+    tmp_path, isolated_home
+):
+    """A user definition with two config mounts reports the second mount
+    when only its host folder is missing."""
+    xdg = tmp_path / "xdg"
+    write_definition(
+        xdg / "agent-circus" / "harnesses",
+        "alpha",
+        MINIMAL_HARNESS_TOML.format(name="alpha") + '[commands]\nalpha = "bin/alpha"\n'
+        '[[config_mounts]]\nhost = "~/.first"\nguest = "/root/.first"\n'
+        '[[config_mounts]]\nhost = "~/.second"\nguest = "/root/.second"\n',
+    )
+    selection = select_harnesses(
+        HarnessesConfig(enabled=("alpha",)),
+        tmp_path / "workspace",
+        {"XDG_CONFIG_HOME": str(xdg)},
+    )
+    (isolated_home / ".first").mkdir()
+    result = missing_harness_config_dir(
+        ["alpha"], selection, {"HOME": str(isolated_home)}
+    )
+    assert result == ("alpha", isolated_home / ".second")
 
 
 def test_resolve_agent_config_mounts_follows_selection(tmp_path, isolated_home):
