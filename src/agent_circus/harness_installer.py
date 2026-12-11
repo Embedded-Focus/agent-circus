@@ -3,11 +3,32 @@
 from __future__ import annotations
 
 import logging
+import os
 import shlex
 import shutil
+import time
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
+from agent_circus.config import INIT_NONE, AgentCircusConfig
+from agent_circus.exceptions import (
+    AgentCircusError,
+    HarnessInstallError,
+    MsbCommandError,
+)
+from agent_circus.exec_ import build_exec_args
 from agent_circus.harness import HarnessDefinition, SelectedHarness
+from agent_circus.layers import LayerCache, LayerRecord, compute_layer_key
+from agent_circus.msb import MsbInvoker
+from agent_circus.sandbox import (
+    build_list_args,
+    build_remove_args,
+    build_run_args,
+    parse_sandbox_list_output,
+)
+from agent_circus.skills_installer import InstallerError, installer_lock
 
 logger = logging.getLogger(__name__)
 
@@ -158,3 +179,270 @@ def describe_exit_code(code: int) -> str:
         EXIT_COMMAND_CLASH: "a command link exists in the base image",
         EXIT_CHECK_FAILED: "the check command failed",
     }.get(code, f"the installer step failed with exit code {code}")
+
+
+def harness_installer_lock_path(
+    environ: Mapping[str, str] | None = None,
+) -> Path:
+    """Return the path of the host lock file of the harness installer.
+
+    ``$XDG_STATE_HOME/agent-circus/harness-installer.lock`` when
+    ``XDG_STATE_HOME`` is absolute, else below ``$HOME/.local/state``.
+
+    :param environ: Environment mapping for the XDG lookup; defaults to
+        :data:`os.environ`.
+    :returns: Lock file path (not created).
+    """
+    env = os.environ if environ is None else environ
+    state_home = env.get("XDG_STATE_HOME")
+    if state_home and Path(state_home).is_absolute():
+        base = Path(state_home)
+    else:
+        base = Path(env.get("HOME", str(Path.home()))) / ".local/state"
+    return base / "agent-circus" / "harness-installer.lock"
+
+
+@dataclass(frozen=True)
+class LayerJob:
+    """One harness layer that the installer builds.
+
+    :ivar harness: The harness to install, with its effective versions.
+    :ivar key: The layer key computed before the run.
+    """
+
+    harness: SelectedHarness
+    key: str
+
+
+def run_harness_installer(
+    invoker: MsbInvoker,
+    config: AgentCircusConfig,
+    base_tag: str,
+    arch: str,
+    image_api_major: int,
+    jobs: Sequence[LayerJob],
+    cache: LayerCache,
+    *,
+    on_start: Callable[[LayerJob], None] | None = None,
+    on_done: Callable[[LayerRecord], None] | None = None,
+    environ: Mapping[str, str] | None = None,
+) -> list[LayerRecord]:
+    """Build the missing harness layers in one installer sandbox.
+
+    The run holds a host lock, boots one sandbox from the stored base,
+    and installs the jobs one after the other. Each harness gets its own
+    guest script (see :func:`build_install_script`); a failed harness
+    stops the run with its log, and layers that finished before it stay
+    in the cache. The sandbox is removed when the run ends, also after a
+    failure.
+
+    :param invoker: Invoker bound to the resolved msb binary.
+    :param config: Resolved agent-circus configuration.
+    :param base_tag: msb tag of the stored base image.
+    :param arch: CPU architecture of the base.
+    :param image_api_major: Image-api major of the base.
+    :param jobs: Layers to build, in order.
+    :param cache: The layer cache; also provides the work folders.
+    :param on_start: Called before each harness install.
+    :param on_done: Called with the record of each finished layer.
+    :param environ: Environment mapping for the lock path lookup;
+        defaults to :data:`os.environ`.
+    :returns: The records of the finished layers, in job order.
+    :raises HarnessInstallError: When another installer run holds the
+        lock, a definition changes during the run, the sandbox cannot be
+        booted, or a harness install fails.
+    """
+    if not jobs:
+        return []
+    lock_path = harness_installer_lock_path(environ)
+    try:
+        with installer_lock(lock_path, description="agent-circus harness install"):
+            return _run_locked(
+                invoker,
+                config,
+                base_tag,
+                arch,
+                image_api_major,
+                jobs,
+                cache,
+                on_start=on_start,
+                on_done=on_done,
+            )
+    except InstallerError as error:
+        raise HarnessInstallError(str(error)) from error
+
+
+def _run_locked(
+    invoker: MsbInvoker,
+    config: AgentCircusConfig,
+    base_tag: str,
+    arch: str,
+    image_api_major: int,
+    jobs: Sequence[LayerJob],
+    cache: LayerCache,
+    *,
+    on_start: Callable[[LayerJob], None] | None,
+    on_done: Callable[[LayerRecord], None] | None,
+) -> list[LayerRecord]:
+    """Run the installs while the host lock is held."""
+    cache.reset_work_dirs()
+    try:
+        # The key is computed again from the staged folder: a definition
+        # that changes between the key computation and the install would
+        # produce a layer that no longer matches its key.
+        for job in jobs:
+            staged = stage_definition(job.harness.definition, cache.staging_dir)
+            actual = compute_layer_key(
+                staged,
+                job.harness.name,
+                job.harness.versions,
+                image_api_major,
+                arch,
+            )
+            if actual != job.key:
+                raise HarnessInstallError(
+                    f"The harness definition {job.harness.name} changed during "
+                    "the install. Run the command again."
+                )
+        _remove_leftover_sandbox(invoker)
+        try:
+            invoker.run(
+                build_run_args(
+                    name=INSTALLER_SANDBOX_NAME,
+                    image=base_tag,
+                    memory=config.harnesses.installer.memory,
+                    cpus=config.harnesses.installer.cpus,
+                    root_disk=config.harnesses.installer.root_disk,
+                    mounts=[
+                        (str(cache.staging_dir), f"{GUEST_INPUT_DIR}:ro"),
+                        (str(cache.incoming_dir), GUEST_OUTPUT_DIR),
+                    ],
+                    net=config.network.mode,
+                    init=(
+                        None
+                        if config.sandbox.init == INIT_NONE
+                        else config.sandbox.init
+                    ),
+                    trust_host_cas=config.network.trust_host_cas,
+                    workdir="/root",
+                )
+            )
+        except AgentCircusError as error:
+            raise HarnessInstallError(
+                f"cannot boot the installer sandbox {INSTALLER_SANDBOX_NAME}: {error}"
+            ) from error
+        records: list[LayerRecord] = []
+        try:
+            for job in jobs:
+                if on_start is not None:
+                    on_start(job)
+                started = time.monotonic()
+                script = build_install_script(job.harness, job.key, arch)
+                try:
+                    result = invoker.run(
+                        build_exec_args(
+                            INSTALLER_SANDBOX_NAME,
+                            ["sh", "-c", script],
+                            workdir="/root",
+                            tty=None,
+                        ),
+                        timeout=INSTALL_TIMEOUT_SECONDS,
+                        check=False,
+                    )
+                except MsbCommandError as error:
+                    raise _install_failed(job, cache, None, error) from error
+                if result.returncode != 0:
+                    raise _install_failed(job, cache, result, None)
+                seconds = time.monotonic() - started
+                record = cache.accept(
+                    job.key,
+                    job.harness.name,
+                    job.harness.versions,
+                    image_api_major,
+                    arch,
+                    seconds=seconds,
+                )
+                if on_done is not None:
+                    on_done(record)
+                records.append(record)
+        finally:
+            cache.reset_work_dirs()
+        return records
+    finally:
+        try:
+            invoker.run(
+                build_remove_args(INSTALLER_SANDBOX_NAME, force=True), check=False
+            )
+        except AgentCircusError as error:
+            logger.debug(
+                "Removing the installer sandbox %s failed: %s",
+                INSTALLER_SANDBOX_NAME,
+                error,
+            )
+
+
+def _remove_leftover_sandbox(invoker: MsbInvoker) -> None:
+    """Remove an installer sandbox left behind by a dead run.
+
+    The caller holds the installer lock, so a leftover sandbox cannot
+    belong to a live run.
+
+    :param invoker: Invoker bound to the resolved msb binary.
+    :raises HarnessInstallError: When the sandbox list or the removal
+        fails.
+    """
+    try:
+        result = invoker.run(build_list_args(running_only=False))
+        sandboxes = parse_sandbox_list_output(result.stdout)
+    except AgentCircusError as error:
+        raise HarnessInstallError(str(error)) from error
+    if not any(s.name == INSTALLER_SANDBOX_NAME for s in sandboxes):
+        return
+    try:
+        invoker.run(build_remove_args(INSTALLER_SANDBOX_NAME, force=True))
+    except AgentCircusError as error:
+        raise HarnessInstallError(
+            f"cannot remove the leftover installer sandbox "
+            f"{INSTALLER_SANDBOX_NAME}: {error}"
+        ) from error
+
+
+def _install_failed(
+    job: LayerJob,
+    cache: LayerCache,
+    result: Any,
+    error: MsbCommandError | None,
+) -> HarnessInstallError:
+    """Build the error for a failed harness install.
+
+    The install log of the harness, when the guest wrote one, is moved
+    into the cache so the user can read it after the run.
+
+    :param job: The failed job.
+    :param cache: The layer cache.
+    :param result: The completed exec call, or ``None`` when the call
+        itself failed (for example a timeout).
+    :param error: The raised msb error, or ``None``.
+    :returns: The error to raise.
+    """
+    code = result.returncode if result is not None else None
+    incoming_log = cache.incoming_dir / f"{job.key}.log"
+    log_path: Path | None = None
+    detail = ""
+    if incoming_log.is_file():
+        cache.root.mkdir(parents=True, exist_ok=True)
+        log_path = cache.log_path(job.key)
+        os.replace(incoming_log, log_path)
+    elif result is not None:
+        stderr = (result.stderr or "").strip()
+        if stderr:
+            detail = f" Last stderr lines: ...{stderr[-2000:]}"
+    reason = (
+        f"the msb exec failed ({error})"
+        if error is not None
+        else describe_exit_code(int(code or 0))
+    )
+    return HarnessInstallError(
+        f"Installing harness {job.harness.name} failed: {reason}.{detail}",
+        log_path=log_path,
+    )

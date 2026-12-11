@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Any, cast
 
 from agent_circus.config import HarnessesConfig
+from agent_circus.exceptions import MsbCommandError
 from agent_circus.harness import HARNESS_FILE_NAME, SelectedHarnesses, select_harnesses
 
 MINIMAL_HARNESS_TOML = """\
@@ -106,4 +107,12 @@ class FakeInvoker:
             response = response(args)
         if isinstance(response, Exception):
             raise response
-        return cast("subprocess.CompletedProcess[str]", response)
+        result = cast("subprocess.CompletedProcess[str]", response)
+        # Like the real invoker: a failing command with check=True raises.
+        if check and result.returncode != 0:
+            raise MsbCommandError(
+                result.stderr or f"msb {' '.join(args[:2])} failed",
+                returncode=result.returncode,
+                stderr=result.stderr,
+            )
+        return result
