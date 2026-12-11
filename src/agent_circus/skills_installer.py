@@ -59,7 +59,9 @@ class InstallerError(AgentCircusError):
 
 
 @contextmanager
-def installer_lock(path: Path) -> Generator[None, None, None]:
+def installer_lock(
+    path: Path, description: str = "agent-circus skills command"
+) -> Generator[None, None, None]:
     """Hold an exclusive host lock for the whole installer run.
 
     Only works between agent-circus processes on this host; the OS releases
@@ -67,6 +69,7 @@ def installer_lock(path: Path) -> Generator[None, None, None]:
     lock file itself is kept (only its lock is released).
 
     :param path: Lock file path (see :func:`system_skills.installer_lock_path`).
+    :param description: Name of the command in the busy message.
     :raises InstallerError: When another process holds the lock, or the
         lock file cannot be created or opened.
     """
@@ -80,7 +83,7 @@ def installer_lock(path: Path) -> Generator[None, None, None]:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError as e:
             raise InstallerError(
-                f"another agent-circus skills command is running (lock: {path})"
+                f"another {description} is running (lock: {path})"
             ) from e
         try:
             yield
