@@ -82,6 +82,37 @@ def test_install_script_quotes_values(
     assert env_words == ["sample_option=a value with space and quote'"]
 
 
+def test_install_script_quotes_target_with_space(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A command target with a space is quoted in the test and the ln line."""
+    monkeypatch.setattr(
+        "agent_circus.harness.BUILTIN_HARNESS_DIR", tmp_path / "builtin"
+    )
+    toml = (
+        MINIMAL_HARNESS_TOML.format(name="sample")
+        + '[commands]\nsample = "my bin/sample"\n'
+    )
+    write_definition(tmp_path / "builtin", "sample", toml)
+    definition = load_harness_definition(
+        tmp_path / "builtin" / "sample", HarnessSource.BUILT_IN
+    )
+    from agent_circus.harness import SelectedHarness
+
+    selected = SelectedHarness(
+        definition=definition, versions=dict(definition.versions)
+    )
+    script = build_install_script(selected, "a" * 64, "amd64")
+    test_line = next(line for line in script.splitlines() if line.startswith("[ -e "))
+    ln_line = next(line for line in script.splitlines() if line.startswith("ln -s "))
+    # Both lines quote the same full target path.
+    assert "'/opt/harnesses/sample/my bin/sample'" in test_line
+    assert "'/opt/harnesses/sample/my bin/sample'" in ln_line
+    # The test does not splice the raw target into the double-quoted
+    # string, so a target with a space cannot split the word.
+    assert '"$p/my bin/sample"' not in test_line
+
+
 def test_install_script_links_each_command(builtins) -> None:
     selected = builtins.get("pi")
     assert selected is not None
