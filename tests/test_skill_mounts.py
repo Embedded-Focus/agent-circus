@@ -7,10 +7,12 @@ from types import SimpleNamespace
 from typing import cast
 
 import pytest
+from harness_helpers import builtin_selection
 
 from agent_circus.cli import _warn_on_agent_skill_mount_drift
-from agent_circus.config import AgentCircusConfig, resolve_agent_skill_mounts
+from agent_circus.config import AgentCircusConfig
 from agent_circus.exceptions import MsbCommandError
+from agent_circus.harness import resolve_agent_skill_mounts
 from agent_circus.msb import MsbInvoker
 from agent_circus.system_skills import CLAUDE_MANAGED_SKILLS_GUEST_DIR
 
@@ -20,7 +22,9 @@ def test_resolve_agent_skill_mounts_returns_empty_without_dirs(
 ) -> None:
     """Missing skill directories yield no mounts and no warning log."""
     with caplog.at_level(logging.WARNING):
-        result = resolve_agent_skill_mounts(environ={"HOME": str(tmp_path)})
+        result = resolve_agent_skill_mounts(
+            builtin_selection(tmp_path), environ={"HOME": str(tmp_path)}
+        )
     assert result == []
     assert caplog.text == ""
 
@@ -32,10 +36,13 @@ def test_resolve_agent_skill_mounts_mounts_existing_dirs_read_only(
     home = tmp_path
     (home / ".pi" / "agent" / "skills").mkdir(parents=True)
     (home / ".config" / "opencode" / "skills").mkdir(parents=True)
-    result = resolve_agent_skill_mounts(environ={"HOME": str(home)})
+    result = resolve_agent_skill_mounts(
+        builtin_selection(tmp_path), environ={"HOME": str(home)}
+    )
+    # Name order over the selected harnesses (plan decision 8).
     assert result == [
-        (str(home / ".pi/agent/skills"), "/root/.pi/agent/skills:ro"),
         (str(home / ".config/opencode/skills"), "/root/.config/opencode/skills:ro"),
+        (str(home / ".pi/agent/skills"), "/root/.pi/agent/skills:ro"),
     ]
 
 
@@ -45,7 +52,9 @@ def test_resolve_agent_skill_mounts_ignores_host_agents_skills(
     """Host ``~/.agents/skills`` is not mounted; the system store owns it."""
     home = tmp_path
     (home / ".agents" / "skills").mkdir(parents=True)
-    result = resolve_agent_skill_mounts(environ={"HOME": str(home)})
+    result = resolve_agent_skill_mounts(
+        builtin_selection(tmp_path), environ={"HOME": str(home)}
+    )
     assert result == []
 
 
@@ -53,7 +62,9 @@ def test_resolve_agent_skill_mounts_skips_missing_dir(tmp_path) -> None:
     """Only the existing skill directory is mounted."""
     home = tmp_path
     (home / ".pi" / "agent" / "skills").mkdir(parents=True)
-    result = resolve_agent_skill_mounts(environ={"HOME": str(home)})
+    result = resolve_agent_skill_mounts(
+        builtin_selection(tmp_path), environ={"HOME": str(home)}
+    )
     assert result == [(str(home / ".pi/agent/skills"), "/root/.pi/agent/skills:ro")]
 
 
@@ -64,7 +75,9 @@ def test_resolve_agent_skill_mounts_ignores_file_in_place_of_dir(
     home = tmp_path
     (home / ".pi" / "agent").mkdir(parents=True)
     (home / ".pi" / "agent" / "skills").write_text("not a directory")
-    result = resolve_agent_skill_mounts(environ={"HOME": str(home)})
+    result = resolve_agent_skill_mounts(
+        builtin_selection(tmp_path), environ={"HOME": str(home)}
+    )
     assert result == []
 
 
@@ -100,12 +113,15 @@ def skills_store(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
 
 
 def test_warn_on_agent_skill_mount_drift_warns_when_store_mount_missing(
-    skills_store, caplog
+    tmp_path, skills_store, caplog
 ) -> None:
     """A system store without a sandbox mount triggers a warning."""
     with caplog.at_level(logging.WARNING):
         _warn_on_agent_skill_mount_drift(
-            cast(MsbInvoker, InspectInvoker()), AgentCircusConfig(), "agents-demo"
+            cast(MsbInvoker, InspectInvoker()),
+            AgentCircusConfig(),
+            "agents-demo",
+            builtin_selection(tmp_path),
         )
     assert (
         "User or system skill directory mounts (/root/.agents/skills, "
@@ -115,7 +131,7 @@ def test_warn_on_agent_skill_mount_drift_warns_when_store_mount_missing(
 
 @pytest.mark.parametrize("guest", ["/root/.agents/skills", "/root/.agents/skills:ro"])
 def test_warn_on_agent_skill_mount_drift_passes_when_store_mounted(
-    skills_store, caplog, guest
+    tmp_path, skills_store, caplog, guest
 ) -> None:
     """Both mounted system store paths pass, with or without ``:ro``."""
     binds = [
@@ -128,13 +144,16 @@ def test_warn_on_agent_skill_mount_drift_passes_when_store_mounted(
     ]
     with caplog.at_level(logging.WARNING):
         _warn_on_agent_skill_mount_drift(
-            cast(MsbInvoker, InspectInvoker(binds)), AgentCircusConfig(), "agents-demo"
+            cast(MsbInvoker, InspectInvoker(binds)),
+            AgentCircusConfig(),
+            "agents-demo",
+            builtin_selection(tmp_path),
         )
     assert "skill directory mounts" not in caplog.text
 
 
 def test_warn_on_agent_skill_mount_drift_names_claude_mount_when_missing(
-    skills_store, caplog
+    tmp_path, skills_store, caplog
 ) -> None:
     """An old sandbox without the Claude mount gets a warning naming it."""
     binds = [
@@ -146,7 +165,10 @@ def test_warn_on_agent_skill_mount_drift_names_claude_mount_when_missing(
     ]
     with caplog.at_level(logging.WARNING):
         _warn_on_agent_skill_mount_drift(
-            cast(MsbInvoker, InspectInvoker(binds)), AgentCircusConfig(), "agents-demo"
+            cast(MsbInvoker, InspectInvoker(binds)),
+            AgentCircusConfig(),
+            "agents-demo",
+            builtin_selection(tmp_path),
         )
     assert "User or system skill directory mounts" in caplog.text
     assert CLAUDE_MANAGED_SKILLS_GUEST_DIR in caplog.text
@@ -161,14 +183,17 @@ def test_warn_on_agent_skill_mount_drift_skips_inspect_without_mounts(
     invoker = InspectInvoker()
     with caplog.at_level(logging.WARNING):
         _warn_on_agent_skill_mount_drift(
-            cast(MsbInvoker, invoker), AgentCircusConfig(), "agents-demo"
+            cast(MsbInvoker, invoker),
+            AgentCircusConfig(),
+            "agents-demo",
+            builtin_selection(tmp_path),
         )
     assert invoker.calls == []
     assert caplog.text == ""
 
 
 def test_warn_on_agent_skill_mount_drift_ignores_inspect_failure(
-    skills_store, caplog
+    tmp_path, skills_store, caplog
 ) -> None:
     """A failing inspect skips the check without a warning."""
     with caplog.at_level(logging.WARNING):
@@ -176,6 +201,7 @@ def test_warn_on_agent_skill_mount_drift_ignores_inspect_failure(
             cast(MsbInvoker, InspectInvoker(fail=True)),
             AgentCircusConfig(),
             "agents-demo",
+            builtin_selection(tmp_path),
         )
     assert caplog.text == ""
 
@@ -185,7 +211,9 @@ def test_resolve_agent_skill_mounts_mounts_opencode_skill_dirs(tmp_path) -> None
     home = tmp_path
     (home / ".config" / "opencode" / "skills").mkdir(parents=True)
     (home / ".config" / "opencode" / "skill").mkdir(parents=True)
-    result = resolve_agent_skill_mounts(environ={"HOME": str(home)})
+    result = resolve_agent_skill_mounts(
+        builtin_selection(tmp_path), environ={"HOME": str(home)}
+    )
     assert result == [
         (str(home / ".config/opencode/skills"), "/root/.config/opencode/skills:ro"),
         (str(home / ".config/opencode/skill"), "/root/.config/opencode/skill:ro"),

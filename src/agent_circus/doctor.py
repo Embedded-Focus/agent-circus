@@ -37,15 +37,12 @@ from typing import TYPE_CHECKING
 
 from . import __version__
 from .config import (
-    AGENT_CONFIG_DIR_MOUNTS,
     INIT_NONE,
     AgentCircusConfig,
     docker_enabled,
     effective_mounts,
     exposed_routes,
     load_config,
-    resolve_agent_config_mounts,
-    resolve_agent_skill_mounts,
     resolve_proxy_port,
 )
 from .daemons import build_status_script, parse_status_output
@@ -57,7 +54,12 @@ from .drift import (
     port_forwards_match,
     worktree_mirror_mount_missing,
 )
-from .exceptions import AgentCircusError, ConfigurationError, MsbNotFoundError
+from .exceptions import (
+    AgentCircusError,
+    ConfigurationError,
+    HarnessError,
+    MsbNotFoundError,
+)
 from .exec_ import (
     S6_PID1_COMM,
     build_exec_args,
@@ -68,6 +70,12 @@ from .exec_ import (
 from .gitworktree import (
     ensure_not_linked_worktree,
     find_missing_worktrees,
+)
+from .harness import (
+    SelectedHarnesses,
+    resolve_agent_config_mounts,
+    resolve_agent_skill_mounts,
+    select_harnesses,
 )
 from .hostports import find_occupied_ports
 from .images import build_image_inspect_args, resolve_image_tag
@@ -390,12 +398,16 @@ def check_host_kvm(
 
 
 def check_config_parse(
-    config: AgentCircusConfig | None, config_error: str | None
+    config: AgentCircusConfig | None,
+    config_error: str | None,
+    harness_error: str | None = None,
 ) -> DoctorResult:
     """Report whether the merged configuration could be loaded.
 
     :param config: The loaded configuration, or ``None`` on failure.
     :param config_error: Sanitized error text when loading failed.
+    :param harness_error: Sanitized error text when the harness
+        selection failed, or ``None``.
     :returns: The ``config.parse`` result.
     """
     if config is None:
@@ -407,6 +419,16 @@ def check_config_parse(
             remedy=(
                 "Fix the error in .agent-circus/config.toml (project) or in "
                 "the user config ~/.config/agent-circus/config.toml."
+            ),
+        )
+    if harness_error is not None:
+        return DoctorResult(
+            "config.parse",
+            DoctorStatus.FAIL,
+            "A harness definition or the harness selection is invalid.",
+            detail=harness_error,
+            remedy=(
+                "Fix the harness definition or the [harnesses] table in the config."
             ),
         )
     return DoctorResult("config.parse", DoctorStatus.PASS, "Configuration is valid.")
@@ -588,12 +610,17 @@ class DoctorContext:
         ``None`` when it cannot be computed.
     :ivar image_tag_error: Sanitized error from the tag computation, if
         any.
+    :ivar harnesses: The selected harnesses, or ``None`` when the
+        selection failed.
+    :ivar harness_error: Sanitized harness selection error, if any.
     """
 
     workspace: Path
     verbose: bool = False
     config: AgentCircusConfig | None = None
     config_error: str | None = None
+    harnesses: SelectedHarnesses | None = None
+    harness_error: str | None = None
     binary: Path | None = None
     binary_error: str | None = None
     invoker: MsbInvoker | None = None
@@ -629,6 +656,12 @@ def build_context(workspace: Path, *, verbose: bool = False) -> DoctorContext:
     except AgentCircusError as e:
         context.config_error = safe_error_detail(e)
     if context.config is not None:
+        try:
+            context.harnesses = select_harnesses(
+                context.config.harnesses, context.workspace
+            )
+        except HarnessError as e:
+            context.harness_error = safe_error_detail(e)
         try:
             context.image_tag = resolve_image_tag(
                 context.config.image, context.workspace
@@ -744,7 +777,7 @@ def collect_results(context: DoctorContext) -> tuple[DoctorResult, ...]:
         check_host_platform(),
         check_host_git(),
         check_host_kvm(),
-        check_config_parse(context.config, context.config_error),
+        check_config_parse(context.config, context.config_error, context.harness_error),
     ]
     if context.config is None:
         results.extend(
@@ -763,7 +796,9 @@ def collect_results(context: DoctorContext) -> tuple[DoctorResult, ...]:
         assert context.config is not None
         results.extend(
             (
-                check_config_paths(context.config, context.workspace),
+                check_config_paths(
+                    context.config, context.workspace, context.harnesses
+                ),
                 check_workspace_skill_links(context.config, context.workspace),
             )
         )
@@ -939,7 +974,12 @@ def _collect_sandbox_results(context: DoctorContext) -> list[DoctorResult]:
         check_sandbox_image(name, sandbox, context.image_tag),
         check_sandbox_ports(context.config, context.published_ports),
         check_sandbox_disks(context.config, name, context.inspect_output),
-        check_sandbox_mounts(context.config, context.workspace, context.inspect_output),
+        check_sandbox_mounts(
+            context.config,
+            context.workspace,
+            context.inspect_output,
+            context.harnesses,
+        ),
         check_sandbox_host_cas(invoker, context.config, name, running=running),
         check_sandbox_exec(invoker, name, running=running),
         check_sandbox_init(invoker, context.config, name, running=running),
@@ -989,7 +1029,9 @@ def _order_results(results: list[DoctorResult]) -> tuple[DoctorResult, ...]:
 # --- Configuration path checks -----------------------------------------------
 
 
-def check_config_paths(config: AgentCircusConfig, workspace: Path) -> DoctorResult:
+def check_config_paths(
+    config: AgentCircusConfig, workspace: Path, harnesses: SelectedHarnesses | None
+) -> DoctorResult:
     """Validate the configured host-side paths without changing them.
 
     Required mount sources (the workspace mount, ``additional_dirs``)
@@ -1000,6 +1042,8 @@ def check_config_paths(config: AgentCircusConfig, workspace: Path) -> DoctorResu
 
     :param config: Resolved agent-circus configuration.
     :param workspace: Workspace directory.
+    :param harnesses: The selected harnesses, or ``None`` to skip the
+        harness config-dir warnings.
     :returns: The ``config.paths`` result.
     """
     try:
@@ -1024,15 +1068,15 @@ def check_config_paths(config: AgentCircusConfig, workspace: Path) -> DoctorResu
             )
     warnings: list[str] = []
     home = Path(os.environ.get("HOME", str(Path.home())))
-    present = {host for host, _ in resolve_agent_config_mounts(warn_missing=False)}
-    for harness, (below_home, _guest) in AGENT_CONFIG_DIR_MOUNTS.items():
-        host_dir = home / below_home
-        if str(host_dir) in present:
-            continue
-        warnings.append(
-            f"{harness} config directory {host_dir} is missing; "
-            "the sandbox starts without it"
-        )
+    if harnesses is not None:
+        for harness, mapping in harnesses.config_mounts():
+            host_dir = mapping.host_path(home)
+            if host_dir.is_dir():
+                continue
+            warnings.append(
+                f"{harness} config directory {host_dir} is missing; "
+                "the sandbox starts without it"
+            )
     if failures:
         return DoctorResult(
             "config.paths",
@@ -1122,19 +1166,21 @@ def skill_link_inputs(
     :param config: Resolved agent-circus configuration.
     :param workspace: Workspace directory.
     :returns: ``(skill directories, sandbox mounts)`` pairs.
-    :raises ConfigurationError: If the configured mounts are invalid.
+    :raises ConfigurationError: If the configured mounts are invalid or a
+        harness definition is broken.
     """
     home = Path(os.environ.get("HOME", str(Path.home())))
+    harnesses = select_harnesses(config.harnesses, workspace)
     system_mounts = resolve_system_skill_mounts(config, create=False)
     mounts = (
         effective_mounts(config, workspace)
-        + resolve_agent_config_mounts(warn_missing=False)
-        + resolve_agent_skill_mounts()
+        + resolve_agent_config_mounts(harnesses, warn_missing=False)
+        + resolve_agent_skill_mounts(harnesses)
         + system_mounts
     )
     skill_dirs = (
         [workspace / d for d in PROJECT_SKILL_DIRS]
-        + [Path(host) for host, _ in resolve_agent_skill_mounts()]
+        + [Path(host) for host, _ in resolve_agent_skill_mounts(harnesses)]
         + list(dict.fromkeys(Path(host) for host, _ in system_mounts))
         + [home / d for d in CONFIG_MOUNT_SKILL_DIRS]
     )
@@ -1541,7 +1587,10 @@ def check_sandbox_disks(
 
 
 def check_sandbox_mounts(
-    config: AgentCircusConfig, workspace: Path, inspect_output: str | None
+    config: AgentCircusConfig,
+    workspace: Path,
+    inspect_output: str | None,
+    harnesses: SelectedHarnesses | None,
 ) -> DoctorResult:
     """Compare the sandbox's mounts with the configured mounts.
 
@@ -1554,6 +1603,8 @@ def check_sandbox_mounts(
     :param workspace: Workspace directory.
     :param inspect_output: Raw ``msb inspect`` output, or ``None`` when
         the inspect failed.
+    :param harnesses: The selected harnesses, or ``None`` to skip the
+        harness mount comparisons.
     :returns: The ``sandbox.mounts`` result.
     """
     if inspect_output is None:
@@ -1572,8 +1623,9 @@ def check_sandbox_mounts(
     missing: list[str] = []
     if worktree_mirror_mount_missing(config, workspace, binds):
         missing.append(f"{workspace} (git worktree mirror)")
-    missing.extend(missing_agent_config_mounts(binds))
-    missing.extend(missing_agent_skill_mounts(config, binds))
+    if harnesses is not None:
+        missing.extend(missing_agent_config_mounts(binds, harnesses))
+        missing.extend(missing_agent_skill_mounts(config, binds, harnesses))
     if not missing:
         return DoctorResult(
             "sandbox.mounts",

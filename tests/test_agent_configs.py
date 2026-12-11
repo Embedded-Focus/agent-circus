@@ -14,6 +14,7 @@ from types import SimpleNamespace
 from typing import ClassVar, cast
 
 import pytest
+from harness_helpers import builtin_selection
 from typer.testing import CliRunner
 
 import agent_circus.cli as cli_module
@@ -26,13 +27,22 @@ from agent_circus.cli import (
 from agent_circus.config import (
     AdditionalDir,
     AgentCircusConfig,
-    missing_harness_config_dir,
-    resolve_agent_config_mounts,
+    HarnessesConfig,
 )
 from agent_circus.exceptions import MsbCommandError
 from agent_circus.exec_ import build_write_claude_trust_args
+from agent_circus.harness import (
+    missing_harness_config_dir,
+    resolve_agent_config_mounts,
+    select_harnesses,
+)
 from agent_circus.msb import MsbInvoker
 from agent_circus.sandbox import build_copy_args
+
+
+def _selection(tmp_path: Path):
+    """Selection of the four built-in harnesses for *tmp_path*."""
+    return builtin_selection(tmp_path)
 
 
 @pytest.fixture
@@ -79,53 +89,89 @@ def test_build_copy_args_targets_guest_by_name():
     assert args == ["copy", "-q", "/host/file.json", "agents-demo:/root/file.json"]
 
 
-def test_resolve_agent_config_mounts_skips_missing_dir_silently(isolated_home, caplog):
+def test_resolve_agent_config_mounts_skips_missing_dir_silently(
+    tmp_path, isolated_home, caplog
+):
     with caplog.at_level(logging.DEBUG):
-        mounts = resolve_agent_config_mounts()
+        mounts = resolve_agent_config_mounts(_selection(tmp_path))
     assert mounts == []
     assert "skipping" in caplog.text
     assert "claude-code" in caplog.text
     assert not [r for r in caplog.records if r.levelno == logging.WARNING]
 
 
-def test_missing_harness_config_dir_reports_claude_without_folder(isolated_home):
-    result = missing_harness_config_dir(["claude"])
+def test_missing_harness_config_dir_reports_claude_without_folder(
+    tmp_path, isolated_home
+):
+    result = missing_harness_config_dir(["claude"], _selection(tmp_path))
     assert result is not None
     harness, host_dir = result
     assert harness == "claude-code"
     assert host_dir == isolated_home / ".claude"
 
 
-def test_missing_harness_config_dir_ignores_existing_folder(isolated_home):
+def test_missing_harness_config_dir_ignores_existing_folder(tmp_path, isolated_home):
     (isolated_home / ".claude").mkdir()
-    assert missing_harness_config_dir(["claude"]) is None
+    assert missing_harness_config_dir(["claude"], _selection(tmp_path)) is None
 
 
-def test_missing_harness_config_dir_ignores_other_commands(isolated_home):
-    assert missing_harness_config_dir(["pi"]) is None
-    assert missing_harness_config_dir(["bash"]) is None
-    assert missing_harness_config_dir([]) is None
+def test_missing_harness_config_dir_ignores_other_commands(tmp_path, isolated_home):
+    assert missing_harness_config_dir(["bash"], _selection(tmp_path)) is None
+    assert missing_harness_config_dir([], _selection(tmp_path)) is None
 
 
-def test_missing_harness_config_dir_uses_command_basename(isolated_home):
-    result = missing_harness_config_dir(["/usr/local/bin/codex-acp"])
+def test_missing_harness_config_dir_uses_command_basename(tmp_path, isolated_home):
+    result = missing_harness_config_dir(
+        ["/usr/local/bin/codex-acp"], _selection(tmp_path)
+    )
     assert result is not None
     harness, host_dir = result
     assert harness == "codex"
     assert host_dir == isolated_home / ".codex"
 
 
-def test_resolve_agent_config_mounts_includes_existing_dirs_only(isolated_home, caplog):
+def test_missing_harness_config_dir_ignores_harness_without_config_mounts(
+    tmp_path, isolated_home
+):
+    """pi owns command links but has no config mounts; a missing ~/.pi is fine."""
+    assert missing_harness_config_dir(["pi"], _selection(tmp_path)) is None
+
+
+def test_missing_harness_config_dir_ignores_unselected_harness(tmp_path, isolated_home):
+    """A harness that is not selected is not checked, even when it owns a command."""
+    selection = select_harnesses(
+        HarnessesConfig(enabled=("claude-code", "opencode", "pi")),
+        tmp_path / "workspace",
+        {"XDG_CONFIG_HOME": str(tmp_path / "xdg")},
+    )
+    assert missing_harness_config_dir(["codex"], selection) is None
+
+
+def test_resolve_agent_config_mounts_follows_selection(tmp_path, isolated_home):
+    """A selection without claude-code yields no config mounts, also when
+    ~/.claude exists."""
+    selection = select_harnesses(
+        HarnessesConfig(enabled=("pi",)),
+        tmp_path / "workspace",
+        {"XDG_CONFIG_HOME": str(tmp_path / "xdg")},
+    )
+    (isolated_home / ".claude").mkdir()
+    assert resolve_agent_config_mounts(selection) == []
+
+
+def test_resolve_agent_config_mounts_includes_existing_dirs_only(
+    tmp_path, isolated_home, caplog
+):
     (isolated_home / ".codex").mkdir()
     (isolated_home / ".claude").mkdir()
     with caplog.at_level(logging.WARNING):
-        mounts = resolve_agent_config_mounts()
+        mounts = resolve_agent_config_mounts(_selection(tmp_path))
     assert (str(isolated_home / ".claude"), "/root/.claude") in mounts
     assert (str(isolated_home / ".codex"), "/root/.codex") in mounts
     assert "skipping" not in caplog.text
 
 
-def test_ensure_agent_config_copies_copies_existing_files(isolated_home):
+def test_ensure_agent_config_copies_copies_existing_files(tmp_path, isolated_home):
     claude_json = isolated_home / ".claude.json"
     claude_json.write_text("{}")
     settings = isolated_home / ".pi" / "agent" / "settings.json"
@@ -136,56 +182,71 @@ def test_ensure_agent_config_copies_copies_existing_files(isolated_home):
     opencode.write_text("{}")
 
     invoker = RecordingInvoker()
-    _ensure_agent_config_copies(cast(MsbInvoker, invoker), "agents-demo")
+    _ensure_agent_config_copies(
+        cast(MsbInvoker, invoker), "agents-demo", _selection(tmp_path)
+    )
 
     destinations = [call[3] for call in invoker.calls if call[0] == "copy"]
+    # Name order over the selected harnesses (plan decision 8).
     assert destinations == [
         "agents-demo:/root/.claude.json",
-        "agents-demo:/root/.pi/agent/settings.json",
         "agents-demo:/root/.config/opencode/opencode.json",
+        "agents-demo:/root/.pi/agent/settings.json",
     ]
 
 
-def test_ensure_agent_config_copies_skips_missing_host_files(isolated_home):
+def test_ensure_agent_config_copies_skips_missing_host_files(tmp_path, isolated_home):
     invoker = RecordingInvoker()
-    _ensure_agent_config_copies(cast(MsbInvoker, invoker), "agents-demo")
+    _ensure_agent_config_copies(
+        cast(MsbInvoker, invoker), "agents-demo", _selection(tmp_path)
+    )
     assert invoker.calls == []
 
 
-def test_ensure_agent_config_copies_warns_and_survives_failure(isolated_home, caplog):
+def test_ensure_agent_config_copies_warns_and_survives_failure(
+    tmp_path, isolated_home, caplog
+):
     settings = isolated_home / ".pi" / "agent" / "settings.json"
     settings.parent.mkdir(parents=True)
     settings.write_text("{}")
 
     invoker = RecordingInvoker(fail_copy=True)
     with caplog.at_level(logging.WARNING):
-        _ensure_agent_config_copies(cast(MsbInvoker, invoker), "agents-demo")
+        _ensure_agent_config_copies(
+            cast(MsbInvoker, invoker), "agents-demo", _selection(tmp_path)
+        )
 
     assert invoker.calls  # the copy was attempted
     assert "Could not copy the pi config file" in caplog.text
 
 
-def test_ensure_agent_config_copies_copies_symlink_target(isolated_home):
+def test_ensure_agent_config_copies_copies_symlink_target(tmp_path, isolated_home):
     target = isolated_home / "store" / "claude.json"
     target.parent.mkdir(parents=True)
     target.write_text("{}")
     (isolated_home / ".claude.json").symlink_to(target)
 
     invoker = RecordingInvoker()
-    _ensure_agent_config_copies(cast(MsbInvoker, invoker), "agents-demo")
+    _ensure_agent_config_copies(
+        cast(MsbInvoker, invoker), "agents-demo", _selection(tmp_path)
+    )
 
     copies = [call for call in invoker.calls if call[0] == "copy"]
     assert len(copies) == 1
     assert copies[0][2] == str(target.resolve())
 
 
-def test_ensure_agent_config_copies_repairs_stale_guest_symlink(isolated_home, caplog):
+def test_ensure_agent_config_copies_repairs_stale_guest_symlink(
+    tmp_path, isolated_home, caplog
+):
     claude_json = isolated_home / ".claude.json"
     claude_json.write_text("{}")
 
     invoker = RecordingInvoker(fail_copy_times=1)
     with caplog.at_level(logging.WARNING):
-        _ensure_agent_config_copies(cast(MsbInvoker, invoker), "agents-demo")
+        _ensure_agent_config_copies(
+            cast(MsbInvoker, invoker), "agents-demo", _selection(tmp_path)
+        )
 
     relevant = [call for call in invoker.calls if call[0] in ("copy", "exec")]
     assert len(relevant) == 3
@@ -197,13 +258,17 @@ def test_ensure_agent_config_copies_repairs_stale_guest_symlink(isolated_home, c
     assert "Could not copy" not in caplog.text
 
 
-def test_ensure_agent_config_copies_warns_when_retry_fails(isolated_home, caplog):
+def test_ensure_agent_config_copies_warns_when_retry_fails(
+    tmp_path, isolated_home, caplog
+):
     claude_json = isolated_home / ".claude.json"
     claude_json.write_text("{}")
 
     invoker = RecordingInvoker(fail_copy=True)
     with caplog.at_level(logging.WARNING):
-        _ensure_agent_config_copies(cast(MsbInvoker, invoker), "agents-demo")
+        _ensure_agent_config_copies(
+            cast(MsbInvoker, invoker), "agents-demo", _selection(tmp_path)
+        )
 
     assert [call[0] for call in invoker.calls] == ["copy", "exec", "copy"]
     assert "Could not copy the claude-code config file" in caplog.text
@@ -219,18 +284,22 @@ def _inspect_output(binds: list[dict]) -> str:
 
 
 def test_warn_on_agent_config_mount_drift_warns_when_mount_missing(
-    isolated_home, caplog
+    tmp_path, isolated_home, caplog
 ):
     (isolated_home / ".codex").mkdir()
     invoker = RecordingInvoker(inspect_output=_inspect_output([]))
 
     with caplog.at_level(logging.WARNING):
-        _warn_on_agent_config_mount_drift(cast(MsbInvoker, invoker), "agents-demo")
+        _warn_on_agent_config_mount_drift(
+            cast(MsbInvoker, invoker), "agents-demo", _selection(tmp_path)
+        )
 
     assert "Agent config directory mounts" in caplog.text
 
 
-def test_warn_on_agent_config_mount_drift_passes_when_mounted(isolated_home, caplog):
+def test_warn_on_agent_config_mount_drift_passes_when_mounted(
+    tmp_path, isolated_home, caplog
+):
     home = isolated_home
     (home / ".codex").mkdir()
     invoker = RecordingInvoker(
@@ -240,18 +309,22 @@ def test_warn_on_agent_config_mount_drift_passes_when_mounted(isolated_home, cap
     )
 
     with caplog.at_level(logging.WARNING):
-        _warn_on_agent_config_mount_drift(cast(MsbInvoker, invoker), "agents-demo")
+        _warn_on_agent_config_mount_drift(
+            cast(MsbInvoker, invoker), "agents-demo", _selection(tmp_path)
+        )
 
     assert "Agent config directory mounts" not in caplog.text
 
 
 def test_warn_on_agent_config_mount_drift_silent_without_host_dirs(
-    isolated_home, caplog
+    tmp_path, isolated_home, caplog
 ):
     """No host config dirs: nothing expected, no drift warning, no inspect."""
     invoker = RecordingInvoker()
     with caplog.at_level(logging.WARNING):
-        _warn_on_agent_config_mount_drift(cast(MsbInvoker, invoker), "agents-demo")
+        _warn_on_agent_config_mount_drift(
+            cast(MsbInvoker, invoker), "agents-demo", _selection(tmp_path)
+        )
     assert invoker.calls == []
     assert "Agent config directory mounts" not in caplog.text
 
@@ -297,6 +370,104 @@ def test_up_boots_with_agent_config_dir_mounts(isolated_home, fake_msb):
     specs = [tuple(v.split(":", 1)) for v in volumes]
     assert (str(workspace), "/workspace") in specs
     assert (str(isolated_home / ".codex"), "/root/.codex") in specs
+
+
+def _calls_contain(calls: list[list[str]], marker: str) -> bool:
+    """Return whether one recorded argv contains *marker*."""
+    return any(marker in " ".join(call) for call in calls)
+
+
+def _write_project_config(workspace: Path, enabled: list[str]) -> None:
+    """Write a project config that selects the given harnesses."""
+    config_dir = workspace / ".agent-circus"
+    config_dir.mkdir(parents=True)
+    names = ", ".join(f'"{name}"' for name in enabled)
+    (config_dir / "config.toml").write_bytes(
+        f"[harnesses]\nenabled = [{names}]\n".encode()
+    )
+
+
+def test_up_skips_pi_trust_when_pi_is_not_selected(
+    tmp_path: Path, isolated_home, fake_msb
+):
+    """A selection without pi does not run the pi trust helper."""
+    workspace = isolated_home / "project"
+    workspace.mkdir()
+    _write_project_config(workspace, ["claude-code", "codex", "opencode"])
+
+    result = runner.invoke(app, ["up", "--workspace", str(workspace)])
+
+    assert result.exit_code == 0
+    calls = fake_msb["calls"]
+    assert not _calls_contain(calls, "trust.json")
+    assert _calls_contain(calls, "hasTrustDialogAccepted")
+    assert _calls_contain(calls, "app-server-daemon")
+
+
+def test_up_skips_claude_trust_when_claude_code_is_not_selected(
+    tmp_path: Path, isolated_home, fake_msb
+):
+    """A selection without claude-code does not run the Claude trust helper."""
+    workspace = isolated_home / "project"
+    workspace.mkdir()
+    _write_project_config(workspace, ["codex", "opencode", "pi"])
+
+    result = runner.invoke(app, ["up", "--workspace", str(workspace)])
+
+    assert result.exit_code == 0
+    calls = fake_msb["calls"]
+    assert not _calls_contain(calls, "hasTrustDialogAccepted")
+    assert _calls_contain(calls, "trust.json")
+    assert _calls_contain(calls, "app-server-daemon")
+
+
+def test_up_skips_codex_repair_when_codex_is_not_selected(
+    tmp_path: Path, isolated_home, fake_msb
+):
+    """A selection without codex does not run the codex daemon repair."""
+    workspace = isolated_home / "project"
+    workspace.mkdir()
+    _write_project_config(workspace, ["claude-code", "opencode", "pi"])
+
+    result = runner.invoke(app, ["up", "--workspace", str(workspace)])
+
+    assert result.exit_code == 0
+    calls = fake_msb["calls"]
+    assert not _calls_contain(calls, "app-server-daemon")
+    assert _calls_contain(calls, "trust.json")
+    assert _calls_contain(calls, "hasTrustDialogAccepted")
+
+
+def test_up_runs_trust_helpers_with_default_selection(
+    tmp_path: Path, isolated_home, fake_msb
+):
+    """The default selection runs all three trust and repair helpers."""
+    workspace = isolated_home / "project"
+    workspace.mkdir()
+
+    result = runner.invoke(app, ["up", "--workspace", str(workspace)])
+
+    assert result.exit_code == 0
+    calls = fake_msb["calls"]
+    assert _calls_contain(calls, "trust.json")
+    assert _calls_contain(calls, "hasTrustDialogAccepted")
+    assert _calls_contain(calls, "app-server-daemon")
+
+
+def test_up_reports_broken_harness_definition_before_side_effects(
+    tmp_path: Path, isolated_home, fake_msb
+):
+    """A broken project definition stops `up` with exit code 1 and no boot."""
+    workspace = isolated_home / "project"
+    broken = workspace / ".agent-circus" / "harnesses" / "pi"
+    broken.mkdir(parents=True)
+    (broken / "harness.toml").write_bytes(b"name = ")
+
+    result = runner.invoke(app, ["up", "--workspace", str(workspace)])
+
+    assert result.exit_code == 1
+    assert "Error:" in result.output
+    assert not [call for call in fake_msb["calls"] if call[0] in ("run", "start")]
 
 
 def _run_claude_trust_script(

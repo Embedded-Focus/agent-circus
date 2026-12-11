@@ -13,6 +13,7 @@ from types import SimpleNamespace
 from typing import cast
 
 import pytest
+from harness_helpers import builtin_selection
 
 from agent_circus.config import ROUTER_GUEST_PORT, parse_config
 from agent_circus.drift import (
@@ -146,7 +147,7 @@ def test_missing_agent_config_mounts_reports_missing_guest_paths(tmp_path, monke
     (home / ".claude").mkdir(parents=True)
     monkeypatch.setenv("HOME", str(home))
     binds = [(str(home / ".codex"), "/root/.codex")]
-    missing = missing_agent_config_mounts(binds)
+    missing = missing_agent_config_mounts(binds, builtin_selection(tmp_path))
     assert missing == ["/root/.claude"]
 
 
@@ -155,7 +156,7 @@ def test_missing_agent_config_mounts_empty_when_all_mounted(tmp_path, monkeypatc
     (home / ".codex").mkdir(parents=True)
     monkeypatch.setenv("HOME", str(home))
     binds = [(str(home / ".codex"), "/root/.codex")]
-    assert missing_agent_config_mounts(binds) == []
+    assert missing_agent_config_mounts(binds, builtin_selection(tmp_path)) == []
 
 
 def test_missing_agent_skill_mounts_strips_ro_options(tmp_path, monkeypatch):
@@ -166,8 +167,10 @@ def test_missing_agent_skill_mounts_strips_ro_options(tmp_path, monkeypatch):
     monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "xdg-data"))
     config = parse_config({})
     binds = [(str(skills), "/root/.pi/agent/skills")]
-    assert missing_agent_skill_mounts(config, binds) == []
-    assert missing_agent_skill_mounts(config, []) == ["/root/.pi/agent/skills"]
+    assert missing_agent_skill_mounts(config, binds, builtin_selection(tmp_path)) == []
+    assert missing_agent_skill_mounts(config, [], builtin_selection(tmp_path)) == [
+        "/root/.pi/agent/skills"
+    ]
 
 
 # --- Caller parity: lifecycle helper and doctor check ------------------------------
@@ -283,7 +286,9 @@ def test_mount_rules_agree_across_both_callers(tmp_path, monkeypatch):
             }
         }
     )
-    doctor_result = check_sandbox_mounts(config, tmp_path, inspect_json)
+    doctor_result = check_sandbox_mounts(
+        config, tmp_path, inspect_json, builtin_selection(tmp_path)
+    )
     assert doctor_result.status.value == "warn"
     records = captured_cli_warnings(
         lambda: _warn_on_mount_drift(
@@ -309,7 +314,9 @@ def test_mount_rules_agree_across_both_callers(tmp_path, monkeypatch):
     )
     parsed = parse_inspect_bind_mounts(inspect_json)
     assert worktree_mirror_mount_missing(config, tmp_path, parsed) is False
-    doctor_result = check_sandbox_mounts(config, tmp_path, inspect_json)
+    doctor_result = check_sandbox_mounts(
+        config, tmp_path, inspect_json, builtin_selection(tmp_path)
+    )
     assert doctor_result.status.value == "pass"
 
 

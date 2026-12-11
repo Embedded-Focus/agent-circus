@@ -6,10 +6,10 @@ from types import SimpleNamespace
 from typing import cast
 
 import pytest
+from harness_helpers import builtin_selection
 
 import agent_circus.doctor as doctor_module
 from agent_circus.config import (
-    AGENT_CONFIG_DIR_MOUNTS,
     ROUTER_GUEST_PORT,
     AgentCircusConfig,
     parse_config,
@@ -583,6 +583,11 @@ def test_collect_results_order_is_stable(isolated_doctor):
 # --- Workspace and port checks (commit 2) ------------------------------------
 
 
+def _selection(tmp_path):
+    """Selection of the four built-in harnesses for *tmp_path*."""
+    return builtin_selection(tmp_path)
+
+
 def _isolate_home_with_agent_dirs(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -592,8 +597,8 @@ def _isolate_home_with_agent_dirs(
     assert a clean PASS.
     """
     home = tmp_path / "home"
-    for below_home, _guest in AGENT_CONFIG_DIR_MOUNTS.values():
-        (home / below_home).mkdir(parents=True)
+    for _name, mapping in builtin_selection(tmp_path).config_mounts():
+        (home / mapping.below_home).mkdir(parents=True)
     monkeypatch.setenv("HOME", str(home))
 
 
@@ -606,7 +611,7 @@ def test_check_config_paths_passes_when_all_present(tmp_path, monkeypatch):
         }
     )
     (tmp_path / "extra").mkdir()
-    result = check_config_paths(config, tmp_path)
+    result = check_config_paths(config, tmp_path, _selection(tmp_path))
     assert result.status is PASS
 
 
@@ -614,7 +619,7 @@ def test_check_config_paths_fails_on_missing_mount_source(tmp_path):
     config = parse_config(
         {"msb": {"mounts": {".": "/workspace", str(tmp_path / "gone"): "/data"}}}
     )
-    result = check_config_paths(config, tmp_path)
+    result = check_config_paths(config, tmp_path, _selection(tmp_path))
     assert result.status is FAIL
     assert result.detail is not None
     assert str(tmp_path / "gone") in result.detail
@@ -626,7 +631,7 @@ def test_check_config_paths_fails_on_non_directory_source(tmp_path):
     config = parse_config(
         {"msb": {"mounts": {".": "/workspace", str(source): "/data"}}}
     )
-    result = check_config_paths(config, tmp_path)
+    result = check_config_paths(config, tmp_path, _selection(tmp_path))
     assert result.status is FAIL
     assert "not a directory" in (result.detail or "")
 
@@ -636,7 +641,7 @@ def test_check_config_paths_passes_with_missing_agent_config_dir(tmp_path, monke
     home.mkdir()
     monkeypatch.setenv("HOME", str(home))
     config = parse_config({"msb": {"mounts": {".": "/workspace"}}})
-    result = check_config_paths(config, tmp_path)
+    result = check_config_paths(config, tmp_path, _selection(tmp_path))
     assert result.status is PASS
     assert result.summary == "All required host paths exist."
     assert str(home / ".claude") in (result.detail or "")
@@ -837,6 +842,31 @@ def test_check_ports_forwarded_ignores_sandbox_owned_ports():
         assert result.status is PASS
     finally:
         blocker.close()
+
+
+def test_doctor_reports_invalid_harness_selection(tmp_path, monkeypatch):
+    """A broken harness definition fails config.parse; the other config
+    checks still run."""
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    (tmp_path / ".git").mkdir()
+    broken = tmp_path / ".agent-circus" / "harnesses" / "pi"
+    broken.mkdir(parents=True)
+    (broken / "harness.toml").write_bytes(b"name = ")
+    monkeypatch.setattr(
+        doctor_module,
+        "resolve_msb_binary",
+        lambda _binary: (_ for _ in ()).throw(MsbNotFoundError("No msb binary found")),
+    )
+    context = doctor_module.build_context(tmp_path)
+    assert context.harnesses is None
+    assert context.harness_error is not None
+    results = collect_results(context)
+    by_id = {r.check_id: r for r in results}
+    assert by_id["config.parse"].status is FAIL
+    assert "harness definition" in by_id["config.parse"].summary
+    assert by_id["config.paths"].status is PASS
 
 
 def test_collect_results_full_order_with_config_and_no_msb(tmp_path, monkeypatch):
