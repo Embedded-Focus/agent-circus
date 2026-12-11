@@ -99,3 +99,8 @@ class BuildEngineError(AgentCircusError):
 
 class OciError(AgentCircusError):
     """Raised when an image cannot be pulled, read, or written."""
+
+
+class BaseChangeDeclined(OciError):
+    """The user or the caller did not accept a base image with a new
+    major version."""

@@ -313,3 +313,56 @@ def make_client(fake: FakeRegistry, tag: str = "1") -> RegistryClient:
         scheme="http",
         timeout=5.0,
     )
+
+
+def add_image_with_label(fake: FakeRegistry, label_value: str) -> str:
+    """Add an amd64 index image whose config carries an image-api label.
+
+    :param fake: Registry to extend; the image is served under the tag
+        ``1`` and its manifest also under its digest.
+    :param label_value: Value of the ``io.agent-circus.image-api`` label.
+    :returns: The manifest digest of the platform manifest.
+    """
+    layer_content = b"amd64-layer-content"
+    layer_blob = gzip.compress(layer_content)
+    config = {
+        "architecture": "amd64",
+        "os": "linux",
+        "config": {"Labels": {"io.agent-circus.image-api": label_value}},
+        "rootfs": {"type": "layers", "diff_ids": [sha256_hex(layer_content)]},
+    }
+    config_bytes = json.dumps(config).encode()
+    manifest = {
+        "schemaVersion": 2,
+        "mediaType": MANIFEST_MEDIA_TYPE,
+        "config": {
+            "mediaType": CONFIG_MEDIA_TYPE,
+            "digest": sha256_hex(config_bytes),
+            "size": len(config_bytes),
+        },
+        "layers": [
+            {
+                "mediaType": LAYER_MEDIA_TYPE,
+                "digest": sha256_hex(layer_blob),
+                "size": len(layer_blob),
+            }
+        ],
+    }
+    manifest_bytes = json.dumps(manifest).encode()
+    digest = sha256_hex(manifest_bytes)
+    fake.manifests[digest] = (MANIFEST_MEDIA_TYPE, manifest_bytes)
+    fake.blobs[sha256_hex(config_bytes)] = config_bytes
+    fake.blobs[sha256_hex(layer_blob)] = layer_blob
+    index = {
+        "schemaVersion": 2,
+        "manifests": [
+            {
+                "digest": digest,
+                "mediaType": MANIFEST_MEDIA_TYPE,
+                "platform": {"os": "linux", "architecture": "amd64"},
+            }
+        ],
+    }
+    index_bytes = json.dumps(index).encode()
+    fake.manifests["1"] = (INDEX_MEDIA_TYPE, index_bytes)
+    return digest

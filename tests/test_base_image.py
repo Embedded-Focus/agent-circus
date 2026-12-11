@@ -9,7 +9,12 @@ from typing import Any, cast
 
 import pytest
 from harness_helpers import FakeInvoker
-from oci_helpers import FakeRegistry, add_index_image, make_client
+from oci_helpers import (
+    FakeRegistry,
+    add_image_with_label,
+    add_index_image,
+    make_client,
+)
 
 from agent_circus.base_image import (
     BASE_TAG_REPOSITORY,
@@ -59,69 +64,11 @@ def _pull_from_fake(oci_registry: FakeRegistry, tmp_path: Path, **kwargs: Any):
     return cache, pulled
 
 
-def _fake_registry_with_label(oci_registry: FakeRegistry, label_value: str) -> None:
-    """Rebuild the fake image with an image-api label on the config."""
-    import gzip
-
-    from oci_helpers import (
-        CONFIG_MEDIA_TYPE,
-        LAYER_MEDIA_TYPE,
-        MANIFEST_MEDIA_TYPE,
-        sha256_hex,
-    )
-
-    layer_content = b"amd64-layer-content"
-    layer_blob = gzip.compress(layer_content)
-    config = {
-        "architecture": "amd64",
-        "os": "linux",
-        "config": {"Labels": {"io.agent-circus.image-api": label_value}},
-        "rootfs": {"type": "layers", "diff_ids": [sha256_hex(layer_content)]},
-    }
-    config_bytes = json.dumps(config).encode()
-    manifest = {
-        "schemaVersion": 2,
-        "mediaType": MANIFEST_MEDIA_TYPE,
-        "config": {
-            "mediaType": CONFIG_MEDIA_TYPE,
-            "digest": sha256_hex(config_bytes),
-            "size": len(config_bytes),
-        },
-        "layers": [
-            {
-                "mediaType": LAYER_MEDIA_TYPE,
-                "digest": sha256_hex(layer_blob),
-                "size": len(layer_blob),
-            }
-        ],
-    }
-    manifest_bytes = json.dumps(manifest).encode()
-    digest = sha256_hex(manifest_bytes)
-    oci_registry.manifests["amd64"] = (MANIFEST_MEDIA_TYPE, manifest_bytes)
-    oci_registry.manifests[digest] = (MANIFEST_MEDIA_TYPE, manifest_bytes)
-    oci_registry.blobs[sha256_hex(config_bytes)] = config_bytes
-    oci_registry.blobs[sha256_hex(layer_blob)] = layer_blob
-    index = {
-        "schemaVersion": 2,
-        "manifests": [
-            {
-                "digest": digest,
-                "mediaType": MANIFEST_MEDIA_TYPE,
-                "platform": {"os": "linux", "architecture": "amd64"},
-            }
-        ],
-    }
-    index_bytes = json.dumps(index).encode()
-    oci_registry.manifests["1"] = (
-        "application/vnd.oci.image.index.v1+json",
-        index_bytes,
-    )
-
-
 def _store_pulled_base(
     oci_registry: FakeRegistry,
     tmp_path: Path,
     reference: str,
+    image_api: str = "1.0.0-rc.2",
 ) -> None:
     """Pull the fake image and write the state file for it."""
     from agent_circus.oci.state import BaseImageState
@@ -131,7 +78,7 @@ def _store_pulled_base(
         reference=reference,
         manifest_digest=pulled.manifest_digest,
         platform="linux/amd64",
-        image_api="1.0.0-rc.2",
+        image_api=image_api,
         pulled_at="2026-12-11T00:00:00Z",
     )
     save_base_state(_state_path(tmp_path), state)
@@ -140,7 +87,7 @@ def _store_pulled_base(
 def test_ensure_stored_base_pulls_and_saves_state_when_none_stored(
     oci_registry: FakeRegistry, tmp_path: Path
 ) -> None:
-    _fake_registry_with_label(oci_registry, "1.0.0-rc.2")
+    add_image_with_label(oci_registry, "1.0.0-rc.2")
     reference = f"{oci_registry.host}/test/app:1"
     cache = BlobCache(tmp_path / "blobs")
 
@@ -166,7 +113,7 @@ def test_ensure_stored_base_pulls_and_saves_state_when_none_stored(
 def test_ensure_stored_base_uses_cache_without_network(
     oci_registry: FakeRegistry, tmp_path: Path
 ) -> None:
-    _fake_registry_with_label(oci_registry, "1.0.0-rc.2")
+    add_image_with_label(oci_registry, "1.0.0-rc.2")
     reference = f"{oci_registry.host}/test/app:1"
     cache = BlobCache(tmp_path / "blobs")
 
@@ -196,7 +143,7 @@ def test_ensure_stored_base_uses_cache_without_network(
 def test_ensure_stored_base_pulls_again_when_reference_changes(
     oci_registry: FakeRegistry, tmp_path: Path
 ) -> None:
-    _fake_registry_with_label(oci_registry, "1.0.0-rc.2")
+    add_image_with_label(oci_registry, "1.0.0-rc.2")
     reference = f"{oci_registry.host}/test/app:1"
     other = f"{oci_registry.host}/test/other:1"
     _store_pulled_base(oci_registry, tmp_path, reference)
@@ -216,7 +163,7 @@ def test_ensure_stored_base_pulls_again_when_reference_changes(
 def test_ensure_stored_base_pulls_again_when_layer_blob_missing(
     oci_registry: FakeRegistry, tmp_path: Path
 ) -> None:
-    _fake_registry_with_label(oci_registry, "1.0.0-rc.2")
+    add_image_with_label(oci_registry, "1.0.0-rc.2")
     reference = f"{oci_registry.host}/test/app:1"
     _store_pulled_base(oci_registry, tmp_path, reference)
     cache = BlobCache(tmp_path / "blobs")
@@ -253,7 +200,7 @@ def test_ensure_stored_base_rejects_missing_label(
 def test_ensure_stored_base_rejects_other_major(
     oci_registry: FakeRegistry, tmp_path: Path
 ) -> None:
-    _fake_registry_with_label(oci_registry, "2.0.0")
+    add_image_with_label(oci_registry, "2.0.0")
     reference = f"{oci_registry.host}/test/app:1"
     cache = BlobCache(tmp_path / "blobs")
     with pytest.raises(
@@ -274,7 +221,7 @@ def test_ensure_stored_base_rejects_other_major(
 def test_stored_base_msb_tag_uses_manifest_digest_prefix(
     oci_registry: FakeRegistry, tmp_path: Path
 ) -> None:
-    _fake_registry_with_label(oci_registry, "1.0.0-rc.2")
+    add_image_with_label(oci_registry, "1.0.0-rc.2")
     reference = f"{oci_registry.host}/test/app:1"
     _store_pulled_base(oci_registry, tmp_path, reference)
     cache = BlobCache(tmp_path / "blobs")
@@ -314,7 +261,7 @@ def _image_inspect_args(tag: str) -> list[str]:
 def test_ensure_base_loaded_skips_load_when_tag_exists(
     oci_registry: FakeRegistry, tmp_path: Path
 ) -> None:
-    _fake_registry_with_label(oci_registry, "1.0.0-rc.2")
+    add_image_with_label(oci_registry, "1.0.0-rc.2")
     reference = f"{oci_registry.host}/test/app:1"
     _store_pulled_base(oci_registry, tmp_path, reference)
     cache = BlobCache(tmp_path / "blobs")
@@ -335,7 +282,7 @@ def test_ensure_base_loaded_loads_and_deletes_archive(
 ) -> None:
     from agent_circus.images import build_load_args
 
-    _fake_registry_with_label(oci_registry, "1.0.0-rc.2")
+    add_image_with_label(oci_registry, "1.0.0-rc.2")
     reference = f"{oci_registry.host}/test/app:1"
     _store_pulled_base(oci_registry, tmp_path, reference)
     cache = BlobCache(tmp_path / "blobs")
@@ -356,7 +303,7 @@ def test_ensure_base_loaded_loads_and_deletes_archive(
 def test_ensure_base_loaded_deletes_archive_when_load_fails(
     oci_registry: FakeRegistry, tmp_path: Path
 ) -> None:
-    _fake_registry_with_label(oci_registry, "1.0.0-rc.2")
+    add_image_with_label(oci_registry, "1.0.0-rc.2")
     reference = f"{oci_registry.host}/test/app:1"
     _store_pulled_base(oci_registry, tmp_path, reference)
     cache = BlobCache(tmp_path / "blobs")
