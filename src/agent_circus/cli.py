@@ -25,7 +25,6 @@ from . import __version__
 from . import doctor as doctor_module
 from .config import (
     ADDITIONAL_DIRS_GUEST_BASE,
-    AGENT_CONFIG_FILE_COPIES,
     DEFAULT_PORT_HOST,
     DEFAULT_PROXY_PORT,
     DEFAULT_WORKDIR,
@@ -49,10 +48,7 @@ from .config import (
     exposed_routes,
     load_config,
     load_hook_script,
-    missing_harness_config_dir,
     proxy_url,
-    resolve_agent_config_mounts,
-    resolve_agent_skill_mounts,
     resolve_agent_workdir,
     resolve_mounts,
     resolve_proxy_port,
@@ -90,6 +86,7 @@ from .exceptions import (
     AgentCircusError,
     BuildEngineError,
     ConfigurationError,
+    HarnessError,
     MsbCommandError,
 )
 from .exec_ import (
@@ -125,6 +122,14 @@ from .gitworktree import (
     git_wrapper_script,
     has_sandbox_worktrees,
     repair_guest_path_worktrees,
+)
+from .harness import (
+    SelectedHarnesses,
+    agent_config_file_copies,
+    missing_harness_config_dir,
+    resolve_agent_config_mounts,
+    resolve_agent_skill_mounts,
+    select_harnesses,
 )
 from .hooks import (
     EXIT_RUNNER_FAILED,
@@ -2111,20 +2116,44 @@ def _copy_into_guest(
     invoker.run(build_copy_args(name, source, guest_path))
 
 
-def _ensure_agent_config_copies(invoker: MsbInvoker, name: str) -> None:
+def _select_harnesses_or_exit(
+    config: AgentCircusConfig, workspace: Path
+) -> SelectedHarnesses:
+    """Load the harness selection for a workspace, or stop with an error.
+
+    Only code paths that create, start, or check a sandbox (and ``exec``)
+    call this. Commands such as ``rm``, ``ps``, and ``logs`` keep working
+    when a definition is broken.
+
+    :param config: Resolved agent-circus configuration.
+    :param workspace: Workspace directory (absolute host path).
+    :returns: The selected harnesses.
+    :raises typer.Exit: On a ``HarnessError``, after printing the message.
+    """
+    try:
+        return select_harnesses(config.harnesses, workspace)
+    except HarnessError as e:
+        typer.echo(f"Error: {e}", err=True)
+        raise typer.Exit(code=1) from e
+
+
+def _ensure_agent_config_copies(
+    invoker: MsbInvoker, name: str, harnesses: SelectedHarnesses
+) -> None:
     """Copy host agent harness config files into the guest (one-way).
 
-    Refreshes every entry of :data:`AGENT_CONFIG_FILE_COPIES` after boot or
-    start so the guest sees the host's current settings. Host files that do
-    not exist are skipped silently (the harness starts without them, as
-    before); a failed ``msb copy`` warns and leaves the previous guest copy
-    in place. The copies are best-effort and never block the boot.
+    Refreshes every entry of the selection's config copies after boot or
+    start so the guest sees the host's current settings. Host files that
+    do not exist are skipped silently (the harness starts without them,
+    as before); a failed ``msb copy`` warns and leaves the previous guest
+    copy in place. The copies are best-effort and never block the boot.
 
     :param invoker: Invoker bound to the resolved msb binary.
     :param name: Sandbox name.
+    :param harnesses: The selected harnesses.
     """
     home = Path.home()
-    for harness, below_home, guest in AGENT_CONFIG_FILE_COPIES:
+    for harness, below_home, guest in agent_config_file_copies(harnesses):
         host_file = home / below_home
         if not host_file.is_file():
             logger.debug(
@@ -2157,7 +2186,9 @@ def _system_skill_mounts(
     return resolve_system_skill_mounts(config, create=create)
 
 
-def _warn_on_agent_config_mount_drift(invoker: MsbInvoker, name: str) -> None:
+def _warn_on_agent_config_mount_drift(
+    invoker: MsbInvoker, name: str, harnesses: SelectedHarnesses
+) -> None:
     """Warn when an expected agent config-dir mount is missing.
 
     msb fixes mounts at sandbox creation, so adding a config directory
@@ -2167,8 +2198,9 @@ def _warn_on_agent_config_mount_drift(invoker: MsbInvoker, name: str) -> None:
 
     :param invoker: Invoker bound to the resolved msb binary.
     :param name: Sandbox name to inspect.
+    :param harnesses: The selected harnesses.
     """
-    if not resolve_agent_config_mounts(warn_missing=False):
+    if not resolve_agent_config_mounts(harnesses, warn_missing=False):
         return
     try:
         result = invoker.run(build_inspect_args(name))
@@ -2176,7 +2208,7 @@ def _warn_on_agent_config_mount_drift(invoker: MsbInvoker, name: str) -> None:
     except (MsbCommandError, ConfigurationError) as e:
         logger.debug("Agent config mount drift check for %s failed: %s", name, e)
         return
-    missing = missing_agent_config_mounts(binds)
+    missing = missing_agent_config_mounts(binds, harnesses)
     if not missing:
         return
     logger.warning(
@@ -2190,7 +2222,10 @@ def _warn_on_agent_config_mount_drift(invoker: MsbInvoker, name: str) -> None:
 
 
 def _warn_on_agent_skill_mount_drift(
-    invoker: MsbInvoker, config: AgentCircusConfig, name: str
+    invoker: MsbInvoker,
+    config: AgentCircusConfig,
+    name: str,
+    harnesses: SelectedHarnesses,
 ) -> None:
     """Warn when an expected skill directory mount is missing.
 
@@ -2204,8 +2239,9 @@ def _warn_on_agent_skill_mount_drift(
     :param invoker: Invoker bound to the resolved msb binary.
     :param config: Resolved agent-circus configuration.
     :param name: Sandbox name to inspect.
+    :param harnesses: The selected harnesses.
     """
-    expected = resolve_agent_skill_mounts() + resolve_system_skill_mounts(
+    expected = resolve_agent_skill_mounts(harnesses) + resolve_system_skill_mounts(
         config, create=False
     )
     if not expected:
@@ -2216,7 +2252,7 @@ def _warn_on_agent_skill_mount_drift(
     except (MsbCommandError, ConfigurationError) as e:
         logger.debug("Agent skill mount drift check for %s failed: %s", name, e)
         return
-    missing = missing_agent_skill_mounts(config, binds)
+    missing = missing_agent_skill_mounts(config, binds, harnesses)
     if not missing:
         return
     logger.warning(
@@ -2302,8 +2338,9 @@ def _ensure_ssh_files(
 ) -> None:
     """Copy the configured SSH config/known_hosts into the guest (one-way).
 
-    Like :data:`AGENT_CONFIG_FILE_COPIES`: host edits are picked up after
-    every boot/start/reuse, guest-side edits are lost on the next refresh.
+    Like the harness config copies: host edits are picked up after
+    every boot/start/reuse, guest-side edits are lost on the next
+    refresh.
     Best-effort: missing host files warn and are skipped; failed copies
     warn and keep the previous guest copy. Never blocks the boot.
 
@@ -3342,6 +3379,9 @@ def _ensure_sandbox_running(
     # and the exec path that boots on demand. The linked-worktree guard
     # is a pure host check and stays first.
     _fail_on_linked_worktree(workspace)
+    # A broken harness definition stops the command before its first
+    # side effect; `rm`, `ps`, and `logs` do not load the selection.
+    harnesses = _select_harnesses_or_exit(config, workspace)
     if target is None:
         try:
             target = resolve_workspace_project_target(
@@ -3390,17 +3430,20 @@ def _ensure_sandbox_running(
     existing = {s.name: s for s in sandboxes}.get(name)
     if existing is not None and (existing.status or "").lower() == "running":
         logger.info("Sandbox %s is already running; reusing it.", name)
-        _ensure_pi_trust(invoker, config, name, workspace)
-        _ensure_agent_config_copies(invoker, name)
+        if harnesses.is_selected("pi"):
+            _ensure_pi_trust(invoker, config, name, workspace)
+        _ensure_agent_config_copies(invoker, name, harnesses)
         _ensure_host_entries(invoker, config, name)
-        _ensure_claude_trust(invoker, config, name, workspace)
-        _repair_codex_daemon(invoker, name)
+        if harnesses.is_selected("claude-code"):
+            _ensure_claude_trust(invoker, config, name, workspace)
+        if harnesses.is_selected("codex"):
+            _repair_codex_daemon(invoker, name)
         _ensure_ssh_files(invoker, config, name)
         _ensure_git_config(invoker, config, name)
         _ensure_git_wrapper(invoker, config, name, workspace)
         _check_ssh_agent(invoker, config, name)
-        _warn_on_agent_config_mount_drift(invoker, name)
-        _warn_on_agent_skill_mount_drift(invoker, config, name)
+        _warn_on_agent_config_mount_drift(invoker, name, harnesses)
+        _warn_on_agent_skill_mount_drift(invoker, config, name, harnesses)
         _warn_on_port_drift(invoker, config, name)
         _warn_on_disk_drift(invoker, config, name)
         _warn_on_mount_drift(invoker, config, name, workspace)
@@ -3433,17 +3476,20 @@ def _ensure_sandbox_running(
             invoker.run(build_start_args(name))
         except MsbCommandError as e:
             _exit_on_boot_error(e)
-        _ensure_pi_trust(invoker, config, name, workspace)
-        _ensure_agent_config_copies(invoker, name)
+        if harnesses.is_selected("pi"):
+            _ensure_pi_trust(invoker, config, name, workspace)
+        _ensure_agent_config_copies(invoker, name, harnesses)
         _ensure_host_entries(invoker, config, name)
-        _ensure_claude_trust(invoker, config, name, workspace)
-        _repair_codex_daemon(invoker, name)
+        if harnesses.is_selected("claude-code"):
+            _ensure_claude_trust(invoker, config, name, workspace)
+        if harnesses.is_selected("codex"):
+            _repair_codex_daemon(invoker, name)
         _ensure_ssh_files(invoker, config, name)
         _ensure_git_config(invoker, config, name)
         _ensure_git_wrapper(invoker, config, name, workspace)
         _check_ssh_agent(invoker, config, name)
-        _warn_on_agent_config_mount_drift(invoker, name)
-        _warn_on_agent_skill_mount_drift(invoker, config, name)
+        _warn_on_agent_config_mount_drift(invoker, name, harnesses)
+        _warn_on_agent_skill_mount_drift(invoker, config, name, harnesses)
         _warn_on_port_drift(invoker, config, name)
         _warn_on_disk_drift(invoker, config, name)
         _warn_on_mount_drift(invoker, config, name, workspace)
@@ -3503,8 +3549,8 @@ def _ensure_sandbox_running(
                     cpus=config.sandbox.cpus,
                     mounts=(
                         effective_mounts(config, workspace)
-                        + resolve_agent_config_mounts()
-                        + resolve_agent_skill_mounts()
+                        + resolve_agent_config_mounts(harnesses)
+                        + resolve_agent_skill_mounts(harnesses)
                         + _system_skill_mounts(config, create=True)
                     ),
                     net=config.network.mode,
@@ -3545,11 +3591,14 @@ def _ensure_sandbox_running(
                 )
                 raise typer.Exit(code=1) from e
             _exit_on_boot_error(e)
-        _ensure_pi_trust(invoker, config, name, workspace)
-        _ensure_agent_config_copies(invoker, name)
+        if harnesses.is_selected("pi"):
+            _ensure_pi_trust(invoker, config, name, workspace)
+        _ensure_agent_config_copies(invoker, name, harnesses)
         _ensure_host_entries(invoker, config, name)
-        _ensure_claude_trust(invoker, config, name, workspace)
-        _repair_codex_daemon(invoker, name)
+        if harnesses.is_selected("claude-code"):
+            _ensure_claude_trust(invoker, config, name, workspace)
+        if harnesses.is_selected("codex"):
+            _repair_codex_daemon(invoker, name)
         _ensure_ssh_files(invoker, config, name)
         _ensure_git_config(invoker, config, name)
         _ensure_git_wrapper(invoker, config, name, workspace)
@@ -3953,6 +4002,8 @@ def start(
     """Start the workspace project sandbox and verify dockerd readiness."""
     _fail_on_linked_worktree(workspace)
     config, invoker = _resolve_invoker(workspace)
+    # A broken harness definition stops the start before any side effect.
+    harnesses = _select_harnesses_or_exit(config, workspace)
     # Ownership before mount repair and port checks: both have effects
     # a foreign-workspace conflict must not trigger.
     try:
@@ -3982,8 +4033,9 @@ def start(
         invoker.run(build_start_args(name))
     except MsbCommandError as e:
         _exit_on_boot_error(e)
-    _ensure_agent_config_copies(invoker, name)
-    _ensure_claude_trust(invoker, config, name, workspace)
+    _ensure_agent_config_copies(invoker, name, harnesses)
+    if harnesses.is_selected("claude-code"):
+        _ensure_claude_trust(invoker, config, name, workspace)
     _ensure_host_entries(invoker, config, name)
     _ensure_ssh_files(invoker, config, name)
     _ensure_git_config(invoker, config, name)
@@ -4221,9 +4273,12 @@ def exec_(
         raise typer.Exit(code=1) from e
     name = target.identity.sandbox_name
     cmd = list(command) if command else list(config.agent.command)
+    # exec loads the definitions twice (here and in _ensure_sandbox_running);
+    # the files are small.
+    harnesses = _select_harnesses_or_exit(config, workspace)
     # Only a harness that starts here cares about its missing folder; a
     # missing ~/.claude or ~/.codex is not a problem for other harnesses.
-    missing = missing_harness_config_dir(cmd)
+    missing = missing_harness_config_dir(cmd, harnesses)
     if missing is not None:
         harness, host_dir = missing
         logger.warning(

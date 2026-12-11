@@ -808,3 +808,138 @@ def select_harnesses(
     )
     _check_clashes(selected)
     return SelectedHarnesses(selected)
+
+
+def _host_home(environ: Mapping[str, str] | None = None) -> Path:
+    """Return the host home folder for config lookups.
+
+    :param environ: Environment mapping for the ``$HOME`` lookup,
+        defaults to :data:`os.environ`.
+    :returns: The home folder the mappings resolve against.
+    """
+    env = os.environ if environ is None else environ
+    return Path(env.get("HOME", str(Path.home())))
+
+
+def resolve_agent_config_mounts(
+    harnesses: SelectedHarnesses,
+    environ: Mapping[str, str] | None = None,
+    *,
+    warn_missing: bool = True,
+) -> list[tuple[str, str]]:
+    """Return bind mounts for existing agent harness config directories.
+
+    Iterates the config mounts of the selection, keeps every entry whose
+    host directory (``$HOME/<dir>``) exists, and logs each missing one at
+    debug level. Most users work with one harness only, so a missing
+    folder of another harness is not a problem; ``exec`` warns when it
+    starts a harness whose folder is missing. Guest paths assume the
+    agent-circus image's root user.
+
+    :param harnesses: The selected harnesses.
+    :param environ: Environment mapping for the ``$HOME`` lookup,
+        defaults to :data:`os.environ`.
+    :param warn_missing: Log missing directories at debug level; callers
+        that only need the mount list pass ``False``.
+    :returns: ``(host directory, guest path)`` pairs in harness name
+        order.
+    """
+    home = _host_home(environ)
+    mounts: list[tuple[str, str]] = []
+    for harness, mapping in harnesses.config_mounts():
+        host_dir = mapping.host_path(home)
+        if not host_dir.is_dir():
+            if warn_missing:
+                logger.debug(
+                    "Host config directory %s for %s not found; skipping its "
+                    "sandbox mount (the harness starts without host config and "
+                    "credentials). Log in inside the guest or create the "
+                    "directory, then re-create the sandbox: agent-circus rm -f "
+                    "&& agent-circus up.",
+                    host_dir,
+                    harness,
+                )
+            continue
+        mounts.append((str(host_dir), mapping.guest))
+    return mounts
+
+
+def missing_harness_config_dir(
+    command: list[str],
+    harnesses: SelectedHarnesses,
+    environ: Mapping[str, str] | None = None,
+) -> tuple[str, Path] | None:
+    """Check whether a command starts a harness with a missing config dir.
+
+    Looks at the base name of the command's first word, resolves the
+    owning harness through the selection's command links, and checks the
+    harness's host config directories from its definition.
+
+    :param command: The command argv that ``exec`` will run.
+    :param harnesses: The selected harnesses.
+    :param environ: Environment mapping for the ``$HOME`` lookup,
+        defaults to :data:`os.environ`.
+    :returns: ``(harness, host directory)`` when the command starts a
+        selected harness whose first config folder below ``$HOME`` does
+        not exist, else ``None``.
+    """
+    if not command:
+        return None
+    harness = harnesses.command_owners().get(Path(command[0]).name)
+    if harness is None:
+        return None
+    mounts = [mapping for name, mapping in harnesses.config_mounts() if name == harness]
+    if not mounts:
+        return None
+    home = _host_home(environ)
+    host_dir = mounts[0].host_path(home)
+    if host_dir.is_dir():
+        return None
+    return harness, host_dir
+
+
+def resolve_agent_skill_mounts(
+    harnesses: SelectedHarnesses,
+    environ: Mapping[str, str] | None = None,
+) -> list[tuple[str, str]]:
+    """Return read-only bind mounts for existing user skill directories.
+
+    Iterates the skill mounts of the selection, keeps every entry whose
+    host directory (``$HOME/<dir>``) exists, and appends ``:ro`` to the
+    guest path so agents in the sandbox cannot change skills that also
+    run on the host. A missing directory is normal and only logged at
+    debug level. Guest paths assume the agent-circus image's root user.
+
+    :param harnesses: The selected harnesses.
+    :param environ: Environment mapping for the ``$HOME`` lookup,
+        defaults to :data:`os.environ`.
+    :returns: ``(host directory, guest path)`` pairs in harness name
+        order; each guest path carries the ``:ro`` read-only option.
+    """
+    home = _host_home(environ)
+    mounts: list[tuple[str, str]] = []
+    for _harness, mapping in harnesses.skill_mounts():
+        host_dir = mapping.host_path(home)
+        if not host_dir.is_dir():
+            logger.debug(
+                "Host skill directory %s not found; skipping its sandbox mount.",
+                host_dir,
+            )
+            continue
+        mounts.append((str(host_dir), f"{mapping.guest}:ro"))
+    return mounts
+
+
+def agent_config_file_copies(
+    harnesses: SelectedHarnesses,
+) -> list[tuple[str, str, str]]:
+    """Return the host config files copied into the guest one-way.
+
+    :param harnesses: The selected harnesses.
+    :returns: ``(harness, path below $HOME, guest path)`` entries in
+        harness name order.
+    """
+    return [
+        (harness, mapping.below_home, mapping.guest)
+        for harness, mapping in harnesses.config_copies()
+    ]
