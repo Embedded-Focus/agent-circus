@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+import subprocess
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
+from typing import Any, cast
 
 from agent_circus.config import HarnessesConfig
 from agent_circus.harness import HARNESS_FILE_NAME, SelectedHarnesses, select_harnesses
@@ -63,3 +65,45 @@ def builtin_selection(tmp_path: Path) -> SelectedHarnesses:
         tmp_path / "workspace",
         {"XDG_CONFIG_HOME": str(tmp_path / "xdg")},
     )
+
+
+class FakeInvoker:
+    """Invoker double for ``msb`` commands: records argv and replays
+    answers from a list.
+
+    :ivar binary: Path the CLI expects on the invoker.
+    :ivar responses: One entry per expected ``run`` call: either a
+        ``subprocess.CompletedProcess`` to return, or an exception
+        instance to raise. A callable receives the args list and returns
+        the result.
+    """
+
+    def __init__(
+        self,
+        responses: Sequence[
+            subprocess.CompletedProcess[str] | Exception | Callable[[list[str]], Any]
+        ],
+        *,
+        binary: Path | None = None,
+    ) -> None:
+        self.binary = binary or Path("/fake/msb")
+        self.responses = list(responses)
+        self.calls: list[list[str]] = []
+
+    def run(
+        self,
+        args: list[str],
+        *,
+        check: bool = True,
+        **kwargs: Any,
+    ) -> subprocess.CompletedProcess[str]:
+        """Record the call and return the next scripted response."""
+        self.calls.append(args)
+        if not self.responses:
+            return subprocess.CompletedProcess(args, 0, stdout="", stderr="")
+        response = self.responses.pop(0)
+        if callable(response) and not isinstance(response, Exception):
+            response = response(args)
+        if isinstance(response, Exception):
+            raise response
+        return cast("subprocess.CompletedProcess[str]", response)
