@@ -16,9 +16,11 @@ This module reads definitions and never installs anything.
 
 from __future__ import annotations
 
+import logging
 import os
 import re
 import tomllib
+from collections.abc import Mapping
 from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
@@ -26,18 +28,27 @@ from typing import Any
 
 from agent_circus.config import (
     _ENV_NAME_PATTERN,
+    CONFIG_DIR_NAME,
     HARNESS_NAME_PATTERN,
     RESERVED_HARNESS_NAMES,
     VERSION_KEY_PATTERN,
     VERSION_VALUE_PATTERN,
+    HarnessesConfig,
     HookConfig,
     _parse_hook_table,
+    get_user_config_path,
 )
 from agent_circus.exceptions import ConfigurationError, HarnessError, OciError
 from agent_circus.oci.state import ImageApiVersion, image_api_supported, parse_image_api
 
+logger = logging.getLogger(__name__)
+
 #: File name of the definition inside a harness folder.
 HARNESS_FILE_NAME = "harness.toml"
+#: Folder of the built-in definitions in the package.
+BUILTIN_HARNESS_DIR = Path(__file__).resolve().parent / "harnesses"
+#: Name of the folder that holds definition folders in a location.
+HARNESSES_DIR_NAME = "harnesses"
 #: Folder in the guest that holds one prefix per harness.
 HARNESS_GUEST_ROOT = "/opt/harnesses"
 #: Guest folder of the system skill store; host mappings must not use it.
@@ -165,6 +176,87 @@ class HarnessDefinition:
             version is not lower than the required minimum.
         """
         return image_api_supported(version, self.image_api)
+
+
+def harness_locations(
+    workspace: Path, environ: Mapping[str, str] | None = None
+) -> tuple[tuple[HarnessSource, Path], ...]:
+    """Return the definition locations in lookup order.
+
+    The folders need not exist.
+
+    :param workspace: Workspace directory of the project.
+    :param environ: Host environment mapping; ``None`` uses the real
+        environment for the user config lookup.
+    :returns: ``(source, folder)`` pairs: project, user, built-in.
+    """
+    user_env = dict(environ) if environ is not None else None
+    return (
+        (HarnessSource.PROJECT, workspace / CONFIG_DIR_NAME / HARNESSES_DIR_NAME),
+        (
+            HarnessSource.USER,
+            get_user_config_path(user_env).parent / HARNESSES_DIR_NAME,
+        ),
+        (HarnessSource.BUILT_IN, BUILTIN_HARNESS_DIR),
+    )
+
+
+def available_harness_names(
+    workspace: Path, environ: Mapping[str, str] | None = None
+) -> list[str]:
+    """Return the harness names that exist in any location.
+
+    Only sub-folders count. Entries with an invalid or reserved name are
+    skipped with a debug log.
+
+    :param workspace: Workspace directory of the project.
+    :param environ: Host environment mapping for the user config lookup.
+    :returns: Sorted, unique harness names over all locations.
+    """
+    names: set[str] = set()
+    for source, folder in harness_locations(workspace, environ):
+        if not folder.is_dir():
+            continue
+        for entry in folder.iterdir():
+            if (
+                not HARNESS_NAME_PATTERN.fullmatch(entry.name)
+                or entry.name in RESERVED_HARNESS_NAMES
+                or not entry.is_dir()
+            ):
+                logger.debug(
+                    "Skipping invalid harness definition entry %s in %s",
+                    entry,
+                    source,
+                )
+                continue
+            names.add(entry.name)
+    return sorted(names)
+
+
+def find_harness(
+    name: str, workspace: Path, environ: Mapping[str, str] | None = None
+) -> HarnessDefinition:
+    """Load the harness definition of one name.
+
+    The first location that has an entry with the name wins; the entry
+    need not be a folder, and a broken entry fails the lookup. There is
+    no fallback to the next location.
+
+    :param name: Harness name to look up.
+    :param workspace: Workspace directory of the project.
+    :param environ: Host environment mapping for the user config lookup.
+    :returns: The loaded definition.
+    :raises HarnessError: When no location has the name (the message
+        lists the available names), or the found definition is invalid.
+    """
+    for source, folder in harness_locations(workspace, environ):
+        entry = folder / name
+        if entry.exists():
+            return load_harness_definition(entry, source)
+    available = available_harness_names(workspace, environ)
+    raise HarnessError(
+        f"No harness definition named {name!r}; available: {', '.join(available)}"
+    )
 
 
 def _reject_symlinks(folder: Path, label: str) -> None:
@@ -509,3 +601,210 @@ def load_harness_definition(folder: Path, source: HarnessSource) -> HarnessDefin
         check_command=_parse_check(data.get("check"), toml),
         startup_hook=startup_hook,
     )
+
+
+@dataclass(frozen=True)
+class SelectedHarness:
+    """One harness of the selection, with its effective versions.
+
+    :ivar definition: The loaded definition of the harness.
+    :ivar versions: Effective versions: the defaults of the
+        definition's ``[versions]`` table with the user pins applied.
+    """
+
+    definition: HarnessDefinition
+    versions: dict[str, str]
+
+    @property
+    def name(self) -> str:
+        """Return the harness name."""
+        return self.definition.name
+
+    def version_env(self) -> dict[str, str]:
+        """Return the ``HARNESS_VERSION_*`` variables for the install.
+
+        The environment variable of a version key is ``HARNESS_VERSION_``
+        plus the key in upper case with ``-`` replaced by ``_``.
+
+        :returns: Environment variable name -> effective version.
+        """
+        return {
+            f"HARNESS_VERSION_{key.upper().replace('-', '_')}": value
+            for key, value in self.versions.items()
+        }
+
+
+@dataclass(frozen=True)
+class SelectedHarnesses:
+    """The harnesses selected for a project, sorted by name.
+
+    All list methods return entries in harness name order and, inside
+    one harness, in definition file order.
+    """
+
+    harnesses: tuple[SelectedHarness, ...]
+
+    @property
+    def names(self) -> tuple[str, ...]:
+        """Return the harness names in selection order."""
+        return tuple(selected.name for selected in self.harnesses)
+
+    def is_selected(self, name: str) -> bool:
+        """Return whether a harness name is selected.
+
+        :param name: Harness name.
+        :returns: ``True`` when the selection holds the harness.
+        """
+        return any(selected.name == name for selected in self.harnesses)
+
+    def get(self, name: str) -> SelectedHarness | None:
+        """Return one selected harness by name.
+
+        :param name: Harness name.
+        :returns: The harness, or ``None`` when it is not selected.
+        """
+        for selected in self.harnesses:
+            if selected.name == name:
+                return selected
+        return None
+
+    def command_owners(self) -> dict[str, str]:
+        """Map every command link name to its harness name."""
+        owners: dict[str, str] = {}
+        for selected in self.harnesses:
+            for link in selected.definition.commands:
+                owners[link] = selected.name
+        return owners
+
+    def env(self) -> dict[str, str]:
+        """Merge the ``[env]`` tables of all selected harnesses."""
+        env: dict[str, str] = {}
+        for selected in self.harnesses:
+            env.update(selected.definition.env)
+        return env
+
+    def config_mounts(self) -> list[tuple[str, HostMapping]]:
+        """Return ``(harness name, mapping)`` for every config mount."""
+        return [
+            (selected.name, mapping)
+            for selected in self.harnesses
+            for mapping in selected.definition.config_mounts
+        ]
+
+    def config_copies(self) -> list[tuple[str, HostMapping]]:
+        """Return ``(harness name, mapping)`` for every config copy."""
+        return [
+            (selected.name, mapping)
+            for selected in self.harnesses
+            for mapping in selected.definition.config_copies
+        ]
+
+    def skill_mounts(self) -> list[tuple[str, HostMapping]]:
+        """Return ``(harness name, mapping)`` for every skill mount."""
+        return [
+            (selected.name, mapping)
+            for selected in self.harnesses
+            for mapping in selected.definition.skill_mounts
+        ]
+
+
+def _check_clashes(selected: tuple[SelectedHarness, ...]) -> None:
+    """Fail when two selected harnesses claim the same value.
+
+    Checked over all selected harnesses: command link names, env keys,
+    and guest paths of all host mapping kinds together.
+
+    :param selected: The selected harnesses, sorted by name.
+    :raises HarnessError: When two harnesses define the same command
+        link, the same env key, or the same guest path; the message
+        names both harnesses and the clashing value.
+    """
+    command_owners: dict[str, str] = {}
+    env_owners: dict[str, str] = {}
+    guest_owners: dict[str, str] = {}
+    for harness_entry in selected:
+        name = harness_entry.name
+        for link in harness_entry.definition.commands:
+            if link in command_owners:
+                raise HarnessError(
+                    f"Harnesses {command_owners[link]} and {name} both define "
+                    f"the command link {link!r}"
+                )
+            command_owners[link] = name
+        for key in harness_entry.definition.env:
+            if key in env_owners:
+                raise HarnessError(
+                    f"Harnesses {env_owners[key]} and {name} both set the "
+                    f"environment variable {key!r}"
+                )
+            env_owners[key] = name
+        for mapping in (
+            *harness_entry.definition.config_mounts,
+            *harness_entry.definition.config_copies,
+            *harness_entry.definition.skill_mounts,
+        ):
+            if mapping.guest in guest_owners:
+                raise HarnessError(
+                    f"Harnesses {guest_owners[mapping.guest]} and {name} both "
+                    f"use the guest path {mapping.guest}"
+                )
+            guest_owners[mapping.guest] = name
+
+
+def select_harnesses(
+    config: HarnessesConfig,
+    workspace: Path,
+    environ: Mapping[str, str] | None = None,
+) -> SelectedHarnesses:
+    """Load and check the harnesses of a ``[harnesses]`` config.
+
+    Every enabled harness is loaded, every pin is checked against its
+    definition (also for harnesses that are not enabled), and the
+    effective versions are built. Command links, env keys, and guest
+    paths must be unique over all selected harnesses.
+
+    :param config: Parsed ``[harnesses]`` table.
+    :param workspace: Workspace directory of the project.
+    :param environ: Host environment mapping for the user config lookup.
+    :returns: The selection, sorted by harness name.
+    :raises HarnessError: When an enabled harness has no valid
+        definition, a pin names an unknown harness or version key, or
+        two harnesses clash.
+    """
+    definitions: dict[str, HarnessDefinition] = {}
+    for name in config.enabled:
+        try:
+            definitions[name] = find_harness(name, workspace, environ)
+        except HarnessError as error:
+            raise HarnessError(f"harnesses.enabled: {error}") from error
+    for name, pins in config.pins.items():
+        try:
+            definition = find_harness(name, workspace, environ)
+        except HarnessError:
+            raise HarnessError(
+                f"harnesses.{name}.versions: no harness definition named {name!r}"
+            ) from None
+        unknown = sorted(key for key in pins if key not in definition.versions)
+        if unknown:
+            known = ", ".join(sorted(definition.versions)) or "none"
+            raise HarnessError(
+                f"harnesses.{name}.versions.{unknown[0]} is not a version key "
+                f"of {name}; known keys: {known}"
+            )
+    selected = tuple(
+        sorted(
+            (
+                SelectedHarness(
+                    definition=definition,
+                    versions={
+                        **definition.versions,
+                        **config.pins.get(definition.name, {}),
+                    },
+                )
+                for definition in definitions.values()
+            ),
+            key=lambda entry: entry.name,
+        )
+    )
+    _check_clashes(selected)
+    return SelectedHarnesses(selected)
