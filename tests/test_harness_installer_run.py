@@ -146,7 +146,7 @@ def test_run_boots_with_installer_settings(builtins, cache, tmp_path: Path) -> N
     assert run_args[-1] == "localhost/agent-circus-base:abc"
     assert run_args[run_args.index("--memory") + 1] == "4G"
     assert run_args[run_args.index("--cpus") + 1] == "2"
-    assert run_args[run_args.index("--root-disk") + 1] == "flat:16G"
+    assert run_args[run_args.index("--root-disk") + 1] == "16G"
     volumes = [
         run_args[index + 1] for index, arg in enumerate(run_args) if arg == "--volume"
     ]
