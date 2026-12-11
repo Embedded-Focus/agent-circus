@@ -91,6 +91,26 @@ class _NoAuthOnCrossHostRedirect(urllib.request.HTTPRedirectHandler):
         return new
 
 
+def _content_length(value: str | None, registry: str, digest: str) -> int | None:
+    """Convert a ``Content-Length`` header value to a byte count.
+
+    :param value: Header value, or ``None`` when the header is missing.
+    :param registry: Registry host, used in the error message.
+    :param digest: Blob digest, used in the error message.
+    :returns: The byte count, or ``None`` when the header is missing or
+        empty.
+    :raises OciError: When the value is not a sequence of digits.
+    """
+    if not value:
+        return None
+    if not re.fullmatch(r"[0-9]+", value):
+        raise OciError(
+            f"Registry {registry} sent an invalid Content-Length "
+            f"{value!r} for blob {digest}."
+        )
+    return int(value)
+
+
 class _VerifiedStream:
     """A binary stream that checks the announced Content-Length.
 
@@ -297,8 +317,12 @@ class RegistryClient:
         url = f"{self._base}/blobs/{digest}"
         try:
             with self._open(url, blob=digest) as response:
-                expected = response.headers.get("Content-Length")
-                stream = _VerifiedStream(response, int(expected) if expected else None)
+                expected = _content_length(
+                    response.headers.get("Content-Length"),
+                    self._reference.registry,
+                    digest,
+                )
+                stream = _VerifiedStream(response, expected)
                 cache.add_stream(digest, stream)
         except (http.client.HTTPException, OSError) as error:
             raise OciError(

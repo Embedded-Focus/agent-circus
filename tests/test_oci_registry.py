@@ -240,6 +240,20 @@ def test_pull_reports_truncated_blob_download(
         make_client(oci_registry).pull(BlobCache(tmp_path), platform="linux/amd64")
 
 
+def test_pull_reports_invalid_content_length(
+    oci_registry: FakeRegistry, tmp_path: Path
+) -> None:
+    image = add_index_image(oci_registry)
+    digest = image.layers["amd64"]
+    # The server announces a Content-Length that is not a number; the
+    # pull must fail with OciError, not ValueError.
+    oci_registry.bad_length.add(digest)
+    cache = BlobCache(tmp_path)
+    with pytest.raises(OciError, match="invalid Content-Length"):
+        make_client(oci_registry).pull(cache, platform="linux/amd64")
+    assert not cache.has(digest)
+
+
 def test_pull_does_not_retry_a_forbidden_request(
     oci_registry: FakeRegistry, tmp_path: Path
 ) -> None:
