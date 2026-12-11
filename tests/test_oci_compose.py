@@ -13,7 +13,8 @@ from typing import Any
 import pytest
 
 from agent_circus.exceptions import OciError
-from agent_circus.oci.archive import read_docker_archive
+from agent_circus.oci import compose as compose_module
+from agent_circus.oci.archive import KnownLayer, read_docker_archive
 from agent_circus.oci.blobs import BlobCache
 from agent_circus.oci.compose import (
     compose_config,
@@ -202,3 +203,33 @@ def test_write_composite_archive_lists_base_and_extra_layers(
         assert layer_diff_id(layer.source) == diff_id
     assert archive.config["config"]["Labels"] == {"io.agent-circus.image-api": "1.0.0"}
     assert archive.config["created"] == CREATED
+
+
+def test_write_composite_archive_accepts_known_plain_layers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A KnownLayer with the correct diff_id gives the same archive as
+    the Path form, and the tar is not hashed again."""
+    cache = BlobCache(tmp_path / "cache")
+    base, base_diff_id = _pulled_image(tmp_path, cache)
+    extra = _plain_tar(tmp_path, "extra.tar", "opt/demo", b"demo")
+    digest = f"sha256:{hashlib.sha256(extra.read_bytes()).hexdigest()}"
+    out = tmp_path / "composite.tar"
+
+    def fail(*args: object, **kwargs: object) -> str:
+        pytest.fail("layer_diff_id was called for a KnownLayer")
+
+    monkeypatch.setattr(compose_module, "layer_diff_id", fail)
+    write_composite_archive(
+        out,
+        base,
+        cache,
+        [KnownLayer(extra, digest)],
+        tag="localhost/agent-circus:abc123",
+        labels={"io.agent-circus.image-api": "1.0.0"},
+        created=CREATED,
+        history_comments=["Add demo harness"],
+    )
+    archive = read_docker_archive(out, tmp_path / "work")
+    diff_ids = archive.config["rootfs"]["diff_ids"]
+    assert diff_ids == [base_diff_id, digest]

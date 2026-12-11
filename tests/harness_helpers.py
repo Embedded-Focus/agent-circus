@@ -101,7 +101,9 @@ class FakeInvoker:
         """Record the call and return the next scripted response."""
         self.calls.append(args)
         if not self.responses:
-            return subprocess.CompletedProcess(args, 0, stdout="", stderr="")
+            # "[]" is a valid empty sandbox list, the answer several
+            # callers parse from the default response.
+            return subprocess.CompletedProcess(args, 0, stdout="[]", stderr="")
         response = self.responses.pop(0)
         if callable(response) and not isinstance(response, Exception):
             response = response(args)
