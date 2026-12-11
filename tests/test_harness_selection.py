@@ -128,6 +128,21 @@ def test_find_harness_does_not_fall_back_when_found_folder_is_broken(
         find_harness("sample", workspace, environ)
 
 
+def test_find_harness_fails_on_dangling_symlink_entry(
+    tmp_path: Path, builtin_dir: Path
+) -> None:
+    """A dangling symlink at <location>/<name> fails in the loader instead
+    of falling back to the next location."""
+    environ = {"XDG_CONFIG_HOME": str(tmp_path / "xdg")}
+    workspace = tmp_path / "ws"
+    dangling = workspace / CONFIG_DIR_NAME / "harnesses" / "sample"
+    dangling.parent.mkdir(parents=True)
+    dangling.symlink_to(tmp_path / "nowhere")
+    write_definition(builtin_dir, "sample")
+    with pytest.raises(HarnessError, match="not a folder"):
+        find_harness("sample", workspace, environ)
+
+
 def test_find_harness_lists_available_names_when_missing(
     tmp_path: Path, builtin_dir: Path
 ) -> None:
