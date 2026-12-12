@@ -23,7 +23,13 @@ import typer
 
 from . import __version__
 from . import doctor as doctor_module
-from .base_image import PullPolicy, StoredBase, ensure_stored_base, stored_base
+from .base_image import (
+    PullPolicy,
+    StoredBase,
+    ensure_stored_base,
+    obtain_base,
+    stored_base,
+)
 from .composite import (
     PreparedImage,
     current_composite_tag,
@@ -195,7 +201,8 @@ from .msb import (
     resolve_msb_binary,
 )
 from .oci.blobs import BlobCache, default_blob_cache_dir
-from .oci.state import default_state_path
+from .oci.platform import host_platform
+from .oci.state import default_state_path, load_base_state
 from .project_init import write_project_config
 from .projects import (
     ProjectIdentity,
@@ -288,6 +295,9 @@ harness_app = typer.Typer(
     no_args_is_help=True,
 )
 app.add_typer(harness_app, name="harness")
+
+image_app = typer.Typer(help="Manage the base image.", no_args_is_help=True)
+app.add_typer(image_app, name="image")
 
 logger = logging.getLogger(__name__)
 
@@ -1245,6 +1255,26 @@ def _pull_or_config(config: AgentCircusConfig, pull: str | None) -> PullPolicy:
         ) from e
 
 
+def _major_change_confirmation(
+    assume_yes: bool, interactive: bool
+) -> Callable[[str, str], bool]:
+    """Return the callback that decides on a base major version change.
+
+    Shared by the commands that pull the base: ``--yes`` accepts the
+    change, a terminal asks the user, and without a terminal the change
+    is declined.
+
+    :param assume_yes: Accept the change without asking (``--yes``).
+    :param interactive: Ask the question on the terminal.
+    :returns: The callback; it answers whether the change is accepted.
+    """
+    if assume_yes:
+        return lambda old, new: True
+    if interactive:
+        return _confirm_major_change
+    return lambda old, new: False
+
+
 def _prepare_image_or_exit(
     invoker: MsbInvoker,
     config: AgentCircusConfig,
@@ -1269,12 +1299,7 @@ def _prepare_image_or_exit(
     :returns: The composite tag.
     :raises typer.Exit: With code 1 when the preparation fails.
     """
-    if assume_yes:
-        confirm: Callable[[str, str], bool] | None = lambda old, new: True
-    elif interactive:
-        confirm = _confirm_major_change
-    else:
-        confirm = lambda old, new: False
+    confirm = _major_change_confirmation(assume_yes, interactive)
     try:
         prepared = prepare_composite_image(
             invoker,
@@ -1315,6 +1340,86 @@ def _confirm_major_change(old: str, new: str) -> bool:
         "layers are installed again (about a minute). Existing sandboxes "
         "keep their old image. Continue?",
         default=False,
+    )
+
+
+@image_app.command("pull")
+def image_pull(
+    workspace: Annotated[
+        Path,
+        typer.Option(
+            "--workspace",
+            "-w",
+            help="Workspace directory path.",
+            exists=True,
+            file_okay=False,
+            resolve_path=True,
+        ),
+    ] = Path("."),
+    yes: Annotated[
+        bool,
+        typer.Option(
+            "--yes",
+            "-y",
+            help="Accept a new base image major version without asking.",
+        ),
+    ] = False,
+) -> None:
+    """Check the registry for a new base image and store it.
+
+    Stores the base blobs and the state file; it does not load the base
+    into msb and does not prepare the composite image. New sandboxes use
+    the new base; existing sandboxes keep their old image until they are
+    re-created. The command never runs msb.
+    """
+    try:
+        config = load_config(workspace)
+    except AgentCircusError as e:
+        typer.echo(f"Error: {e}", err=True)
+        raise typer.Exit(code=1) from e
+    reference = config.image.base
+    state_path = default_state_path()
+    old_state = load_base_state(state_path)
+    # The old digest only counts when the state names the same reference
+    # and platform; anything else counts as a new base.
+    old_digest = (
+        old_state.manifest_digest
+        if old_state is not None
+        and old_state.reference == reference
+        and old_state.platform == host_platform()
+        else None
+    )
+    try:
+        base = obtain_base(
+            reference,
+            BlobCache(default_blob_cache_dir()),
+            state_path,
+            PullPolicy.ALWAYS,
+            confirm_major_change=_major_change_confirmation(yes, sys.stdin.isatty()),
+        )
+    except BaseChangeDeclined:
+        typer.echo(
+            "Error: the base image changes to a new major version. Run "
+            "'agent-circus image pull --yes' to accept it.",
+            err=True,
+        )
+        raise typer.Exit(code=1) from None
+    except OciError as e:
+        typer.echo(f"Error: {e}", err=True)
+        raise typer.Exit(code=1) from e
+    hex12 = base.image.manifest_digest.removeprefix("sha256:")[:12]
+    if old_digest == base.image.manifest_digest:
+        typer.echo(
+            f"The base image {reference} is up to date "
+            f"(image-api {base.image_api}, {hex12})."
+        )
+        return
+    typer.echo(
+        f"Stored the new base image {reference} (image-api {base.image_api}, {hex12})."
+    )
+    typer.echo(
+        "New sandboxes use it. Existing sandboxes keep their old image "
+        "until you re-create them."
     )
 
 
