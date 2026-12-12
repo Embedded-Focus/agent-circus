@@ -8,6 +8,7 @@ from types import SimpleNamespace
 from typing import ClassVar, cast
 
 import pytest
+from harness_helpers import builtin_selection
 from typer.testing import CliRunner
 
 import agent_circus.cli as cli_module
@@ -357,7 +358,13 @@ def test_hooks_show_output_unless_quiet(tmp_path):
         FakeInvoker.behavior = {"check_stdout": "provision new\n"}
         invoker = cast(MsbInvoker, FakeInvoker(Path("/fake")))
         ok = cli_module._ensure_hooks(
-            invoker, config, "sbx", tmp_path, run_provision=True, quiet=quiet
+            invoker,
+            config,
+            "sbx",
+            tmp_path,
+            builtin_selection(tmp_path),
+            run_provision=True,
+            quiet=quiet,
         )
         assert ok
         ((hook, mode, kwargs),) = FakeInvoker.behavior["hook_runs"]
