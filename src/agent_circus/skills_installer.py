@@ -18,11 +18,13 @@ from collections.abc import Generator, Sequence
 from contextlib import contextmanager
 from pathlib import Path
 
+from .base_image import ensure_base_loaded, ensure_stored_base
 from .config import INIT_NONE, AgentCircusConfig
-from .exceptions import AgentCircusError, ConfigurationError
+from .exceptions import AgentCircusError, OciError
 from .exec_ import build_exec_args
-from .images import build_image_inspect_args, resolve_image_tag
-from .msb import MsbInvoker
+from .msb import MsbCommandError, MsbInvoker
+from .oci.blobs import BlobCache, default_blob_cache_dir
+from .oci.state import default_state_path
 from .sandbox import (
     build_list_args,
     build_remove_args,
@@ -38,6 +40,7 @@ from .system_skills import (
     installer_mounts,
     system_skills_store,
 )
+from .utils import image_tar_dir
 
 logger = logging.getLogger(__name__)
 
@@ -97,32 +100,36 @@ def run_skills_installer(
     invoker: MsbInvoker,
     config: AgentCircusConfig,
     args: Sequence[str],
-    workspace: Path | None = None,
 ) -> int:
     """Run the ``skills`` CLI in the short-lived installer sandbox.
 
     Boot a minimal sandbox (``circus-skills``) with only the system
     skill store mounted read-write, run the command interactively in it,
     and always remove the sandbox afterwards (also on Ctrl-C or a failed
-    boot). The interactive exec deliberately bypasses
+    boot). The sandbox boots from the stored base image, which carries
+    the ``skills`` CLI; a missing base is pulled (pull policy
+    ``missing``). The interactive exec deliberately bypasses
     :meth:`MsbInvoker.run`, which captures output and closes stdin.
 
     :param invoker: Invoker bound to the resolved msb binary.
     :param config: Resolved agent-circus configuration.
     :param args: Forwarded user arguments (subcommand first).
-    :param workspace: Workspace directory; base for a relative configured
-        Dockerfile path (see :func:`resolve_image_tag`). Defaults to the
-        current directory, which matches how the ``skills`` command loads
-        its configuration.
     :returns: Exit code of the ``skills`` CLI.
-    :raises InstallerError: On a disallowed subcommand (code 2), an
-        unreadable Dockerfile, a missing image, an msb failure (list,
-        leftover removal, boot) (code 1), or when another agent-circus
-        skills command holds the installer lock (code 1).
+    :raises InstallerError: On a disallowed subcommand (code 2), a base
+        pull or load failure, an msb failure (list, leftover removal,
+        boot) (code 1), or when another agent-circus skills command
+        holds the installer lock (code 1).
     """
     try:
-        image_tag = resolve_image_tag(config.image, workspace or Path.cwd())
-    except ConfigurationError as e:
+        base = ensure_stored_base(
+            config.image.base,
+            BlobCache(default_blob_cache_dir()),
+            default_state_path(),
+        )
+        image_tag = ensure_base_loaded(
+            invoker, base, BlobCache(default_blob_cache_dir()), image_tar_dir(None)
+        )
+    except (OciError, MsbCommandError) as e:
         raise InstallerError(str(e)) from e
     try:
         command = build_skills_command(args)
@@ -135,11 +142,6 @@ def run_skills_installer(
         raise InstallerError(
             f"cannot create the system skill store {store}: {e}"
         ) from e
-    probe = invoker.run(build_image_inspect_args(image_tag), check=False)
-    if probe.returncode != 0:
-        raise InstallerError(
-            f"image {image_tag} is not in the msb cache. Run agent-circus build first."
-        )
     with installer_lock(installer_lock_path()):
         try:
             result = invoker.run(build_list_args(running_only=False))
