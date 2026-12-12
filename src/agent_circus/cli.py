@@ -140,6 +140,7 @@ from .harness import (
     resolve_agent_config_mounts,
     resolve_agent_skill_mounts,
     select_harnesses,
+    with_harness_env,
 )
 from .harness_installer import install_layers
 from .harness_scaffold import create_harness_definition
@@ -3520,6 +3521,8 @@ def _ensure_sandbox_running(
     # A broken harness definition stops the command before its first
     # side effect; `rm`, `ps`, and `logs` do not load the selection.
     harnesses = _select_harnesses_or_exit(config, workspace)
+    # The harness env feeds merged_env and the creation env below.
+    config = with_harness_env(config, harnesses)
     if target is None:
         try:
             target = resolve_workspace_project_target(
@@ -4121,6 +4124,7 @@ def start(
     config, invoker = _resolve_invoker(workspace)
     # A broken harness definition stops the start before any side effect.
     harnesses = _select_harnesses_or_exit(config, workspace)
+    config = with_harness_env(config, harnesses)
     # Ownership before mount repair and port checks: both have effects
     # a foreign-workspace conflict must not trigger.
     try:
@@ -4391,6 +4395,7 @@ def exec_(
     # exec loads the definitions twice (here and in _ensure_sandbox_running);
     # the files are small.
     harnesses = _select_harnesses_or_exit(config, workspace)
+    config = with_harness_env(config, harnesses)
     # Only a harness that starts here cares about its missing folder; a
     # missing ~/.claude or ~/.codex is not a problem for other harnesses.
     missing = missing_harness_config_dir(cmd, harnesses)
@@ -5038,6 +5043,8 @@ def daemon_start(
 ) -> None:
     """Start a configured daemon in the workspace sandbox."""
     config, invoker = _resolve_invoker(workspace)
+    harnesses = _select_harnesses_or_exit(config, workspace)
+    config = with_harness_env(config, harnesses)
     try:
         target = resolve_workspace_project_target(
             invoker, config, workspace, require_existing=True
@@ -5101,6 +5108,8 @@ def daemon_restart(
 ) -> None:
     """Restart a configured daemon in the workspace sandbox."""
     config, invoker = _resolve_invoker(workspace)
+    harnesses = _select_harnesses_or_exit(config, workspace)
+    config = with_harness_env(config, harnesses)
     try:
         target = resolve_workspace_project_target(
             invoker, config, workspace, require_existing=True
@@ -5189,6 +5198,8 @@ def hook_run(
 ) -> None:
     """Run a project hook in the running workspace sandbox now."""
     config, invoker = _resolve_invoker(workspace)
+    harnesses = _select_harnesses_or_exit(config, workspace)
+    config = with_harness_env(config, harnesses)
     try:
         target = resolve_workspace_project_target(
             invoker, config, workspace, require_existing=True

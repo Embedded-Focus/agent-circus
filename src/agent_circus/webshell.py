@@ -40,7 +40,9 @@ from .browser_protocol import (
 )
 from .config import ConfigurationError, resolve_agent_workdir
 from .envs import merged_env
+from .exceptions import HarnessError
 from .exec_ import build_exec_args
+from .harness import select_harnesses, with_harness_env
 from .public_url import PublicUrl
 from .websocket import OP_BINARY, OP_TEXT, WebSocket, WebSocketClosed
 
@@ -107,6 +109,14 @@ def shell_launch_for_workspace(
         raise ConfigurationError(
             f"The workspace config cannot be used for a shell: {e}"
         ) from e
+    try:
+        harnesses = select_harnesses(config.harnesses, Path(workspace))
+    except HarnessError as e:
+        # The shell works without the harness env; a broken definition
+        # must not take the shell down.
+        logger.warning("Harness env is not applied: %s", e)
+    else:
+        config = with_harness_env(config, harnesses)
     try:
         merged, shell_words = merged_env(config, (), {}, environ=environ)
     except ConfigurationError as e:

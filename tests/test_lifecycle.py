@@ -459,6 +459,8 @@ def test_up_boots_fresh_sandbox_with_documented_workflow(tmp_path, fake_msb):
     envs = [args[i + 1] for i, a in enumerate(args) if a == "--env"]
     assert envs == [
         f"UV_PROJECT_ENVIRONMENT={UV_PROJECT_ENVIRONMENT_DEFAULT}",
+        # From the [env] table of the selected claude-code harness.
+        "NODE_OPTIONS=--max-old-space-size=4096",
         "CIRCUS_DOCKERD_SHUTDOWN_TIMEOUT=20",
     ]
     assert "--detach" in args
@@ -1710,6 +1712,8 @@ def test_up_with_ssh_boots_with_vsock_route_and_env(tmp_path, fake_msb, ssh_envi
     envs = [args[i + 1] for i, a in enumerate(args) if a == "--env"]
     assert envs == [
         f"UV_PROJECT_ENVIRONMENT={UV_PROJECT_ENVIRONMENT_DEFAULT}",
+        # From the [env] table of the selected claude-code harness.
+        "NODE_OPTIONS=--max-old-space-size=4096",
         "CIRCUS_DOCKERD_SHUTDOWN_TIMEOUT=20",
         "SSH_AUTH_SOCK=/run/ssh-agent.sock",
         "CIRCUS_SSH_AGENT_VSOCK_PORT=22022",
