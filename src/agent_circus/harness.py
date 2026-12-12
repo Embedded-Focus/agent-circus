@@ -16,6 +16,7 @@ This module reads definitions and never installs anything.
 
 from __future__ import annotations
 
+import dataclasses
 import logging
 import os
 import re
@@ -33,6 +34,7 @@ from agent_circus.config import (
     RESERVED_HARNESS_NAMES,
     VERSION_KEY_PATTERN,
     VERSION_VALUE_PATTERN,
+    AgentCircusConfig,
     HarnessesConfig,
     HookConfig,
     _parse_hook_table,
@@ -708,6 +710,25 @@ class SelectedHarnesses:
             for selected in self.harnesses
             for mapping in selected.definition.skill_mounts
         ]
+
+
+def with_harness_env(
+    config: AgentCircusConfig, harnesses: SelectedHarnesses
+) -> AgentCircusConfig:
+    """Merge the harness env into the config env (the project env wins).
+
+    The harness ``[env]`` tables feed the merged environment of exec,
+    hooks, and daemons. Merging them into ``config.env`` once means every
+    existing consumer sees them without its own merge rule. A variable
+    that both the project ``[env]`` and a harness set keeps the project
+    value.
+
+    :param config: Resolved agent-circus configuration.
+    :param harnesses: The selected harnesses.
+    :returns: A copy of *config* whose ``env`` holds the harness env plus
+        the project env.
+    """
+    return dataclasses.replace(config, env={**harnesses.env(), **config.env})
 
 
 def _check_clashes(selected: tuple[SelectedHarness, ...]) -> None:
