@@ -1011,6 +1011,7 @@ def remove(
     existing = _docker_volumes(invoker)
 
     if not force:
+        _fail_on_running_targets(invoker, targets)
         described = ", ".join(_describe_project_target(target) for target in targets)
         if volumes:
             typer.echo(
@@ -1037,6 +1038,42 @@ def remove(
             docker_volume_name_for_sandbox(sandbox_name),
             delete=volumes,
         )
+
+
+def _fail_on_running_targets(invoker: MsbInvoker, targets: list[ProjectTarget]) -> None:
+    """Stop a removal without --force when a target project is running.
+
+    msb refuses to remove a running sandbox and reports only its own
+    error. Checking before the confirmation prompt gives a hint that
+    names the fix, and no project is removed when one of several is
+    running. When msb cannot list the sandboxes, the check is skipped
+    and msb's own error still applies.
+
+    :param invoker: Invoker bound to the resolved msb binary.
+    :param targets: The resolved removal targets.
+    :raises typer.Exit: With code 1 when a target project is running.
+    """
+    try:
+        running = {entry.name for entry in _list_sandboxes(invoker, running_only=True)}
+    except AgentCircusError as e:
+        logger.debug("Cannot list running sandboxes before removal: %s", e)
+        return
+    names = [
+        target.identity.project_name
+        for target in targets
+        if target.identity.sandbox_name in running
+    ]
+    if not names:
+        return
+    if len(names) == 1:
+        subject, pronoun = f"Project {names[0]} is running", "it"
+    else:
+        subject, pronoun = f"Projects {', '.join(names)} are running", "them"
+    typer.echo(
+        f"Error: {subject}. Use 'agent-circus rm -f' to stop and remove {pronoun}.",
+        err=True,
+    )
+    raise typer.Exit(code=1)
 
 
 def _describe_project_target(target: ProjectTarget) -> str:

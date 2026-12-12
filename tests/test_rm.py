@@ -61,9 +61,12 @@ class FakeInvoker:
                 returncode=self.behavior.get("fail_code", 1),
                 stderr=self.behavior.get("stderr", ""),
             )
-        return SimpleNamespace(
-            returncode=0, stdout=self.behavior.get("stdout", "[]"), stderr=""
-        )
+        stdout = self.behavior.get("stdout", "[]")
+        if args[0] == "list" and "--running" in args:
+            # Like msb: --running lists only the running sandboxes.
+            entries = json.loads(stdout)
+            stdout = json.dumps([e for e in entries if e.get("status") == "Running"])
+        return SimpleNamespace(returncode=0, stdout=stdout, stderr="")
 
 
 def list_output(*names: str) -> str:
@@ -270,3 +273,51 @@ def test_rm_is_hidden_alias_of_remove(tmp_path, fake_msb):
     assert result.exit_code == 0
     assert "rm" not in result.output
     assert "remove" in result.output
+
+
+def running_list_output(running: list[str], stopped: list[str]) -> str:
+    """Build an msb list payload with running and stopped sandboxes."""
+    return json.dumps(
+        [{"name": name, "status": "Running"} for name in running]
+        + [{"name": name, "status": "Stopped"} for name in stopped]
+    )
+
+
+def test_remove_without_force_refuses_running_project_with_hint(tmp_path, fake_msb):
+    name = sandbox_name_for_workspace(tmp_path)
+    fake_msb["stdout"] = running_list_output([name], [])
+    fake_msb["inspect_json"] = inspect_output(tmp_path)
+    result = runner.invoke(app, ["rm", "--workspace", str(tmp_path)], input="y\n")
+    assert result.exit_code == 1
+    project = name.removeprefix("agents-")
+    assert f"Project {project} is running" in result.output
+    assert "agent-circus rm -f" in result.output
+    # The check runs before the prompt, and nothing is removed.
+    assert "Are you sure" not in result.output
+    assert not [args for args in fake_msb["calls"] if args[0] == "remove"]
+
+
+def test_remove_without_force_removes_nothing_when_one_named_project_runs(
+    tmp_path, fake_msb
+):
+    fake_msb["stdout"] = running_list_output(["agents-beta"], ["agents-alpha"])
+    fake_msb["inspect_outputs"] = {
+        "agents-alpha": inspect_output(Path("/somewhere/alpha")),
+        "agents-beta": inspect_output(Path("/elsewhere/beta")),
+    }
+    result = runner.invoke(
+        app, ["rm", "--workspace", str(tmp_path), "alpha", "beta"], input="y\n"
+    )
+    assert result.exit_code == 1
+    assert "Project beta is running" in result.output
+    assert not [args for args in fake_msb["calls"] if args[0] == "remove"]
+
+
+def test_remove_with_force_skips_the_running_check(tmp_path, fake_msb):
+    name = sandbox_name_for_workspace(tmp_path)
+    fake_msb["stdout"] = running_list_output([name], [])
+    fake_msb["inspect_json"] = inspect_output(tmp_path)
+    result = runner.invoke(app, ["rm", "-f", "--workspace", str(tmp_path)])
+    assert result.exit_code == 0
+    assert ["remove", "--force", name] in fake_msb["calls"]
+    assert ["list", "--running", "--format", "json"] not in fake_msb["calls"]
