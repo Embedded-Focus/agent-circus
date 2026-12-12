@@ -117,12 +117,14 @@ def test_composite_tag_does_not_depend_on_layer_order() -> None:
     )
 
 
-def test_composite_tag_changes_with_base_digest_and_with_key() -> None:
+def test_composite_tag_changes_with_base_digest_and_with_diff_id() -> None:
     base = "sha256:" + "a" * 64
     other_base = "sha256:" + "b" * 64
-    first = composite_tag(base, [("pi", "k1")])
-    assert composite_tag(other_base, [("pi", "k1")]) != first
-    assert composite_tag(base, [("pi", "k2")]) != first
+    diff_id = "sha256:" + "c" * 64
+    other_diff_id = "sha256:" + "d" * 64
+    first = composite_tag(base, [("pi", diff_id)])
+    assert composite_tag(other_base, [("pi", diff_id)]) != first
+    assert composite_tag(base, [("pi", other_diff_id)]) != first
     assert first.startswith(f"{COMPOSITE_REPOSITORY}:")
     assert len(first.split(":")[1]) == 12
 
@@ -131,6 +133,9 @@ def test_harnesses_label_uses_short_keys_in_name_order() -> None:
     assert harnesses_label([("pi", "k2"), ("claude-code", "k1")]) == (
         "claude-code=k1,pi=k2"
     )
+    # The label keeps the short keys even when the pairs carry diff_ids.
+    diff_id = "sha256:" + "c" * 64
+    assert harnesses_label([("pi", diff_id)]) == f"pi={diff_id[:12]}"
 
 
 def test_harnesses_label_empty_without_layers() -> None:
@@ -352,3 +357,65 @@ def test_outdated_agent_circus_images_keeps_2x_and_foreign_tags() -> None:
         references, keep={"localhost/agent-circus:aaaaaaaaaaaa"}
     )
     assert outdated == ["localhost/agent-circus-base:bbbbbbbbbbbb"]
+
+
+def test_prepare_loads_new_image_after_refresh_with_same_key(
+    builtins, stored, tmp_path: Path
+) -> None:
+    """A refreshed layer keeps its key but changes its content; the
+    composite tag changes and msb load runs again."""
+    blob_cache, stored_base, reference = stored
+    config = parse_config({"image": {"base": reference}})
+    from agent_circus.harness import select_harnesses
+
+    harnesses = select_harnesses(config.harnesses, tmp_path / "ws", _environ(tmp_path))
+    cache = LayerCache(layer_cache_dir(_environ(tmp_path)))
+    keys = _fill_cache(cache, builtins, blob_cache, stored_base)
+    tag_before = composite_tag(
+        stored_base.image.manifest_digest,
+        [
+            (name, record.diff_id)
+            for name, key in sorted(keys.items())
+            if (record := cache.get(key)) is not None
+        ],
+    )
+
+    # Simulate `harness install pi --refresh`: same key, other content,
+    # another diff_id.
+    selected = harnesses.get("pi")
+    assert selected is not None
+    key = keys["pi"]
+    cache.incoming_dir.mkdir(parents=True, exist_ok=True)
+    with tarfile.open(cache.incoming_dir / f"{key}.tar", "w") as tar:
+        data = b"other-layer-content"
+        info = tarfile.TarInfo("opt/harnesses/pi/bin/x")
+        info.size = len(data)
+        tar.addfile(info, io.BytesIO(data))
+    (cache.incoming_dir / f"{key}.versions.json").write_text(
+        json.dumps(dict(selected.versions))
+    )
+    cache.accept(key, "pi", dict(selected.versions), 1, "amd64", seconds=2.0)
+    record = cache.get(key)
+    assert record is not None
+    assert record.key == key
+
+    # The composite image for the new content is not in msb: inspect
+    # misses, then the archive is loaded.
+    invoker = FakeInvoker(
+        [
+            subprocess.CompletedProcess([], 1, stdout="", stderr=""),
+            subprocess.CompletedProcess([], 0, stdout="", stderr=""),
+        ]
+    )
+    prepared = prepare_composite_image(
+        cast(MsbInvoker, invoker),
+        config,
+        harnesses,
+        _policy("missing"),
+        environ=_environ(tmp_path),
+    )
+    assert prepared.loaded is True
+    assert prepared.installed == ()  # the layer came from the cache
+    assert prepared.tag != tag_before
+    calls = [call[0] for call in invoker.calls]
+    assert calls == ["image", "load"]
