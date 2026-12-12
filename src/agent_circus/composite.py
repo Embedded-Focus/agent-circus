@@ -17,7 +17,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 
-from agent_circus.base_image import PullPolicy, StoredBase, obtain_base
+from agent_circus.base_image import PullPolicy, StoredBase, obtain_base, stored_base
 from agent_circus.config import AgentCircusConfig
 from agent_circus.exceptions import HarnessError
 from agent_circus.harness import SelectedHarnesses
@@ -49,9 +49,14 @@ _BASE_TAG_PATTERN = re.compile(r"localhost/agent-circus-base:[0-9a-f]{12}")
 def composite_tag(base_manifest_digest: str, layers: Sequence[tuple[str, str]]) -> str:
     """Return the composite tag for a base and its harness layers.
 
+    The tag hashes the layer diff_ids, not the layer keys: a ``latest``
+    pin keeps its key after a refresh, but the layer content changes.
+    With the diff_id in the tag, a refreshed layer gets a new composite
+    image instead of silently reusing the old one.
+
     :param base_manifest_digest: Manifest digest of the stored base.
-    :param layers: ``(harness name, layer key)`` pairs; sorted by name
-        before hashing, so the order does not matter.
+    :param layers: ``(harness name, layer diff_id)`` pairs; sorted by
+        name before hashing, so the order does not matter.
     :returns: ``localhost/agent-circus:<hash12>``.
     """
     ordered = sorted(layers)
@@ -67,7 +72,8 @@ def composite_tag(base_manifest_digest: str, layers: Sequence[tuple[str, str]]) 
 def harnesses_label(layers: Sequence[tuple[str, str]]) -> str:
     """Return the value of the harnesses label for the composite image.
 
-    :param layers: ``(harness name, layer key)`` pairs.
+    The label names the layers for people, so it keeps the short keys
+    (a pair may carry a key or a diff_id; both are shortened).
     :returns: ``name=<key12>`` pairs in name order, joined with commas;
         an empty string when no harness is selected.
     """
@@ -104,17 +110,18 @@ def current_composite_tag(
             )
             return None
     cache = LayerCache(layer_cache_dir(environ))
-    keys: list[tuple[str, str]] = []
+    layers: list[tuple[str, str]] = []
     try:
         for name, key in _layer_keys(harnesses, base).items():
-            if cache.get(key) is None:
+            record = cache.get(key)
+            if record is None:
                 logger.debug("The layer of %s is not cached", name)
                 return None
-            keys.append((name, key))
+            layers.append((name, record.diff_id))
     except HarnessError as error:
         logger.debug("Cannot compute a layer key: %s", error)
         return None
-    return composite_tag(base.image.manifest_digest, keys)
+    return composite_tag(base.image.manifest_digest, layers)
 
 
 def stored_base_for(
@@ -126,8 +133,6 @@ def stored_base_for(
     :param environ: Environment mapping for the cache and state paths.
     :returns: The stored base, or ``None`` when none is usable.
     """
-    from agent_circus.base_image import stored_base
-
     return stored_base(
         config.image.base,
         BlobCache(default_blob_cache_dir(environ)),
@@ -210,8 +215,14 @@ def prepare_composite_image(
     if base.pulled:
         report(f"Pulled base image {config.image.base} (image-api {base.image_api}).")
     cache = LayerCache(layer_cache_dir(environ))
-    keys = _layer_keys(harnesses, base)
-    cached_before = {key for key in keys.values() if cache.get(key) is not None}
+    # Remember the cached layer contents before the install: a record
+    # with a diff_id that was not cached before was installed in this
+    # call (a refresh with the same key gets another diff_id).
+    cached_before = {
+        record.diff_id
+        for key in _layer_keys(harnesses, base).values()
+        if (record := cache.get(key)) is not None
+    }
     records = install_layers(
         invoker,
         config,
@@ -223,16 +234,17 @@ def prepare_composite_image(
         progress=report,
         environ=environ,
     )
-    # A record whose key was already cached before the install came from
-    # the cache; the others were installed in this call.
+    # install_layers returns the record of every given harness; the ones
+    # installed in this call are exactly those with a diff_id that was
+    # not cached before.
     installed = tuple(
         record
         for name, record in sorted(records.items())
-        if record.key not in cached_before
+        if record.diff_id not in cached_before
     )
     tag = composite_tag(
         base.image.manifest_digest,
-        [(name, record.key) for name, record in sorted(records.items())],
+        [(name, record.diff_id) for name, record in sorted(records.items())],
     )
     probe = invoker.run(build_image_inspect_args(tag), check=False)
     if probe.returncode == 0:
