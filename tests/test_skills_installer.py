@@ -10,10 +10,36 @@ from typing import ClassVar, cast
 import pytest
 
 from agent_circus import skills_installer
+from agent_circus.base_image import StoredBase
 from agent_circus.config import AgentCircusConfig, ImageConfig, SkillsConfig
-from agent_circus.exceptions import MsbCommandError
+from agent_circus.exceptions import MsbCommandError, OciError
 from agent_circus.msb import MsbInvoker
 from agent_circus.skills_installer import InstallerError, run_skills_installer
+
+
+def _fake_base(tmp_path: Path) -> StoredBase:
+    """Return a stored base without touching the registry.
+
+    :param tmp_path: Per-test temporary directory.
+    :returns: The fake stored base with a fixed manifest digest.
+    """
+    from agent_circus.oci.reference import parse_reference
+    from agent_circus.oci.registry import PulledImage
+    from agent_circus.oci.state import parse_image_api
+
+    return StoredBase(
+        image=PulledImage(
+            reference=parse_reference("ghcr.io/embedded-focus/agent-circus-base:1"),
+            manifest_digest="sha256:" + "ab" * 32,
+            platform="linux/amd64",
+            config_digest="sha256:" + "cd" * 32,
+            config={},
+            layer_digests=(),
+            layer_media_types=(),
+        ),
+        image_api=parse_image_api("1.0.0"),
+        pulled=False,
+    )
 
 
 class FakeInvoker:
@@ -55,9 +81,17 @@ def installer(tmp_path, monkeypatch: pytest.MonkeyPatch):
     """
     FakeInvoker.behavior = {}
     store = tmp_path / "xdg-data" / "agent-circus" / "system-skills"
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
     monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "xdg-data"))
     monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "xdg-state"))
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "xdg-cache"))
     monkeypatch.setattr(skills_installer, "MsbInvoker", FakeInvoker)
+    # A stored base without the network: the installer boots from it.
+    monkeypatch.setattr(
+        skills_installer,
+        "ensure_stored_base",
+        lambda *args, **kwargs: _fake_base(tmp_path),
+    )
     config = AgentCircusConfig(
         image=ImageConfig(tag="img:1"), skills=SkillsConfig(store=str(store))
     )
@@ -90,6 +124,8 @@ def test_installer_happy_path_boots_mounts_and_removes(installer) -> None:
     kinds = _kinds(behavior["calls"])
     assert kinds == ["image", "list", "run", "exec", "remove"]
     run_call = behavior["calls"][2]
+    # The installer sandbox boots from the stored base tag.
+    assert run_call[-1] == "localhost/agent-circus-base:abababababab"
     assert run_call[run_call.index("--name") + 1] == "circus-skills"
     assert run_call[run_call.index("--volume") + 1] == (
         f"{store / '.agents'}:/root/.agents"
@@ -179,31 +215,37 @@ def test_installer_fails_cleanly_when_lock_cannot_be_opened(
         )
     assert excinfo.value.exit_code == 1
     assert "cannot open the installer lock" in str(excinfo.value)
-    assert not [c for c in behavior["calls"] if c[0] in ("list", "run")]
+    assert not [c for c in behavior["calls"] if c[0] != "image"]
 
 
-def test_installer_fails_without_cached_image(installer) -> None:
-    """A missing image fails with exit 1 and never boots a sandbox."""
+def test_installer_fails_when_base_pull_fails(installer, monkeypatch) -> None:
+    """A failing base pull fails with exit 1 and never boots a sandbox."""
     behavior, config, _store = installer
-    behavior["image_rc"] = 1
+
+    def failing_base(*args, **kwargs):
+        raise OciError("the registry is unreachable")
+
+    monkeypatch.setattr(skills_installer, "ensure_stored_base", failing_base)
     with pytest.raises(InstallerError) as excinfo:
         run_skills_installer(
             cast(MsbInvoker, FakeInvoker(Path("/fake"))), config, ["add", "owner/repo"]
         )
     assert excinfo.value.exit_code == 1
+    assert "the registry is unreachable" in str(excinfo.value)
+    assert "build" not in str(excinfo.value)
     assert "run" not in _kinds(behavior["calls"])
-    assert "agent-circus build first" in str(excinfo.value)
 
 
 def test_installer_rejects_unknown_subcommand(installer) -> None:
-    """A project-scoped subcommand fails with exit code 2 and no msb call."""
-    _behavior, config, _store = installer
+    """A project-scoped subcommand fails with exit code 2 and no msb use."""
+    behavior, config, _store = installer
     with pytest.raises(InstallerError) as excinfo:
         run_skills_installer(
             cast(MsbInvoker, FakeInvoker(Path("/fake"))), config, ["init"]
         )
     assert excinfo.value.exit_code == 2
-    assert not _behavior["calls"]
+    # Only the base-load probe may have run; no sandbox command.
+    assert not [c for c in behavior["calls"] if c[0] != "image"]
 
 
 def test_installer_removes_sandbox_when_boot_fails(installer) -> None:
