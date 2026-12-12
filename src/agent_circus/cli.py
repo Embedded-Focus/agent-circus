@@ -16,6 +16,7 @@ import urllib.parse
 import webbrowser
 from collections.abc import Callable, Mapping
 from dataclasses import replace
+from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath
 from typing import Annotated, Any, NoReturn
 
@@ -33,8 +34,14 @@ from .base_image import (
 from .composite import (
     PreparedImage,
     current_composite_tag,
+    current_layer_keys,
     outdated_agent_circus_images,
     prepare_composite_image,
+    stored_base_for,
+)
+from .composite_index import (
+    default_composite_index_path,
+    load_composite_index,
 )
 from .config import (
     ADDITIONAL_DIRS_GUEST_BASE,
@@ -148,7 +155,7 @@ from .harness import (
     select_harnesses,
     with_harness_env,
 )
-from .harness_installer import install_layers
+from .harness_installer import harness_installer_lock_path, install_layers
 from .harness_scaffold import create_harness_definition
 from .hooks import (
     EXIT_RUNNER_FAILED,
@@ -177,6 +184,7 @@ from .images import (
     build_image_list_args,
     build_image_remove_args,
     build_load_args,
+    parse_image_entries,
     parse_image_list_output,
 )
 from .layers import LayerCache, harness_statuses, layer_cache_dir
@@ -218,6 +226,15 @@ from .projects import (
 )
 from .proxy import RouterResolver, serve
 from .proxy_stats import ConnectionTracker
+from .prune import (
+    PruneInputs,
+    PrunePlan,
+    PruneResult,
+    format_size,
+    image_label,
+    plan_prune,
+    run_prune,
+)
 from .ps import ProjectStatus, format_project_json, format_project_table
 from .public_url import PublicUrl, parse_public_url
 from .router import (
@@ -250,7 +267,7 @@ from .sandbox import (
 from .skills import (
     find_broken_skill_links,
 )
-from .skills_installer import InstallerError, run_skills_installer
+from .skills_installer import InstallerError, installer_lock, run_skills_installer
 from .ssh_agent import (
     refresh_agent_link,
     ssh_file_copies,
@@ -1421,6 +1438,235 @@ def image_pull(
         "New sandboxes use it. Existing sandboxes keep their old image "
         "until you re-create them."
     )
+
+
+@image_app.command("prune")
+def image_prune(
+    workspace: Annotated[
+        Path,
+        typer.Option(
+            "--workspace",
+            "-w",
+            help="Workspace directory path.",
+            exists=True,
+            file_okay=False,
+            resolve_path=True,
+        ),
+    ] = Path("."),
+    dry_run: Annotated[
+        bool,
+        typer.Option(
+            "--dry-run",
+            help="Print what would be removed, and change nothing.",
+        ),
+    ] = False,
+    legacy: Annotated[
+        bool,
+        typer.Option(
+            "--legacy",
+            help="Also remove unused agent-circus 2.x images.",
+        ),
+    ] = False,
+) -> None:
+    """Remove unused images, harness layers, and base blobs.
+
+    Removes composite images that no sandbox uses, harness layers that
+    neither a kept image nor this project needs, and blobs of old bases,
+    and prints the freed space. Files changed in the last hour stay, and
+    everything a sandbox uses stays. With --dry-run nothing is changed.
+    Prune never needs a valid project configuration; without one it
+    keeps only what sandboxes and the index need.
+    """
+    # Prune never needs a valid project: a broken config only warns and
+    # prune continues without the current tag and keys.
+    try:
+        config = load_config(workspace)
+    except AgentCircusError as e:
+        typer.echo(
+            f"Warning: cannot read the project configuration ({e}); prune "
+            "keeps only what sandboxes and the index need.",
+            err=True,
+        )
+        config = None
+    try:
+        binary = resolve_msb_binary(config.binary if config else None)
+        check_version(binary)
+    except AgentCircusError as e:
+        typer.echo(f"Error: {e}", err=True)
+        raise typer.Exit(code=1) from e
+    invoker = MsbInvoker(binary)
+
+    try:
+        image_result = invoker.run(build_image_list_args())
+        images = parse_image_entries(image_result.stdout)
+        sandboxes = _list_sandboxes(invoker, running_only=False)
+    except AgentCircusError as e:
+        typer.echo(f"Error: {e}", err=True)
+        raise typer.Exit(code=1) from e
+    images_in_use = frozenset(
+        reference
+        for sandbox in sandboxes
+        if (reference := sandbox_image(sandbox)) is not None
+    )
+
+    harnesses = None
+    if config is not None:
+        try:
+            harnesses = select_harnesses(config.harnesses, workspace)
+        except HarnessError as e:
+            typer.echo(
+                f"Warning: cannot read the project configuration ({e}); prune "
+                "keeps only what sandboxes and the index need.",
+                err=True,
+            )
+
+    current_tag: str | None = None
+    current_keys: frozenset[str] | None = None
+    if config is not None and harnesses is not None:
+        current_tag = current_composite_tag(config, harnesses)
+        current_keys = current_layer_keys(config, harnesses)
+    if config is not None:
+        stored = stored_base_for(config)
+    else:
+        # Without a config, prune reads the state file for the reference
+        # of the stored base.
+        state = load_base_state(default_state_path())
+        stored = (
+            stored_base(
+                state.reference,
+                BlobCache(default_blob_cache_dir()),
+                default_state_path(),
+            )
+            if state is not None
+            else None
+        )
+
+    inputs = PruneInputs(
+        images=images,
+        images_in_use=images_in_use,
+        current_tag=current_tag,
+        current_keys=current_keys,
+        stored_base=stored,
+        index=load_composite_index(default_composite_index_path()),
+        layer_listing=LayerCache(layer_cache_dir()).entries(),
+        blob_listing=BlobCache(default_blob_cache_dir()).entries(),
+        now=datetime.now(UTC),
+        legacy=legacy,
+    )
+    plan = plan_prune(inputs)
+
+    if dry_run:
+        _print_prune_plan(plan)
+        return
+
+    try:
+        with installer_lock(
+            harness_installer_lock_path(), description="agent-circus image prune"
+        ):
+            result = run_prune(
+                invoker,
+                plan,
+                layer_cache=LayerCache(layer_cache_dir()),
+                index_path=default_composite_index_path(),
+                progress=typer.echo,
+            )
+    except InstallerError as e:
+        typer.echo(f"Error: {e}", err=True)
+        raise typer.Exit(code=1) from e
+    _print_prune_result(result)
+
+
+def _print_prune_plan(plan: PrunePlan) -> None:
+    """Print the plan lines of a dry run, then stop.
+
+    Every line says "Would"; nothing is changed.
+
+    :param plan: The plan to describe.
+    """
+    for removal in plan.images:
+        typer.echo(
+            f"Would remove image {image_label(removal.reference, removal.size_bytes)}."
+        )
+    freed_layers = _plan_freed_layers(plan)
+    freed_blobs = _plan_freed_blobs(plan)
+    _print_prune_kind_lines(
+        len(plan.layers), freed_layers, len(plan.blobs), freed_blobs, would=True
+    )
+    total = (
+        sum(removal.size_bytes or 0 for removal in plan.images)
+        + freed_layers
+        + freed_blobs
+    )
+    if total > 0:
+        typer.echo(f"Would free about {format_size(total)}.")
+    else:
+        typer.echo("Nothing to remove.")
+
+
+def _plan_freed_layers(plan: PrunePlan) -> int:
+    """Return the harness layer kind size of a plan (orphans included)."""
+    return sum(layer.size for layer in plan.layers) + sum(
+        orphan.size for orphan in plan.orphan_layers
+    )
+
+
+def _plan_freed_blobs(plan: PrunePlan) -> int:
+    """Return the base blob kind size of a plan (temporary files included)."""
+    return sum(blob.size for blob in plan.blobs) + sum(
+        item.size for item in plan.temporary_blobs
+    )
+
+
+def _print_prune_result(result: PruneResult) -> None:
+    """Print the summary lines of a finished prune run.
+
+    The per-image lines were already printed while the run removed the
+    images; this prints one summary line per kind, then the total.
+
+    :param result: The finished run.
+    """
+    _print_prune_kind_lines(
+        len(result.removed_layer_keys),
+        result.freed_layers,
+        len(result.removed_blob_digests),
+        result.freed_blobs,
+        would=False,
+    )
+    if result.freed_total > 0:
+        typer.echo(f"Freed about {format_size(result.freed_total)}.")
+    else:
+        typer.echo("Nothing to remove.")
+
+
+def _print_prune_kind_lines(
+    layer_count: int,
+    freed_layers: int,
+    blob_count: int,
+    freed_blobs: int,
+    *,
+    would: bool,
+) -> None:
+    """Print one summary line per kind, leaving out empty kinds.
+
+    :param layer_count: Number of removed harness layers; orphan files
+        count into the size but not into this number.
+    :param freed_layers: Freed size of the harness layers, orphans
+        included.
+    :param blob_count: Number of removed blobs; temporary files count
+        into the size but not into this number.
+    :param freed_blobs: Freed size of the blobs, temporary files
+        included.
+    :param would: Use the dry-run wording ("Would remove").
+    """
+    verb = "Would remove" if would else "Removed"
+    if layer_count > 0 or freed_layers > 0:
+        word = "layer" if layer_count == 1 else "layers"
+        typer.echo(
+            f"{verb} {layer_count} harness {word} ({format_size(freed_layers)})."
+        )
+    if blob_count > 0 or freed_blobs > 0:
+        word = "blob" if blob_count == 1 else "blobs"
+        typer.echo(f"{verb} {blob_count} base {word} ({format_size(freed_blobs)}).")
 
 
 def _remove_outdated_composite_images(
