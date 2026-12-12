@@ -67,19 +67,40 @@ class RecordingInvoker:
         *,
         fail_copy: bool = False,
         fail_copy_times: int = 0,
+        fail_copy_for: tuple[str, ...] = (),
         inspect_output: str = "",
     ) -> None:
         self.calls: list[list[str]] = []
         self.fail_copy = fail_copy
         #: Number of initial ``copy`` invocations that fail (0 = never).
+        #: Also bounds the failures of ``fail_copy_for`` copies, so a
+        #: retry after a scripted repair succeeds.
         self.fail_copy_times = fail_copy_times
+        #: Copies whose argv contains one of these strings fail.
+        self.fail_copy_for = fail_copy_for
         self.inspect_output = inspect_output
+
+    def _copy_should_fail(self, args: list) -> bool:
+        """Return whether this copy fails, consuming a bounded attempt.
+
+        :param args: The recorded argv of the copy call.
+        :returns: ``True`` when the fake raises for this copy.
+        """
+        if self.fail_copy:
+            return True
+        targeted = any(
+            needle in str(arg) for arg in args for needle in self.fail_copy_for
+        )
+        if not (targeted or self.fail_copy_times > 0):
+            return False
+        if self.fail_copy_times > 0:
+            self.fail_copy_times -= 1
+            return True
+        return False
 
     def run(self, args, **kwargs):
         self.calls.append(args)
-        if args[0] == "copy" and (self.fail_copy or self.fail_copy_times > 0):
-            if self.fail_copy_times > 0:
-                self.fail_copy_times -= 1
+        if args[0] == "copy" and self._copy_should_fail(args):
             raise MsbCommandError("msb copy failed", returncode=1)
         return SimpleNamespace(returncode=0, stdout=self.inspect_output, stderr="")
 
@@ -274,12 +295,14 @@ def test_ensure_agent_config_copies_repairs_stale_guest_symlink(
         )
 
     relevant = [call for call in invoker.calls if call[0] in ("copy", "exec")]
-    assert len(relevant) == 3
+    assert len(relevant) == 4
     assert relevant[0][0] == "copy"
-    assert relevant[1][0] == "exec"
-    assert relevant[1][-1] == "/root/.claude.json"
-    assert relevant[2][0] == "copy"
-    assert relevant[2][2] == relevant[0][2]
+    # The repair creates the guest parent folder before the retry.
+    assert relevant[1][-3:] == ["mkdir", "-p", "/root"]
+    assert relevant[2][0] == "exec"
+    assert relevant[2][-1] == "/root/.claude.json"
+    assert relevant[3][0] == "copy"
+    assert relevant[3][2] == relevant[0][2]
     assert "Could not copy" not in caplog.text
 
 
@@ -295,8 +318,35 @@ def test_ensure_agent_config_copies_warns_when_retry_fails(
             cast(MsbInvoker, invoker), "agents-demo", _selection(tmp_path)
         )
 
-    assert [call[0] for call in invoker.calls] == ["copy", "exec", "copy"]
+    assert [call[0] for call in invoker.calls] == ["copy", "exec", "exec", "copy"]
     assert "Could not copy the claude-code config file" in caplog.text
+
+
+def test_ensure_agent_config_copies_creates_missing_guest_folder(
+    tmp_path, isolated_home, caplog
+):
+    """A first copy into a missing guest folder is repaired and retried.
+
+    msb copy does not create missing parent folders, so the opencode
+    copy into /root/.config/opencode/ failed on every fresh sandbox
+    (the base image has no such folder). The repair creates it.
+    """
+    opencode = isolated_home / ".config" / "opencode" / "opencode.json"
+    opencode.parent.mkdir(parents=True)
+    opencode.write_text("{}")
+
+    invoker = RecordingInvoker(fail_copy_for=("opencode.json",), fail_copy_times=1)
+    with caplog.at_level(logging.WARNING):
+        _ensure_agent_config_copies(
+            cast(MsbInvoker, invoker), "agents-demo", _selection(tmp_path)
+        )
+
+    relevant = [call for call in invoker.calls if call[0] in ("copy", "exec")]
+    assert [call[0] for call in relevant] == ["copy", "exec", "exec", "copy"]
+    # The opencode copy fails, then the repair creates the guest folder.
+    assert relevant[1][-3:] == ["mkdir", "-p", "/root/.config/opencode"]
+    assert relevant[3][2] == relevant[0][2]
+    assert "Could not copy" not in caplog.text
 
 
 def _inspect_output(binds: list[dict]) -> str:

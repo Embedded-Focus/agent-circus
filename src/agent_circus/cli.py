@@ -16,7 +16,7 @@ import urllib.parse
 import webbrowser
 from collections.abc import Callable, Mapping
 from dataclasses import replace
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Annotated, Any, NoReturn
 
 import typer
@@ -2222,12 +2222,14 @@ def _copy_into_guest(
     ``msb copy`` copies a symlink as a symlink, which leaves a dangling
     link in the guest (e.g. home-manager links into ``/nix/store``) and
     makes later copies fail with ``File exists``. The host path is
-    therefore resolved first. When the copy fails, a symlink left at the
-    guest destination by an earlier copy is removed and the copy is
-    retried once; regular guest files are never removed. Shortcomings:
-    the guest gets a snapshot of the link target (the intended one-way
-    copy semantics anyway), and the repair runs on any copy failure, not
-    only ``File exists``.
+    therefore resolved first. When the copy fails, the guest parent
+    folder is created (``msb copy`` does not create it, so a first copy
+    into ``/root/.config/opencode/`` fails on a fresh base image) and a
+    symlink left at the guest destination by an earlier copy is removed;
+    then the copy is retried once. Regular guest files are never
+    removed. Shortcomings: the guest gets a snapshot of the link target
+    (the intended one-way copy semantics anyway), and the repair runs on
+    any copy failure, not only the two known causes.
 
     :param invoker: Invoker bound to the resolved msb binary.
     :param name: Sandbox name.
@@ -2245,11 +2247,21 @@ def _copy_into_guest(
         return
     except MsbCommandError as first_error:
         logger.debug(
-            "Copy of %s to %s failed (%s); removing a stale guest symlink and retrying",
+            "Copy of %s to %s failed (%s); creating the guest folder, "
+            "removing a stale guest symlink, and retrying",
             source,
             guest_path,
             first_error,
         )
+    # msb copy does not create missing parent folders, and an earlier
+    # copy may have left a symlink at the destination. Repair both.
+    parent = str(PurePosixPath(guest_path).parent)
+    try:
+        invoker.run(
+            build_exec_args(name, ["mkdir", "-p", parent], tty=None), check=False
+        )
+    except MsbCommandError as e:
+        logger.debug("Guest folder creation for %s failed: %s", parent, e)
     try:
         invoker.run(build_remove_guest_symlink_args(name, guest_path), check=False)
     except MsbCommandError as e:
