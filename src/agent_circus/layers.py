@@ -176,6 +176,72 @@ class LayerRecord:
     arch: str
 
 
+@dataclass(frozen=True)
+class CachedLayer:
+    """One full layer in the cache root (its tar and record exist).
+
+    :ivar key: The full 64-character layer key.
+    :ivar tar_path: Path of ``<key>.tar``.
+    :ivar record_path: Path of ``<key>.json``.
+    :ivar log_path: Path of ``<key>.log``, or ``None`` when absent.
+    :ivar size: Total size of the files in bytes.
+    :ivar mtime: Newest mtime of the files (epoch seconds).
+    """
+
+    key: str
+    tar_path: Path
+    record_path: Path
+    log_path: Path | None
+    size: int
+    mtime: float
+
+
+@dataclass(frozen=True)
+class OrphanFile:
+    """One file in the cache root that no full layer owns.
+
+    That is a ``.tar``, ``.json``, or ``.log`` file without the full
+    pair, or a file whose name is not ``<key>.<suffix>`` with a valid
+    key.
+
+    :ivar path: Path of the file.
+    :ivar size: Size of the file in bytes.
+    :ivar mtime: Mtime of the file (epoch seconds).
+    """
+
+    path: Path
+    size: int
+    mtime: float
+
+
+@dataclass(frozen=True)
+class LayerListing:
+    """Snapshot of the layer cache files.
+
+    :ivar layers: The full layers, sorted by key.
+    :ivar orphans: The orphan files, sorted by path.
+    """
+
+    layers: tuple[CachedLayer, ...]
+    orphans: tuple[OrphanFile, ...]
+
+
+_LAYER_SUFFIXES = (".tar", ".json", ".log")
+
+
+def _split_layer_name(name: str) -> tuple[str, str, bool]:
+    """Split a cache file name into key stem and suffix.
+
+    :param name: File name in the cache root.
+    :returns: ``(stem, suffix, known)``; ``known`` is ``False`` when the
+        name does not end in a layer suffix.
+    """
+    for suffix in _LAYER_SUFFIXES:
+        if name.endswith(suffix):
+            return name[: -len(suffix)], suffix, True
+    return name, "", False
+
+
 class LayerCache:
     """The folder that holds the finished harness layers.
 
@@ -299,6 +365,52 @@ class LayerCache:
             image_api_major=document["image_api_major"],
             arch=document["arch"],
         )
+
+    def entries(self) -> LayerListing:
+        """List the layer files directly in the cache root.
+
+        The listing only reports what is on disk; the caller decides
+        what to keep or remove. The work folders (``.incoming`` and
+        ``.staging``) and every subfolder are ignored. A group of files
+        with a valid key counts as a full layer only when its tar and
+        its record file exist; every other file is an orphan.
+
+        :returns: The snapshot of the cache files.
+        """
+        if not self._root.is_dir():
+            return LayerListing((), ())
+        groups: dict[str, dict[str, Path]] = {}
+        orphans: list[OrphanFile] = []
+        for path in sorted(self._root.iterdir()):
+            if not path.is_file():
+                continue
+            stem, suffix, known = _split_layer_name(path.name)
+            if known and _KEY_PATTERN.fullmatch(stem):
+                groups.setdefault(stem, {})[suffix] = path
+                continue
+            stat = path.stat()
+            orphans.append(OrphanFile(path, stat.st_size, stat.st_mtime))
+        layers: list[CachedLayer] = []
+        for key, group in sorted(groups.items()):
+            tar = group.get(".tar")
+            record = group.get(".json")
+            if tar is None or record is None:
+                for path in sorted(group.values()):
+                    stat = path.stat()
+                    orphans.append(OrphanFile(path, stat.st_size, stat.st_mtime))
+                continue
+            log = group.get(".log")
+            layers.append(
+                CachedLayer(
+                    key=key,
+                    tar_path=tar,
+                    record_path=record,
+                    log_path=log,
+                    size=sum(path.stat().st_size for path in group.values()),
+                    mtime=max(path.stat().st_mtime for path in group.values()),
+                )
+            )
+        return LayerListing(tuple(layers), tuple(orphans))
 
     def reset_work_dirs(self) -> None:
         """Remove and re-create ``.incoming`` and ``.staging``.

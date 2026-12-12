@@ -341,6 +341,21 @@ def _layer_keys(harnesses: SelectedHarnesses, base: StoredBase) -> dict[str, str
     }
 
 
+def agent_circus_image_kind(reference: str) -> str | None:
+    """Return the kind of an agent-circus 3.0 image tag.
+
+    :param reference: Image reference from ``msb image list``.
+    :returns: ``"composite"`` for ``localhost/agent-circus:<hash12>``,
+        ``"base"`` for ``localhost/agent-circus-base:<hash12>``, or
+        ``None`` for a foreign tag (including 2.x tags).
+    """
+    if _COMPOSITE_TAG_PATTERN.fullmatch(reference):
+        return "composite"
+    if _BASE_TAG_PATTERN.fullmatch(reference):
+        return "base"
+    return None
+
+
 def outdated_agent_circus_images(
     references: Sequence[str], keep: Collection[str]
 ) -> list[str]:

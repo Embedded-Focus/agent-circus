@@ -11,6 +11,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+from dataclasses import dataclass
 from pathlib import Path
 
 from .config import (
@@ -27,6 +28,21 @@ DEFAULT_SAVE_FORMAT = "docker-archive"
 DEFAULT_TAR_NAME = "msb-agents.tar"
 DEFAULT_CONTEXT = "."
 DEFAULT_ENGINE = "podman"
+
+
+@dataclass(frozen=True)
+class ImageEntry:
+    """One image in the msb image cache.
+
+    :ivar reference: Full image reference.
+    :ivar size_bytes: Size that msb reports, or ``None`` when msb gives
+        no usable size. Images share layers in msb, so the size is
+        approximate.
+    """
+
+    reference: str
+    size_bytes: int | None
+
 
 #: Version of the image contract between agent-circus and the sandbox
 #: image: ``/init`` from s6-overlay as PID 1, the services
@@ -235,14 +251,15 @@ def build_image_remove_args(reference: str) -> list[str]:
     return ["image", "remove", reference]
 
 
-def parse_image_list_output(output: str) -> list[str]:
-    """Parse ``msb image list --format json`` output.
+def parse_image_entries(output: str) -> list[ImageEntry]:
+    """Parse ``msb image list --format json`` output with sizes.
 
     Entries without a non-empty string ``reference`` field are skipped,
-    so a schema change cannot crash the caller.
+    so a schema change cannot crash the caller. A missing or non-integer
+    ``size_bytes`` gives ``None`` (a boolean is not an integer here).
 
     :param output: Raw stdout of ``msb image list --format json``.
-    :returns: The ``reference`` values in document order.
+    :returns: The entries in document order.
     :raises ConfigurationError: If the output is not valid JSON or not a
         JSON array.
     """
@@ -252,13 +269,44 @@ def parse_image_list_output(output: str) -> list[str]:
         raise ConfigurationError(f"Cannot parse msb image list output: {e}") from e
     if not isinstance(document, list):
         raise ConfigurationError("msb image list output is not a JSON array")
-    references: list[str] = []
-    for entry in document:
-        if isinstance(entry, dict):
-            reference = entry.get("reference")
-            if isinstance(reference, str) and reference:
-                references.append(reference)
-    return references
+    entries: list[ImageEntry] = []
+    for item in document:
+        if not isinstance(item, dict):
+            continue
+        reference = item.get("reference")
+        if not isinstance(reference, str) or not reference:
+            continue
+        size = item.get("size_bytes")
+        if isinstance(size, bool) or not isinstance(size, int):
+            size = None
+        entries.append(ImageEntry(reference=reference, size_bytes=size))
+    return entries
+
+
+def parse_image_list_output(output: str) -> list[str]:
+    """Parse ``msb image list --format json`` output.
+
+    :param output: Raw stdout of ``msb image list --format json``.
+    :returns: The ``reference`` values in document order.
+    :raises ConfigurationError: If the output is not valid JSON or not a
+        JSON array.
+    """
+    return [entry.reference for entry in parse_image_entries(output)]
+
+
+def is_legacy_agent_image(reference: str) -> bool:
+    """Return whether the reference is an agent-circus 2.x image tag.
+
+    Legacy means: the 2.0.0 tag (``docker.io/library/msb-agents:26``) or
+    a derived agent tag (``docker.io/library/msb-agents:26-<hash>``).
+    Agent-circus 3.0 tags and foreign tags are not legacy.
+
+    :param reference: Image reference from ``msb image list``.
+    :returns: ``True`` for a legacy 2.x tag.
+    """
+    return reference == LEGACY_IMAGE_TAG or bool(
+        _DERIVED_AGENT_TAG_PATTERN.fullmatch(reference)
+    )
 
 
 #: Derived agent tag grammar used to detect outdated images after a

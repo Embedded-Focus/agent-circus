@@ -409,3 +409,68 @@ def test_harness_statuses_applies_pin_to_versions(tmp_path: Path) -> None:
     pi = next(status for status in statuses if status.name == "pi")
     assert pi.versions == {"pi": "1.9.1", "pi-acp": "0.0.36"}
     assert pi.error is None
+
+
+def test_layer_cache_entries_lists_full_layers_and_orphans(tmp_path: Path) -> None:
+    import os
+
+    from agent_circus.layers import LayerListing
+
+    cache = LayerCache(tmp_path / "cache")
+    root = cache.root
+    root.mkdir(parents=True)
+    full_with_log = "a" * 64
+    full_without_log = "b" * 64
+    for name, with_log in ((full_with_log, True), (full_without_log, False)):
+        (root / f"{name}.tar").write_bytes(b"tar")
+        (root / f"{name}.json").write_text("{}")
+        if with_log:
+            (root / f"{name}.log").write_text("log")
+    # Orphans: a tar without its record, a record without its tar, a log
+    # alone, a file with an invalid key name, and a temporary record.
+    orphan_tar = "c" * 64
+    orphan_record = "d" * 64
+    (root / f"{orphan_tar}.tar").write_bytes(b"x" * 7)
+    (root / f"{orphan_record}.json").write_text("{}")
+    (root / ("e" * 64 + ".log")).write_text("log")
+    (root / "notes.txt").write_text("junk")
+    (root / ".tmp-record").write_text("{}")
+    # The work folders are never listed, also not their contents.
+    cache.incoming_dir.mkdir()
+    (cache.incoming_dir / ("f" * 64 + ".tar")).write_bytes(b"incoming")
+
+    old = 1_000_000.0
+    new = 2_000_000.0
+    os.utime(root / f"{full_with_log}.tar", (new, new))
+    os.utime(root / f"{full_with_log}.json", (old, old))
+    os.utime(root / f"{full_with_log}.log", (old, old))
+
+    listing = cache.entries()
+
+    assert isinstance(listing, LayerListing)
+    assert [layer.key for layer in listing.layers] == [
+        full_with_log,
+        full_without_log,
+    ]
+    first = listing.layers[0]
+    assert first.tar_path == root / f"{full_with_log}.tar"
+    assert first.record_path == root / f"{full_with_log}.json"
+    assert first.log_path == root / f"{full_with_log}.log"
+    # The size sums the files, the mtime is the newest one.
+    assert first.size == 3 + 2 + 3
+    assert first.mtime == new
+    assert listing.layers[1].log_path is None
+    assert listing.layers[1].mtime == max(
+        listing.layers[1].tar_path.stat().st_mtime,
+        listing.layers[1].record_path.stat().st_mtime,
+    )
+    assert {orphan.path.name for orphan in listing.orphans} == {
+        f"{orphan_tar}.tar",
+        f"{orphan_record}.json",
+        "e" * 64 + ".log",
+        "notes.txt",
+        ".tmp-record",
+    }
+    orphan = next(o for o in listing.orphans if o.path == root / f"{orphan_tar}.tar")
+    assert orphan.size == 7
+    assert orphan.mtime == (root / f"{orphan_tar}.tar").stat().st_mtime
