@@ -15,16 +15,25 @@ CLI owns the output.
 from __future__ import annotations
 
 import logging
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from pathlib import Path
 
 from agent_circus.base_image import StoredBase
 from agent_circus.composite import agent_circus_image_kind
-from agent_circus.composite_index import CompositeEntry
-from agent_circus.images import ImageEntry, is_legacy_agent_image
-from agent_circus.layers import LayerListing, OrphanFile
+from agent_circus.composite_index import (
+    CompositeEntry,
+    forget_composites,
+    load_composite_index,
+)
+from agent_circus.images import (
+    ImageEntry,
+    build_image_remove_args,
+    is_legacy_agent_image,
+)
+from agent_circus.layers import LayerCache, LayerListing, OrphanFile
+from agent_circus.msb import MsbInvoker
 from agent_circus.oci.blobs import BlobEntry, BlobListing, TemporaryBlob
 
 logger = logging.getLogger(__name__)
@@ -134,6 +143,186 @@ class PrunePlan:
     blobs: tuple[BlobEntry, ...]
     temporary_blobs: tuple[TemporaryBlob, ...]
     forget_tags: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class PruneResult:
+    """The outcome of a prune run.
+
+    :ivar removed_images: References of the removed images.
+    :ivar kept_images: References of the images that stayed, because a
+        sandbox uses them or because the removal failed.
+    :ivar removed_layer_keys: Keys of the removed harness layers.
+    :ivar removed_orphan_paths: Paths of the removed orphan layer files.
+    :ivar removed_blob_digests: Digests of the removed blobs.
+    :ivar removed_temporary_paths: Paths of the removed temporary blob
+        files.
+    :ivar freed_images: Approximate freed size of the images in bytes.
+    :ivar freed_layers: Freed size of the layers, orphans included, in
+        bytes.
+    :ivar freed_blobs: Freed size of the blobs, temporary files
+        included, in bytes.
+    :ivar forgotten_tags: Composite index tags that were forgotten.
+    """
+
+    removed_images: tuple[str, ...]
+    kept_images: tuple[str, ...]
+    removed_layer_keys: tuple[str, ...]
+    removed_orphan_paths: tuple[Path, ...]
+    removed_blob_digests: tuple[str, ...]
+    removed_temporary_paths: tuple[Path, ...]
+    freed_images: int
+    freed_layers: int
+    freed_blobs: int
+    forgotten_tags: tuple[str, ...]
+
+    @property
+    def freed_total(self) -> int:
+        """Return the total freed size; images only approximately."""
+        return self.freed_images + self.freed_layers + self.freed_blobs
+
+
+def image_label(reference: str, size_bytes: int | None) -> str:
+    """Return an image reference for the prune output, with its size.
+
+    :param reference: Full image reference.
+    :param size_bytes: Size that msb reports, or ``None`` when unknown.
+    :returns: ``<ref> (1.4 GiB)``, or just ``<ref>`` without a size.
+    """
+    if size_bytes is None:
+        return reference
+    return f"{reference} ({format_size(size_bytes)})"
+
+
+def _remove_file(path: Path) -> int:
+    """Delete one cache file and return its size.
+
+    A file that is already gone is fine. Another ``OSError`` only logs
+    a warning; the file then does not count as freed.
+
+    :param path: File to delete.
+    :returns: The freed size in bytes, or ``0`` when the file stayed.
+    """
+    try:
+        size = path.stat().st_size
+    except FileNotFoundError:
+        return 0
+    except OSError as error:
+        logger.warning("Cannot read the size of %s: %s", path, error)
+        return 0
+    try:
+        path.unlink()
+    except FileNotFoundError:
+        return 0
+    except OSError as error:
+        logger.warning("Cannot remove %s: %s", path, error)
+        return 0
+    return size
+
+
+def run_prune(
+    invoker: MsbInvoker,
+    plan: PrunePlan,
+    *,
+    layer_cache: LayerCache,
+    index_path: Path,
+    progress: Callable[[str], None] | None = None,
+) -> PruneResult:
+    """Execute a prune plan: remove images, layers, and blobs.
+
+    Each image is removed with ``msb image remove`` (never forced). An
+    image that msb keeps because a sandbox or snapshot uses it, and an
+    image whose removal fails, both count as kept: their index entry
+    stays and their layers are not removed. A file that is already gone
+    is fine; another ``OSError`` only logs a warning and does not count
+    as freed. The work folders of the layer cache are reset at the end.
+
+    :param invoker: Invoker bound to the resolved msb binary.
+    :param plan: The plan to execute (see :func:`plan_prune`).
+    :param layer_cache: The layer cache; also provides the work folders.
+    :param index_path: Path of the composite index file.
+    :param progress: Called with finished lines of simple English.
+    :returns: What was removed and kept, and the freed sizes.
+    """
+
+    def report(line: str) -> None:
+        if progress is not None:
+            progress(line)
+
+    for reference in plan.images_kept_in_use:
+        report(f"Kept image {reference}: a sandbox or snapshot uses it.")
+
+    index = load_composite_index(index_path)
+    removed_images: list[str] = []
+    failed_images: list[str] = []
+    for removal in plan.images:
+        result = invoker.run(build_image_remove_args(removal.reference), check=False)
+        if result.returncode == 0:
+            report(
+                f"Removed image {image_label(removal.reference, removal.size_bytes)}."
+            )
+            removed_images.append(removal.reference)
+            continue
+        stderr = result.stderr or ""
+        if "in use" in stderr:
+            report(f"Kept image {removal.reference}: a sandbox or snapshot uses it.")
+        else:
+            reason = stderr.strip().splitlines()[0] if stderr.strip() else "msb refused"
+            report(f"Warning: could not remove image {removal.reference}: {reason}")
+        failed_images.append(removal.reference)
+
+    # Layers of images that stayed go back to "keep".
+    restored_keys: set[str] = set()
+    for reference in failed_images:
+        entry = index.get(reference)
+        if entry is not None:
+            restored_keys.update(entry.layers.values())
+
+    freed_layers = 0
+    removed_layer_keys: list[str] = []
+    for removal in plan.layers:
+        if removal.key in restored_keys:
+            continue
+        for path in removal.files:
+            freed_layers += _remove_file(path)
+        removed_layer_keys.append(removal.key)
+    removed_orphan_paths: list[Path] = []
+    for orphan in plan.orphan_layers:
+        freed_layers += _remove_file(orphan.path)
+        removed_orphan_paths.append(orphan.path)
+
+    freed_blobs = 0
+    removed_blob_digests: list[str] = []
+    for blob in plan.blobs:
+        freed_blobs += _remove_file(blob.path)
+        removed_blob_digests.append(blob.digest)
+    removed_temporary_paths: list[Path] = []
+    for item in plan.temporary_blobs:
+        freed_blobs += _remove_file(item.path)
+        removed_temporary_paths.append(item.path)
+
+    layer_cache.reset_work_dirs()
+
+    forgotten_tags = tuple(sorted(set(plan.forget_tags) - set(failed_images)))
+    forget_composites(index_path, forgotten_tags)
+
+    removed_set = set(removed_images)
+    return PruneResult(
+        removed_images=tuple(removed_images),
+        kept_images=tuple(plan.images_kept_in_use + tuple(failed_images)),
+        removed_layer_keys=tuple(removed_layer_keys),
+        removed_orphan_paths=tuple(removed_orphan_paths),
+        removed_blob_digests=tuple(removed_blob_digests),
+        removed_temporary_paths=tuple(removed_temporary_paths),
+        freed_images=sum(
+            removal.size_bytes or 0
+            for removal in plan.images
+            if removal.reference in removed_set
+        ),
+        freed_layers=freed_layers,
+        freed_blobs=freed_blobs,
+        forgotten_tags=forgotten_tags,
+    )
 
 
 def plan_prune(inputs: PruneInputs) -> PrunePlan:

@@ -129,8 +129,35 @@ def current_composite_tag(
     return composite_tag(base.image.manifest_digest, layers)
 
 
+def current_layer_keys(
+    config: AgentCircusConfig,
+    harnesses: SelectedHarnesses,
+    environ: Mapping[str, str] | None = None,
+) -> frozenset[str] | None:
+    """Return the layer keys of the current configuration, or ``None``.
+
+    The keys are only known when a usable base is stored and every
+    layer key can be computed. The function never uses the network and
+    never runs msb; every problem only logs at debug level and answers
+    ``None``.
+
+    :param config: Resolved agent-circus configuration.
+    :param harnesses: The selected harnesses.
+    :param environ: Environment mapping for the cache and state paths.
+    :returns: The layer keys, or ``None`` when they are unknown.
+    """
+    base = stored_base_for(config, environ)
+    if base is None:
+        return None
+    try:
+        return frozenset(_layer_keys(harnesses, base).values())
+    except HarnessError as error:
+        logger.debug("Cannot compute a layer key: %s", error)
+        return None
+
+
 def stored_base_for(
-    config: AgentCircusConfig, environ: Mapping[str, str] | None
+    config: AgentCircusConfig, environ: Mapping[str, str] | None = None
 ) -> StoredBase | None:
     """Return the stored base of the configuration without the network.
 
