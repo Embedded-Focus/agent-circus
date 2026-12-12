@@ -148,6 +148,26 @@ class BaseImageState:
     pulled_at: str
 
 
+def default_state_folder(environ: Mapping[str, str] | None = None) -> Path:
+    """Return the default agent-circus state folder.
+
+    ``$XDG_STATE_HOME/agent-circus`` when ``XDG_STATE_HOME`` is absolute
+    (the XDG spec says to ignore relative values), else
+    ``$HOME/.local/state/agent-circus``.
+
+    :param environ: Environment mapping read for ``XDG_STATE_HOME`` and
+        ``HOME``; defaults to :data:`os.environ` so tests can pass a dict.
+    :returns: State folder path (not created).
+    """
+    env = os.environ if environ is None else environ
+    state_home = env.get("XDG_STATE_HOME")
+    if state_home and Path(state_home).is_absolute():
+        base = Path(state_home)
+    else:
+        base = Path(env.get("HOME", str(Path.home()))) / ".local/state"
+    return base / "agent-circus"
+
+
 def default_state_path(environ: Mapping[str, str] | None = None) -> Path:
     """Return the default path of the base image state file.
 
@@ -159,13 +179,7 @@ def default_state_path(environ: Mapping[str, str] | None = None) -> Path:
         ``HOME``; defaults to :data:`os.environ` so tests can pass a dict.
     :returns: State file path (not created).
     """
-    env = os.environ if environ is None else environ
-    state_home = env.get("XDG_STATE_HOME")
-    if state_home and Path(state_home).is_absolute():
-        base = Path(state_home)
-    else:
-        base = Path(env.get("HOME", str(Path.home()))) / ".local/state"
-    return base / "agent-circus" / "image-state.json"
+    return default_state_folder(environ) / "image-state.json"
 
 
 def load_base_state(path: Path) -> BaseImageState | None:

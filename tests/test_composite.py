@@ -24,6 +24,10 @@ from agent_circus.composite import (
     outdated_agent_circus_images,
     prepare_composite_image,
 )
+from agent_circus.composite_index import (
+    default_composite_index_path,
+    load_composite_index,
+)
 from agent_circus.config import parse_config
 from agent_circus.layers import (
     LayerCache,
@@ -357,6 +361,86 @@ def test_outdated_agent_circus_images_keeps_2x_and_foreign_tags() -> None:
         references, keep={"localhost/agent-circus:aaaaaaaaaaaa"}
     )
     assert outdated == ["localhost/agent-circus-base:bbbbbbbbbbbb"]
+
+
+def test_prepare_records_composite_after_load(builtins, stored, tmp_path: Path) -> None:
+    blob_cache, stored_base, reference = stored
+    config = parse_config({"image": {"base": reference}})
+    from agent_circus.harness import select_harnesses
+
+    harnesses = select_harnesses(config.harnesses, tmp_path / "ws", _environ(tmp_path))
+    cache = LayerCache(layer_cache_dir(_environ(tmp_path)))
+    keys = _fill_cache(cache, builtins, blob_cache, stored_base)
+    missing = subprocess.CompletedProcess([], 1, stdout="", stderr="")
+    ok = subprocess.CompletedProcess([], 0, stdout="", stderr="")
+    invoker = FakeInvoker([missing, ok])  # inspect, load
+
+    prepared = prepare_composite_image(
+        cast(MsbInvoker, invoker),
+        config,
+        harnesses,
+        _policy("missing"),
+        environ=_environ(tmp_path),
+        now=lambda: datetime(2026, 12, 12, tzinfo=UTC),
+    )
+    index = load_composite_index(default_composite_index_path(_environ(tmp_path)))
+    assert set(index) == {prepared.tag}
+    entry = index[prepared.tag]
+    assert entry.base_manifest_digest == stored_base.image.manifest_digest
+    assert entry.layers == keys
+    assert entry.recorded_at == "2026-12-12T00:00:00Z"
+
+
+def test_prepare_records_composite_when_image_exists(
+    builtins, stored, tmp_path: Path
+) -> None:
+    blob_cache, stored_base, reference = stored
+    config = parse_config({"image": {"base": reference}})
+    from agent_circus.harness import select_harnesses
+
+    harnesses = select_harnesses(config.harnesses, tmp_path / "ws", _environ(tmp_path))
+    cache = LayerCache(layer_cache_dir(_environ(tmp_path)))
+    keys = _fill_cache(cache, builtins, blob_cache, stored_base)
+    ok = subprocess.CompletedProcess([], 0, stdout="", stderr="")
+    invoker = FakeInvoker([ok])  # image inspect exits 0
+
+    prepared = prepare_composite_image(
+        cast(MsbInvoker, invoker),
+        config,
+        harnesses,
+        _policy("missing"),
+        environ=_environ(tmp_path),
+        now=lambda: datetime(2026, 12, 12, tzinfo=UTC),
+    )
+    assert prepared.loaded is False
+    index = load_composite_index(default_composite_index_path(_environ(tmp_path)))
+    assert index[prepared.tag].layers == keys
+
+
+def test_prepare_records_nothing_when_load_fails(
+    builtins, stored, tmp_path: Path
+) -> None:
+    from agent_circus.exceptions import MsbCommandError
+
+    blob_cache, stored_base, reference = stored
+    config = parse_config({"image": {"base": reference}})
+    from agent_circus.harness import select_harnesses
+
+    harnesses = select_harnesses(config.harnesses, tmp_path / "ws", _environ(tmp_path))
+    cache = LayerCache(layer_cache_dir(_environ(tmp_path)))
+    _fill_cache(cache, builtins, blob_cache, stored_base)
+    missing = subprocess.CompletedProcess([], 1, stdout="", stderr="")
+    invoker = FakeInvoker([missing, MsbCommandError("load failed", returncode=1)])
+    with pytest.raises(MsbCommandError, match="load failed"):
+        prepare_composite_image(
+            cast(MsbInvoker, invoker),
+            config,
+            harnesses,
+            _policy("missing"),
+            environ=_environ(tmp_path),
+        )
+    index_path = default_composite_index_path(_environ(tmp_path))
+    assert not index_path.exists()
 
 
 def test_prepare_loads_new_image_after_refresh_with_same_key(

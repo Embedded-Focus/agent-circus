@@ -18,6 +18,11 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from agent_circus.base_image import PullPolicy, StoredBase, obtain_base, stored_base
+from agent_circus.composite_index import (
+    CompositeEntry,
+    default_composite_index_path,
+    record_composite,
+)
 from agent_circus.config import AgentCircusConfig
 from agent_circus.exceptions import HarnessError
 from agent_circus.harness import SelectedHarnesses
@@ -248,6 +253,7 @@ def prepare_composite_image(
     )
     probe = invoker.run(build_image_inspect_args(tag), check=False)
     if probe.returncode == 0:
+        _record_composite_entry(environ, now, tag, base, records)
         return PreparedImage(tag=tag, base_tag=None, loaded=False, installed=installed)
     hex12 = tag.split(":", 1)[1]
     archive = image_tar_dir(tar_dir) / f"agent-circus-{hex12}.tar"
@@ -276,8 +282,40 @@ def prepare_composite_image(
         invoker.run(build_load_args(str(archive)))
     finally:
         archive.unlink(missing_ok=True)
+    _record_composite_entry(environ, now, tag, base, records)
     return PreparedImage(
         tag=tag, base_tag=base.msb_tag, loaded=True, installed=installed
+    )
+
+
+def _record_composite_entry(
+    environ: Mapping[str, str] | None,
+    now: Callable[[], datetime],
+    tag: str,
+    base: StoredBase,
+    records: Mapping[str, LayerRecord],
+) -> None:
+    """Record a loaded composite image in the composite index (best effort).
+
+    Called on both success paths of :func:`prepare_composite_image`, so
+    images made before this phase also get an entry when they are found
+    in the msb cache. :func:`record_composite` never raises, so a broken
+    index only logs a warning.
+
+    :param environ: Environment mapping for the index path.
+    :param now: Time source for the ``recorded_at`` field.
+    :param tag: The composite tag.
+    :param base: The stored base the image was composed from.
+    :param records: Harness name -> layer record of the image.
+    """
+    record_composite(
+        default_composite_index_path(environ),
+        CompositeEntry(
+            tag=tag,
+            base_manifest_digest=base.image.manifest_digest,
+            layers={name: record.key for name, record in records.items()},
+            recorded_at=now().strftime("%Y-%m-%dT%H:%M:%SZ"),
+        ),
     )
 
 
