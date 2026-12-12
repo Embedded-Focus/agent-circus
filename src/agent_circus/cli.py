@@ -147,6 +147,7 @@ from .harness_scaffold import create_harness_definition
 from .hooks import (
     EXIT_RUNNER_FAILED,
     EXIT_TIMEOUT,
+    HARNESS_HOOK_PREFIX,
     build_check_env,
     build_check_script,
     build_run_env,
@@ -3250,7 +3251,11 @@ def _hook_failed(hook: HookConfig, reason: str) -> bool:
     :param reason: Short reason for the log message.
     :returns: ``True`` when the command may continue.
     """
-    hint = f"see 'agent-circus hook logs {hook.name}'"
+    if hook.name.startswith(HARNESS_HOOK_PREFIX):
+        # Harness hooks do not appear in 'agent-circus hook logs'.
+        hint = f"log in the sandbox: {log_path(hook.name)}"
+    else:
+        hint = f"see 'agent-circus hook logs {hook.name}'"
     if hook.required:
         logger.error("The required %s hook failed (%s); %s.", hook.name, reason, hint)
         return False
@@ -3340,24 +3345,50 @@ def _ensure_hooks(
     config: AgentCircusConfig,
     name: str,
     workspace: Path,
+    harnesses: SelectedHarnesses,
     *,
     run_provision: bool,
     quiet: bool,
 ) -> bool:
-    """Run the due project hooks (``[hooks]``) in the sandbox.
+    """Run the due harness and project hooks in the sandbox.
 
-    ``provision`` runs first, then ``startup``. With *run_provision*
-    false, a due ``provision`` hook is only reported. A failing check
-    never blocks the sandbox.
+    The startup hooks of the selected harnesses run first, in harness
+    name order, under the hook name ``harness-<name>``; then the project
+    hooks: ``provision``, then ``startup``. With *run_provision* false,
+    a due ``provision`` hook is only reported. A failing check never
+    blocks the sandbox.
 
     :param invoker: Invoker bound to the resolved msb binary.
     :param config: Resolved agent-circus configuration.
     :param name: Sandbox name.
     :param workspace: Workspace directory.
+    :param harnesses: The selected harnesses.
     :param run_provision: Run a due ``provision`` hook (else warn only).
     :param quiet: Capture hook output instead of showing it (ACP mode).
     :returns: ``False`` if a required hook failed, else ``True``.
     """
+    for selected in harnesses.harnesses:
+        definition_hook = selected.definition.startup_hook
+        if definition_hook is None:
+            continue
+        hook = replace(definition_hook, name=f"harness-{selected.name}")
+        try:
+            content = load_hook_script(hook, selected.definition.path)
+        except ConfigurationError as e:
+            if not _hook_failed(hook, str(e)):
+                return False
+            continue
+        if not _run_hook(
+            invoker,
+            config,
+            name,
+            workspace,
+            hook,
+            content,
+            force=False,
+            quiet=quiet,
+        ):
+            return False
     hooks = [h for h in (config.hooks.provision, config.hooks.startup) if h is not None]
     if not hooks:
         return True
@@ -3594,7 +3625,13 @@ def _ensure_sandbox_running(
             _warn_on_image_drift(existing, current)
         _check_dockerd(invoker, config, name)
         if not _ensure_hooks(
-            invoker, config, name, workspace, run_provision=sync_daemons, quiet=quiet
+            invoker,
+            config,
+            name,
+            workspace,
+            harnesses,
+            run_provision=sync_daemons,
+            quiet=quiet,
         ):
             _exit_on_hook_failure()
         if sync_daemons:
@@ -3726,7 +3763,7 @@ def _ensure_sandbox_running(
 
     _check_dockerd(invoker, config, name)
     if not _ensure_hooks(
-        invoker, config, name, workspace, run_provision=True, quiet=quiet
+        invoker, config, name, workspace, harnesses, run_provision=True, quiet=quiet
     ):
         _exit_on_hook_failure()
     _ensure_router(invoker, config, name)
@@ -4196,7 +4233,7 @@ def start(
     else:
         typer.echo(f"✓ Started project {target.identity.project_name}")
     if not _ensure_hooks(
-        invoker, config, name, workspace, run_provision=True, quiet=False
+        invoker, config, name, workspace, harnesses, run_provision=True, quiet=False
     ):
         _exit_on_hook_failure()
     _ensure_router(invoker, config, name)
