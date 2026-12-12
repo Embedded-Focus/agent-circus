@@ -5,8 +5,10 @@ from __future__ import annotations
 import hashlib
 import logging
 import os
+import re
 import tempfile
 from collections.abc import Mapping
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Protocol
 
@@ -16,6 +18,51 @@ from agent_circus.oci.reference import DIGEST_PATTERN
 logger = logging.getLogger(__name__)
 
 _CHUNK = 1 << 20
+
+#: Accepted blob file name: 64 lower-case hex characters.
+_BLOB_NAME_PATTERN = re.compile(r"[0-9a-f]{64}")
+
+
+@dataclass(frozen=True)
+class BlobEntry:
+    """One blob file in the cache.
+
+    :ivar digest: ``sha256:<hex>`` digest of the blob.
+    :ivar path: Path of the blob file.
+    :ivar size: Size of the file in bytes.
+    :ivar mtime: Mtime of the file (epoch seconds).
+    """
+
+    digest: str
+    path: Path
+    size: int
+    mtime: float
+
+
+@dataclass(frozen=True)
+class TemporaryBlob:
+    """One leftover ``.tmp-`` file in the blob folder.
+
+    :ivar path: Path of the file.
+    :ivar size: Size of the file in bytes.
+    :ivar mtime: Mtime of the file (epoch seconds).
+    """
+
+    path: Path
+    size: int
+    mtime: float
+
+
+@dataclass(frozen=True)
+class BlobListing:
+    """Snapshot of the blob cache files.
+
+    :ivar blobs: The blob files, sorted by path.
+    :ivar temporary: The ``.tmp-`` files, sorted by path.
+    """
+
+    blobs: tuple[BlobEntry, ...]
+    temporary: tuple[TemporaryBlob, ...]
 
 
 class ByteStream(Protocol):
@@ -72,6 +119,37 @@ class BlobCache:
         if not match:
             raise OciError(f"Invalid blob digest {digest!r}: expected sha256:<64 hex>")
         return self._root / "sha256" / digest.removeprefix("sha256:")
+
+    def entries(self) -> BlobListing:
+        """List the files in the blob folder.
+
+        The listing only reports what is on disk; the caller decides
+        what to keep or remove. Files that are neither a blob name (64
+        lower-case hex characters) nor a ``.tmp-`` file are ignored.
+
+        :returns: The snapshot of the blob files.
+        """
+        folder = self._root / "sha256"
+        if not folder.is_dir():
+            return BlobListing((), ())
+        blobs: list[BlobEntry] = []
+        temporary: list[TemporaryBlob] = []
+        for path in sorted(folder.iterdir()):
+            if not path.is_file():
+                continue
+            stat = path.stat()
+            if path.name.startswith(".tmp-"):
+                temporary.append(TemporaryBlob(path, stat.st_size, stat.st_mtime))
+            elif _BLOB_NAME_PATTERN.fullmatch(path.name):
+                blobs.append(
+                    BlobEntry(
+                        digest=f"sha256:{path.name}",
+                        path=path,
+                        size=stat.st_size,
+                        mtime=stat.st_mtime,
+                    )
+                )
+        return BlobListing(tuple(blobs), tuple(temporary))
 
     def has(self, digest: str) -> bool:
         """Return whether the blob is already in the cache.

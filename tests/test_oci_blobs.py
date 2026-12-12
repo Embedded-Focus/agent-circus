@@ -83,3 +83,40 @@ def test_add_file_returns_sha256_digest(tmp_path: Path) -> None:
     assert digest == f"sha256:{hashlib.sha256(content).hexdigest()}"
     assert cache.has(digest)
     assert cache.path(digest).read_bytes() == content
+
+
+def test_blob_cache_entries_lists_blobs_and_temporary_files(tmp_path: Path) -> None:
+    import os
+
+    from agent_circus.oci.blobs import BlobListing
+
+    cache = BlobCache(tmp_path / "cache")
+    folder = tmp_path / "cache" / "sha256"
+    folder.mkdir(parents=True)
+    digest = "a" * 64
+    (folder / digest).write_bytes(b"b" * 5)
+    (folder / ".tmp-download").write_bytes(b"t" * 3)
+    (folder / "junk").write_bytes(b"j")
+    new = 2_000_000.0
+    os.utime(folder / digest, (new, new))
+
+    listing = cache.entries()
+
+    assert isinstance(listing, BlobListing)
+    assert [(blob.digest, blob.path) for blob in listing.blobs] == [
+        (f"sha256:{digest}", folder / digest)
+    ]
+    assert listing.blobs[0].size == 5
+    assert listing.blobs[0].mtime == new
+    assert [tmp.path for tmp in listing.temporary] == [folder / ".tmp-download"]
+    assert listing.temporary[0].size == 3
+    assert listing.temporary[0].mtime == (folder / ".tmp-download").stat().st_mtime
+
+
+def test_blob_cache_entries_answers_empty_without_cache_folder(tmp_path: Path) -> None:
+    from agent_circus.oci.blobs import BlobListing
+
+    listing = BlobCache(tmp_path / "cache").entries()
+    assert isinstance(listing, BlobListing)
+    assert listing.blobs == ()
+    assert listing.temporary == ()
