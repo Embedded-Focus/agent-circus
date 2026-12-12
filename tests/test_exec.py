@@ -718,6 +718,10 @@ def test_exec_acp_survives_stdin_consuming_probes(tmp_path):
     child_code = (
         "import sys; import agent_circus.cli as c; "
         "c.kvm_access_problem = lambda: None; "
+        "from agent_circus.composite import PreparedImage; "
+        "c.prepare_composite_image = lambda *a, **k: PreparedImage("
+        "tag='localhost/agent-circus:aaaaaaaaaaaa', base_tag=None, "
+        "loaded=False, installed=()); "
         "from agent_circus.cli import run_cli; "
         "sys.argv = ['agent-circus', '--log-level', 'DEBUG', "
         "'--log-file', '/dev/null', 'exec', '--acp', '--workspace', "

@@ -238,13 +238,6 @@ def fake_msb(monkeypatch, tmp_path):
     return FakeInvoker.behavior
 
 
-def test_up_errors_when_image_missing_without_build(tmp_path, fake_msb):
-    fake_msb["inspect_rc"] = 1
-    result = runner.invoke(app, ["up", "--workspace", str(tmp_path)])
-    assert result.exit_code == 1
-    assert "agent-circus build" in result.output
-
-
 def test_up_reuses_running_sandbox_when_current_image_is_missing(tmp_path, fake_msb):
     name = sandbox_name_for_workspace(tmp_path)
     fake_msb["list_output"] = json.dumps(
@@ -284,15 +277,6 @@ def test_up_reuses_running_sandbox_when_dockerfile_is_unreadable(tmp_path, fake_
     assert not [c for c in fake_msb["calls"] if c[0] in ("run", "start", "load")]
 
 
-def test_up_fails_for_new_sandbox_when_dockerfile_is_unreadable(tmp_path, fake_msb):
-    _write_unreadable_dockerfile_config(tmp_path)
-    fake_msb["list_output"] = json.dumps([])
-    result = runner.invoke(app, ["up", "--workspace", str(tmp_path)])
-    assert result.exit_code == 1
-    assert "Error: Cannot read the Dockerfile" in result.output
-    assert not [c for c in fake_msb["calls"] if c[0] == "run"]
-
-
 def test_exec_reuses_running_sandbox_when_dockerfile_is_unreadable(tmp_path, fake_msb):
     name = sandbox_name_for_workspace(tmp_path)
     _write_unreadable_dockerfile_config(tmp_path)
@@ -312,23 +296,29 @@ def warning_messages(records: list[logging.LogRecord]) -> list[str]:
     ]
 
 
-def test_up_warns_when_sandbox_uses_another_image(tmp_path, fake_msb):
+def test_up_warns_when_sandbox_uses_another_image(tmp_path, fake_msb, monkeypatch):
     name = sandbox_name_for_workspace(tmp_path)
     fake_msb["list_output"] = json.dumps(
         [
             {
                 "name": name,
                 "status": "Running",
-                "image": "docker.io/library/msb-agents:26",
+                "image": "localhost/agent-circus:111111111111",
             }
         ]
+    )
+    monkeypatch.setattr(
+        cli_module,
+        "current_composite_tag",
+        lambda *a, **k: "localhost/agent-circus:222222222222",
     )
     with capture_cli_debug_records() as records:
         result = runner.invoke(app, ["up", "--workspace", str(tmp_path)])
     assert result.exit_code == 0
     warnings = "\n".join(warning_messages(records))
-    assert "uses image docker.io/library/msb-agents:26" in warnings
-    assert "agent-circus rm -f && agent-circus up --build" in warnings
+    assert "uses image localhost/agent-circus:111111111111" in warnings
+    assert "the current image is localhost/agent-circus:222222222222" in warnings
+    assert "agent-circus rm -f && agent-circus up." in warnings
 
 
 def test_up_does_not_warn_when_sandbox_uses_current_image(tmp_path, fake_msb):
@@ -357,14 +347,19 @@ def test_up_does_not_warn_when_msb_reports_no_image(tmp_path, fake_msb):
     assert not any("uses image" in m for m in warning_messages(records))
 
 
-def test_start_warns_when_sandbox_uses_another_image(tmp_path, fake_msb):
+def test_start_warns_when_sandbox_uses_another_image(tmp_path, fake_msb, monkeypatch):
+    monkeypatch.setattr(
+        cli_module,
+        "current_composite_tag",
+        lambda *a, **k: "localhost/agent-circus:222222222222",
+    )
     name = sandbox_name_for_workspace(tmp_path)
     fake_msb["list_output"] = json.dumps(
         [
             {
                 "name": name,
                 "status": "Stopped",
-                "image": "docker.io/library/msb-agents:26",
+                "image": "localhost/agent-circus:111111111111",
             }
         ]
     )
@@ -372,8 +367,8 @@ def test_start_warns_when_sandbox_uses_another_image(tmp_path, fake_msb):
         result = runner.invoke(app, ["start", "--workspace", str(tmp_path)])
     assert result.exit_code == 0
     warnings = "\n".join(warning_messages(records))
-    assert "uses image docker.io/library/msb-agents:26" in warnings
-    assert "agent-circus rm -f && agent-circus up --build" in warnings
+    assert "uses image localhost/agent-circus:111111111111" in warnings
+    assert "agent-circus rm -f && agent-circus up." in warnings
 
 
 def test_up_stops_before_boot_without_kvm_access(tmp_path, fake_msb, monkeypatch):
@@ -381,19 +376,6 @@ def test_up_stops_before_boot_without_kvm_access(tmp_path, fake_msb, monkeypatch
     result = runner.invoke(app, ["up", "--workspace", str(tmp_path)])
     assert result.exit_code == 1
     assert "kvm group" in result.output
-    assert not [c for c in fake_msb["calls"] if c[0] == "run"]
-
-
-def test_up_build_stops_before_image_build_without_kvm_access(
-    tmp_path, fake_msb, monkeypatch
-):
-    fake_msb["inspect_rc"] = 1  # no cached image, so up --build would build
-    monkeypatch.setattr(cli_module, "kvm_access_problem", kvm_group_problem)
-    result = runner.invoke(app, ["up", "--build", "--workspace", str(tmp_path)])
-    assert result.exit_code == 1
-    assert "kvm group" in result.output
-    # No host build/save command ran: the check fires before the build.
-    assert fake_msb["host_calls"] == []
     assert not [c for c in fake_msb["calls"] if c[0] == "run"]
 
 
@@ -480,7 +462,7 @@ def test_up_boots_fresh_sandbox_with_documented_workflow(tmp_path, fake_msb):
         "CIRCUS_DOCKERD_SHUTDOWN_TIMEOUT=20",
     ]
     assert "--detach" in args
-    assert args[-1] == derive_image_tag(bundled_dockerfile_path())
+    assert args[-1] == "localhost/agent-circus:aaaaaaaaaaaa"
     assert any("dockerd is ready" in message for message in debug_messages(records))
 
 
@@ -506,19 +488,6 @@ def test_up_reports_reused_project_and_next_step(tmp_path, fake_msb):
         in result.output
     )
     assert not [c for c in fake_msb["calls"] if c[0] in ("run", "start")]
-
-
-def test_up_without_build_does_not_resolve_engine(tmp_path, fake_msb, monkeypatch):
-    """A cached image and no --build must not probe any engine."""
-    calls: list[str | None] = []
-    monkeypatch.setattr(
-        cli_module,
-        "resolve_build_engine",
-        lambda requested, **kwargs: calls.append(requested) or ("podman", True),
-    )
-    result = runner.invoke(app, ["up", "--workspace", str(tmp_path)])
-    assert result.exit_code == 0
-    assert calls == []
 
 
 def test_start_reports_project_name(tmp_path, fake_msb):
@@ -1104,16 +1073,6 @@ def test_up_warns_when_docker_disk_is_absent(tmp_path, fake_msb):
     result = runner.invoke(app, ["up", "--workspace", str(tmp_path)])
     assert result.exit_code == 0
     assert "differ" in result.output
-
-
-def test_up_builds_when_requested(tmp_path, fake_msb):
-    fake_msb["inspect_rc"] = 1  # force the build path
-    result = runner.invoke(app, ["up", "--workspace", str(tmp_path), "--build"])
-    assert result.exit_code == 0
-    # host build + save happened, then boot
-    assert fake_msb["host_calls"][0][:2] == ["podman", "build"]
-    assert fake_msb["host_calls"][1][:2] == ["podman", "save"]
-    assert [c[0] for c in fake_msb["calls"] if c[0] == "run"] == ["run"]
 
 
 def test_up_boots_with_git_worktree_mirror_mount(tmp_path, fake_msb, monkeypatch):

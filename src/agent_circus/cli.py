@@ -23,7 +23,13 @@ import typer
 
 from . import __version__
 from . import doctor as doctor_module
-from .base_image import StoredBase, ensure_stored_base, stored_base
+from .base_image import PullPolicy, StoredBase, ensure_stored_base, stored_base
+from .composite import (
+    PreparedImage,
+    current_composite_tag,
+    outdated_agent_circus_images,
+    prepare_composite_image,
+)
 from .config import (
     ADDITIONAL_DIRS_GUEST_BASE,
     DEFAULT_PORT_HOST,
@@ -81,11 +87,10 @@ from .drift import (
     port_forwards_match,
     worktree_mirror_mount_missing,
 )
-from .engines import resolve_build_engine
 from .envs import merged_env, parse_env_assignments, uv_project_environment
 from .exceptions import (
     AgentCircusError,
-    BuildEngineError,
+    BaseChangeDeclined,
     ConfigurationError,
     HarnessError,
     HarnessInstallError,
@@ -161,16 +166,10 @@ from .hosts import (
     validate_host_lines,
 )
 from .images import (
-    build_image_inspect_args,
     build_image_list_args,
     build_image_remove_args,
     build_load_args,
-    build_podman_build_args,
-    build_podman_save_args,
-    image_dockerfile_path,
-    outdated_agent_images,
     parse_image_list_output,
-    resolve_image_tag,
 )
 from .layers import LayerCache, harness_statuses, layer_cache_dir
 from .logs import (
@@ -253,7 +252,7 @@ from .system_skills import (
     system_skills_store,
 )
 from .tracing import TraceSession
-from .utils import image_tar_dir, setup_logging
+from .utils import setup_logging
 from .volumes import format_capacity, format_volume_json, format_volume_table
 from .webshell import (
     ShellManager,
@@ -1094,25 +1093,6 @@ def _run_host(args: list[str]) -> None:
         raise typer.Exit(code=1)
 
 
-def _resolve_build_engine(requested: str | None) -> str:
-    """Resolve the build engine, probing candidates when not requested.
-
-    :param requested: Engine from ``--engine``, or ``None`` to test
-        Podman first, then Docker, and use the first one that works.
-    :returns: Name of the engine to build with.
-    :raises typer.Exit: If *requested* is unsupported or no engine
-        works; the error names the cause and the fix.
-    """
-    try:
-        engine, automatic = resolve_build_engine(requested)
-    except BuildEngineError as e:
-        typer.echo(f"Error: {e}", err=True)
-        raise typer.Exit(code=1) from e
-    if automatic:
-        logger.info("Building the image with %s (selected automatically).", engine)
-    return engine
-
-
 @app.command()
 def build(
     workspace: Annotated[
@@ -1120,86 +1100,37 @@ def build(
         typer.Option(
             "--workspace",
             "-w",
-            help="Workspace directory used as build context.",
+            help="Workspace directory path.",
             exists=True,
             file_okay=False,
             resolve_path=True,
         ),
     ] = Path("."),
-    force: Annotated[
-        bool,
-        typer.Option(
-            "--force",
-            "-f",
-            help="Rebuild and re-import even if the image is already cached.",
-        ),
-    ] = False,
     print_tag: Annotated[
         bool,
         typer.Option(
             "--print-tag",
-            help="Print the image tag that build would use, then exit. Builds nothing.",
+            help="Print the image tag that build would use, then exit. Prepares nothing.",
         ),
     ] = False,
-    engine: Annotated[
+    pull: Annotated[
         str | None,
         typer.Option(
-            "--engine",
+            "--pull",
             help=(
-                "Container engine on the host that builds the image: "
-                "podman or docker. Default: the first one that works, "
-                "podman first."
+                "When to check the registry for a new base image: missing, "
+                "always, or never. Overrides [image] pull."
             ),
         ),
     ] = None,
-    dockerfile: Annotated[
-        Path | None,
+    yes: Annotated[
+        bool,
         typer.Option(
-            "--dockerfile",
-            help=(
-                "Dockerfile to build. Defaults to [image] dockerfile from "
-                "the config, then the bundled msb-agents template."
-            ),
+            "--yes",
+            "-y",
+            help="Accept a new base image major version without asking.",
         ),
-    ] = None,
-    platform: Annotated[
-        str | None,
-        typer.Option(
-            "--platform",
-            help=(
-                "Target platform (e.g. linux/amd64). Defaults to [image] "
-                "platform from the config, then the host architecture."
-            ),
-        ),
-    ] = None,
-    tag: Annotated[
-        str | None,
-        typer.Option(
-            "--tag",
-            help="Image tag. Defaults to [image] tag from the config.",
-        ),
-    ] = None,
-    context: Annotated[
-        Path | None,
-        typer.Option(
-            "--context",
-            help="Build context directory. Defaults to the workspace.",
-            exists=True,
-            file_okay=False,
-            resolve_path=True,
-        ),
-    ] = None,
-    keep_tar: Annotated[
-        Path | None,
-        typer.Option(
-            "--keep-tar",
-            help=(
-                "Write the docker-archive tar to this path and keep it "
-                "after import. By default a temporary file is removed on "
-                "success."
-            ),
-        ),
-    ] = None,
+    ] = False,
     tar_dir: Annotated[
         Path | None,
         typer.Option(
@@ -1211,82 +1142,153 @@ def build(
         ),
     ] = None,
 ) -> None:
-    """Build the agent image and import it into the msb image cache.
+    """Prepare the composite image for this project (no sandbox).
 
-    Runs a host-side podman/docker build of the msb-agents Dockerfile,
-    saves the image as a docker-archive tar, and imports it via
-    ``msb load``. Skipped entirely when the tag is already cached (unless
-    ``--force``). With ``--print-tag`` it prints only the tag that a
-    build would use and runs nothing else; no msb binary is needed.
+    Pulls the base image by the pull policy, installs the missing
+    harness layers in the installer sandbox, composes the composite
+    image, and loads it into msb.
     """
     if print_tag:
-        # Before _resolve_invoker: scripts must get the tag on hosts
-        # without the msb binary.
+        # Before _resolve_invoker: the tag is computed without the
+        # network and without msb.
         try:
             config = load_config(workspace)
         except AgentCircusError as e:
             typer.echo(f"Error: {e}", err=True)
             raise typer.Exit(code=1) from e
         try:
+            harnesses = select_harnesses(config.harnesses, workspace)
+        except HarnessError as e:
             typer.echo(
-                resolve_image_tag(
-                    config.image, workspace, tag=tag, dockerfile=dockerfile
-                )
+                "Error: the image is not prepared yet. Run agent-circus build first.",
+                err=True,
             )
-        except ConfigurationError as e:
-            typer.echo(f"Error: {e}", err=True)
             raise typer.Exit(code=1) from e
+        tag = current_composite_tag(config, harnesses)
+        if tag is None:
+            typer.echo(
+                "Error: the image is not prepared yet. Run agent-circus build first.",
+                err=True,
+            )
+            raise typer.Exit(code=1)
+        typer.echo(tag)
         return
     config, invoker = _resolve_invoker(workspace)
-    try:
-        image_tag = resolve_image_tag(
-            config.image, workspace, tag=tag, dockerfile=dockerfile
-        )
-    except ConfigurationError as e:
-        typer.echo(f"Error: {e}", err=True)
-        raise typer.Exit(code=1) from e
-    build_platform = platform or config.image.platform
-    dockerfile_path = image_dockerfile_path(config.image, workspace, dockerfile)
-    build_context = str(context or workspace)
-
-    if not force:
-        probe = invoker.run(build_image_inspect_args(image_tag), check=False)
-        if probe.returncode == 0:
-            typer.echo(
-                f"Image {image_tag} is already in the msb cache; "
-                "skipping build (use --force to rebuild)."
-            )
-            return
-
-    engine = _resolve_build_engine(engine)
-    typer.echo(
-        f"Building {image_tag} ({engine}; dockerfile: {dockerfile_path}; "
-        f"context: {build_context})..."
-    )
-    _build_and_import_image(
+    harnesses = _select_harnesses_or_exit(config, workspace)
+    tag = _prepare_image_or_exit(
         invoker,
-        engine=engine,
-        dockerfile_path=dockerfile_path,
-        platform=build_platform,
-        image_tag=image_tag,
-        build_context=build_context,
-        keep_tar=keep_tar,
+        config,
+        harnesses,
+        pull=_pull_or_config(config, pull),
+        assume_yes=yes,
+        interactive=sys.stdin.isatty(),
         tar_dir=tar_dir,
-        remove_outdated=(tag is None and config.image.tag is None),
+        progress=typer.echo,
     )
+    typer.echo(f"Image {tag} is ready.")
 
 
-def _remove_outdated_images(invoker: MsbInvoker, current_tag: str) -> None:
-    """Remove cached agent images that are outdated and no longer used.
+def _pull_or_config(config: AgentCircusConfig, pull: str | None) -> PullPolicy:
+    """Return the pull policy from the option, else from the config.
 
-    Only derived and legacy agent tags are candidates (see
-    :func:`agent_circus.images.outdated_agent_images`). msb refuses to
-    remove an image that a sandbox still uses; agent-circus then keeps
-    it and says so. Never raises for msb problems: a failed cleanup must
-    not fail a successful build.
+    :param config: Resolved agent-circus configuration.
+    :param pull: Value of the ``--pull`` option, or ``None``.
+    :returns: The pull policy.
+    :raises typer.Exit: With code 2 when the option value is invalid.
+    """
+    if pull is None:
+        return PullPolicy(config.image.pull)
+    try:
+        return PullPolicy(pull)
+    except ValueError as e:
+        raise typer.BadParameter(
+            "must be one of missing, always, never", param_hint="--pull"
+        ) from e
+
+
+def _prepare_image_or_exit(
+    invoker: MsbInvoker,
+    config: AgentCircusConfig,
+    harnesses: SelectedHarnesses,
+    *,
+    pull: PullPolicy,
+    assume_yes: bool,
+    interactive: bool,
+    tar_dir: Path | None,
+    progress: Callable[[str], None],
+) -> str:
+    """Prepare the composite image, or stop the command with an error.
 
     :param invoker: Invoker bound to the resolved msb binary.
-    :param current_tag: The image tag agent-circus just imported.
+    :param config: Resolved agent-circus configuration.
+    :param harnesses: The selected harnesses.
+    :param pull: Pull policy for the base.
+    :param assume_yes: Accept a new base major version without asking.
+    :param interactive: Ask the major-version question on the terminal.
+    :param tar_dir: Directory for the temporary archive.
+    :param progress: Receives progress lines.
+    :returns: The composite tag.
+    :raises typer.Exit: With code 1 when the preparation fails.
+    """
+    if assume_yes:
+        confirm: Callable[[str, str], bool] | None = lambda old, new: True
+    elif interactive:
+        confirm = _confirm_major_change
+    else:
+        confirm = lambda old, new: False
+    try:
+        prepared = prepare_composite_image(
+            invoker,
+            config,
+            harnesses,
+            pull,
+            confirm_major_change=confirm,
+            tar_dir=tar_dir,
+            progress=progress,
+        )
+    except BaseChangeDeclined:
+        typer.echo(
+            "Error: the base image changes to a new major version. Run "
+            "'agent-circus up --yes' to accept it.",
+            err=True,
+        )
+        raise typer.Exit(code=1) from None
+    except HarnessInstallError as e:
+        _print_install_failure(e)
+        raise typer.Exit(code=1) from e
+    except (OciError, HarnessError, MsbCommandError) as e:
+        typer.echo(f"Error: {e}", err=True)
+        raise typer.Exit(code=1) from e
+    if prepared.loaded:
+        _remove_outdated_composite_images(invoker, prepared, progress)
+    return prepared.tag
+
+
+def _confirm_major_change(old: str, new: str) -> bool:
+    """Ask the user whether a new base major version is accepted.
+
+    :param old: Image-api of the stored base.
+    :param new: Image-api of the pulled base.
+    :returns: ``True`` when the user answers yes.
+    """
+    return typer.confirm(
+        f"The base image changes from image-api {old} to {new}. All harness "
+        "layers are installed again (about a minute). Existing sandboxes "
+        "keep their old image. Continue?",
+        default=False,
+    )
+
+
+def _remove_outdated_composite_images(
+    invoker: MsbInvoker, prepared: PreparedImage, progress: Callable[[str], None]
+) -> None:
+    """Remove agent-circus 3.0 images that no sandbox uses.
+
+    Never fails the command: a failed cleanup only logs.
+
+    :param invoker: Invoker bound to the resolved msb binary.
+    :param prepared: The prepared image (its tag and base tag stay).
+    :param progress: Receives the result lines.
     """
     try:
         result = invoker.run(build_image_list_args())
@@ -1294,102 +1296,21 @@ def _remove_outdated_images(invoker: MsbInvoker, current_tag: str) -> None:
     except AgentCircusError as e:
         logger.debug("Cannot list msb images; skipping old-image cleanup: %s", e)
         return
-    for reference in outdated_agent_images(references, current_tag):
+    keep = {prepared.tag}
+    if prepared.base_tag is not None:
+        keep.add(prepared.base_tag)
+    for reference in outdated_agent_circus_images(references, keep):
         removal = invoker.run(build_image_remove_args(reference), check=False)
         if removal.returncode == 0:
-            typer.echo(f"Removed old image {reference}.")
+            progress(f"Removed old image {reference}.")
         elif "in use" in (removal.stderr or ""):
-            typer.echo(f"Kept old image {reference}: a sandbox still uses it.")
+            progress(f"Kept old image {reference}: a sandbox still uses it.")
         else:
             logger.warning(
                 "Could not remove old image %s: %s",
                 reference,
                 (removal.stderr or "").strip(),
             )
-
-
-def _build_and_import_image(
-    invoker: MsbInvoker,
-    *,
-    engine: str,
-    dockerfile_path: Path,
-    platform: str | None,
-    image_tag: str,
-    build_context: str,
-    keep_tar: Path | None,
-    tar_dir: Path | None = None,
-    remove_outdated: bool = False,
-) -> None:
-    """Build an image on the host and import it into the msb cache.
-
-    :param invoker: Invoker bound to the resolved msb binary.
-    :param engine: Host container engine (``podman`` or ``docker``).
-    :param dockerfile_path: Dockerfile to build.
-    :param platform: Optional target platform.
-    :param image_tag: Tag to build and import.
-    :param build_context: Build context directory.
-    :param keep_tar: Optional tar output path to keep; a temporary file
-        (removed on success) is used when ``None``.
-    :param tar_dir: Directory for the temporary archive; see
-        :func:`image_tar_dir` for the resolution order. Ignored when
-        *keep_tar* is set.
-    :param remove_outdated: Remove outdated agent images from the msb
-        cache after a successful import (see :func:`_remove_outdated_images`).
-    :raises AgentCircusError: If the msb import fails.
-    :raises typer.Exit: If a host build/save step fails.
-    """
-    _run_host(
-        build_podman_build_args(
-            dockerfile=str(dockerfile_path),
-            tag=image_tag,
-            platform=platform,
-            context=build_context,
-            engine=engine,
-        )
-    )
-    typer.echo("Image built.")
-
-    if keep_tar is not None:
-        tar_path = keep_tar
-        tar_path.parent.mkdir(parents=True, exist_ok=True)
-    else:
-        # Write to disk instead of the default /tmp: on several
-        # distributions /tmp is a small tmpfs that cannot hold the
-        # multi-gigabyte archive.
-        tar_directory = image_tar_dir(tar_dir)
-        tar_directory.mkdir(parents=True, exist_ok=True)
-        fd, tar_name = tempfile.mkstemp(
-            prefix="agent-circus-", suffix=".tar", dir=tar_directory
-        )
-        os.close(fd)
-        tar_path = Path(tar_name)
-
-    typer.echo(f"Saving image archive to {tar_path}...")
-    try:
-        _run_host(build_podman_save_args(image_tag, str(tar_path), engine=engine))
-    except BaseException:
-        # A failed or interrupted save leaves a partial archive behind;
-        # delete it so it does not fill the disk.
-        if keep_tar is None:
-            tar_path.unlink(missing_ok=True)
-        raise
-
-    typer.echo("Importing into the msb image cache (this can take a while)...")
-    try:
-        invoker.run(build_load_args(str(tar_path)), capture_output=False)
-    except AgentCircusError as e:
-        typer.echo(f"Error: {e}", err=True)
-        typer.echo(f"Image archive kept at {tar_path}", err=True)
-        raise typer.Exit(code=1) from e
-
-    if keep_tar is None:
-        tar_path.unlink(missing_ok=True)
-        typer.echo(f"✓ Imported {image_tag} (archive removed)")
-    else:
-        typer.echo(f"✓ Imported {image_tag} (archive kept at {tar_path})")
-
-    if remove_outdated:
-        _remove_outdated_images(invoker, image_tag)
 
 
 @app.command(name="import")
@@ -1780,20 +1701,28 @@ def up(
         typer.Option(
             "--build",
             "-b",
-            help="Build and import the image if it is not cached yet.",
+            help="(Deprecated; has no effect.) up prepares the image itself.",
+            hidden=True,
         ),
     ] = False,
-    engine: Annotated[
+    pull: Annotated[
         str | None,
         typer.Option(
-            "--engine",
+            "--pull",
             help=(
-                "Container engine on the host that builds the image: "
-                "podman or docker. Default: the first one that works, "
-                "podman first."
+                "When to check the registry for a new base image: missing, "
+                "always, or never. Overrides [image] pull."
             ),
         ),
     ] = None,
+    yes: Annotated[
+        bool,
+        typer.Option(
+            "--yes",
+            "-y",
+            help="Accept a new base image major version without asking.",
+        ),
+    ] = False,
     tar_dir: Annotated[
         Path | None,
         typer.Option(
@@ -1814,6 +1743,8 @@ def up(
     starting.
     """
     config, invoker = _resolve_invoker(workspace)
+    if build:
+        logger.warning("up --build is no longer needed; up prepares the image itself.")
     # The linked-worktree guard is a pure host check and stays first;
     # then ownership is resolved and verified before the boot below: a
     # conflict must stop before anything is prepared.
@@ -1830,8 +1761,8 @@ def up(
         config,
         workspace,
         target=target,
-        allow_build=build,
-        engine=engine,
+        pull=_pull_or_config(config, pull),
+        assume_yes=yes,
         sync_daemons=True,
         tar_dir=tar_dir,
     )
@@ -2005,9 +1936,9 @@ def _warn_on_image_drift(sandbox: SandboxInfo, expected_tag: str) -> None:
     logger.warning(
         "Sandbox %s uses image %s, but the current image is %s. The sandbox "
         "keeps its old harness versions. To use the new image, re-create "
-        "the sandbox: agent-circus rm -f && agent-circus up --build. This "
-        "deletes the files inside the sandbox; your workspace files stay "
-        "on the host.",
+        "the sandbox: agent-circus rm -f && agent-circus up. This deletes "
+        "the files inside the sandbox; your workspace files stay on the "
+        "host.",
         sandbox.name,
         actual,
         expected_tag,
@@ -3549,8 +3480,8 @@ def _ensure_sandbox_running(
     workspace: Path,
     *,
     target: ProjectTarget | None = None,
-    allow_build: bool = False,
-    engine: str | None = None,
+    pull: PullPolicy | None = None,
+    assume_yes: bool = False,
     sync_daemons: bool = False,
     quiet: bool = False,
     tar_dir: Path | None = None,
@@ -3569,10 +3500,9 @@ def _ensure_sandbox_running(
         :func:`resolve_workspace_project_target`; ``None`` resolves it
         here (callers that already resolved pass it to avoid a second
         discovery round).
-    :param allow_build: Build and import the image when a new sandbox
-        needs it instead of failing.
-    :param engine: Host engine used when building, or ``None`` to probe
-        Podman first, then Docker. Resolved only when an image is built.
+    :param pull: Pull policy for the base; ``None`` uses
+        ``[image] pull`` from the config.
+    :param assume_yes: Accept a new base major version without asking.
     :param sync_daemons: Also register daemons in an already-running
         sandbox, to apply config changes.
     :param quiet: Capture hook output (ACP mode).
@@ -3603,15 +3533,10 @@ def _ensure_sandbox_running(
     _warn_on_missing_worktrees(workspace)
     _warn_on_broken_skill_links(config, workspace)
     _prepare_sandbox_worktrees(config, workspace)
-    # An unreadable Dockerfile must not stop up/exec for an existing
-    # sandbox: the tag is only needed to create one. Keep the error and
-    # let the branches decide (skip the drift check, or fail on create).
-    image_tag: str | None = None
-    image_tag_error: ConfigurationError | None = None
-    try:
-        image_tag = resolve_image_tag(config.image, workspace)
-    except ConfigurationError as e:
-        image_tag_error = e
+    # The current composite tag is only known when everything is cached;
+    # an existing sandbox never triggers a pull, an install, or a
+    # composition, so an unknown tag only skips the drift check.
+    current = current_composite_tag(config, harnesses)
     try:
         effective_mounts(config, workspace)
     except ConfigurationError as e:
@@ -3656,15 +3581,14 @@ def _ensure_sandbox_running(
         _warn_on_disk_drift(invoker, config, name)
         _warn_on_mount_drift(invoker, config, name, workspace)
         _warn_on_trust_host_cas_drift(invoker, config, name)
-        if image_tag is None:
+        if current is None:
             logger.debug(
-                "Cannot compute the current image tag; skipping the image "
-                "drift check for %s: %s",
+                "The current composite image is unknown; skipping the image "
+                "drift check for %s.",
                 name,
-                image_tag_error,
             )
         else:
-            _warn_on_image_drift(existing, image_tag)
+            _warn_on_image_drift(existing, current)
         _check_dockerd(invoker, config, name)
         if not _ensure_hooks(
             invoker, config, name, workspace, run_provision=sync_daemons, quiet=quiet
@@ -3702,41 +3626,26 @@ def _ensure_sandbox_running(
         _warn_on_disk_drift(invoker, config, name)
         _warn_on_mount_drift(invoker, config, name, workspace)
         _warn_on_trust_host_cas_drift(invoker, config, name)
-        if image_tag is None:
+        if current is None:
             logger.debug(
-                "Cannot compute the current image tag; skipping the image "
-                "drift check for %s: %s",
+                "The current composite image is unknown; skipping the image "
+                "drift check for %s.",
                 name,
-                image_tag_error,
             )
         else:
-            _warn_on_image_drift(existing, image_tag)
+            _warn_on_image_drift(existing, current)
     else:
-        if image_tag is None:
-            typer.echo(f"Error: {image_tag_error}", err=True)
-            raise typer.Exit(code=1)
         _fail_on_missing_kvm_access()
-        probe = invoker.run(build_image_inspect_args(image_tag), check=False)
-        if probe.returncode != 0:
-            if not allow_build:
-                typer.echo(
-                    f"Error: image {image_tag} is not in the msb cache. Run "
-                    "'agent-circus build' first, or re-run with --build.",
-                    err=True,
-                )
-                raise typer.Exit(code=1)
-            engine = _resolve_build_engine(engine)
-            _build_and_import_image(
-                invoker,
-                engine=engine,
-                dockerfile_path=image_dockerfile_path(config.image, workspace),
-                platform=config.image.platform,
-                image_tag=image_tag,
-                build_context=str(workspace),
-                keep_tar=None,
-                tar_dir=tar_dir,
-                remove_outdated=(config.image.tag is None),
-            )
+        image_tag = _prepare_image_or_exit(
+            invoker,
+            config,
+            harnesses,
+            pull=pull or PullPolicy(config.image.pull),
+            assume_yes=assume_yes,
+            interactive=not quiet and sys.stdin.isatty(),
+            tar_dir=tar_dir,
+            progress=logger.info,
+        )
         _log_unused_host_agent_skills()
         logger.info("Booting sandbox %s from %s...", name, image_tag)
         docker_volume = (
@@ -4252,14 +4161,12 @@ def start(
     _warn_on_disk_drift(invoker, config, name)
     _warn_on_mount_drift(invoker, config, name, workspace)
     _warn_on_trust_host_cas_drift(invoker, config, name)
-    try:
-        image_tag = resolve_image_tag(config.image, workspace)
-    except ConfigurationError as e:
+    current = current_composite_tag(config, harnesses)
+    if current is None:
         logger.debug(
-            "Cannot compute the current image tag; skipping the image "
-            "drift check for %s: %s",
+            "The current composite image is unknown; skipping the image "
+            "drift check for %s.",
             name,
-            e,
         )
     else:
         try:
@@ -4273,7 +4180,7 @@ def start(
         else:
             entry = {s.name: s for s in entries}.get(name)
             if entry is not None:
-                _warn_on_image_drift(entry, image_tag)
+                _warn_on_image_drift(entry, current)
     if docker_enabled(config):
         ready, last_error = _probe_dockerd(invoker, name)
         if ready:
