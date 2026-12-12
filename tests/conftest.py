@@ -53,6 +53,33 @@ def fake_msb(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def prepared_composite_image(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Answer the composite image preparation without work.
+
+    The lifecycle tests run without msb and without the network; the
+    preparation would pull the base and boot the installer. Tests that
+    exercise the preparation (test_lifecycle_composite.py,
+    test_composite.py) patch ``agent_circus.cli.prepare_composite_image``
+    again inside the test.
+
+    :param monkeypatch: Pytest environment patch helper.
+    :returns: None.
+    """
+    from agent_circus.composite import PreparedImage
+
+    monkeypatch.setattr(
+        cli_module,
+        "prepare_composite_image",
+        lambda *args, **kwargs: PreparedImage(
+            tag="localhost/agent-circus:aaaaaaaaaaaa",
+            base_tag=None,
+            loaded=False,
+            installed=(),
+        ),
+    )
+
+
+@pytest.fixture(autouse=True)
 def usable_kvm(monkeypatch: pytest.MonkeyPatch) -> None:
     """Assume a usable /dev/kvm in CLI tests.
 
@@ -72,25 +99,6 @@ def usable_kvm(monkeypatch: pytest.MonkeyPatch) -> None:
         lambda *a, **k: DoctorResult(
             "host.kvm", DoctorStatus.PASS, "The current user can use /dev/kvm."
         ),
-    )
-
-
-@pytest.fixture(autouse=True)
-def explicit_build_engine(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Resolve the build engine without probing the host engines.
-
-    The build tests record every ``subprocess.run`` call of the host and
-    read the save call by its index. A real engine probe would add calls
-    and move those indexes. Tests of the engine selection patch
-    ``agent_circus.cli.resolve_build_engine`` again inside the test.
-
-    :param monkeypatch: Pytest environment patch helper.
-    :returns: None.
-    """
-    monkeypatch.setattr(
-        cli_module,
-        "resolve_build_engine",
-        lambda requested, **kwargs: (requested or "podman", requested is None),
     )
 
 

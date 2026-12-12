@@ -36,6 +36,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from . import __version__
+from .composite import current_composite_tag
 from .config import (
     INIT_NONE,
     AgentCircusConfig,
@@ -78,7 +79,7 @@ from .harness import (
     select_harnesses,
 )
 from .hostports import find_occupied_ports
-from .images import build_image_inspect_args, resolve_image_tag
+from .images import build_image_inspect_args
 from .msb import (
     KvmProblem,
     MsbCommandError,
@@ -606,10 +607,8 @@ class DoctorContext:
         mount), or ``None``.
     :ivar recorded_workspace: Host workspace recorded in the sandbox's
         project-root mount, or ``None`` when unknown.
-    :ivar image_tag: Image tag the configuration resolves to, or
-        ``None`` when it cannot be computed.
-    :ivar image_tag_error: Sanitized error from the tag computation, if
-        any.
+    :ivar image_tag: The current composite tag, or ``None`` when the
+        harness selection failed or the image is not prepared.
     :ivar harnesses: The selected harnesses, or ``None`` when the
         selection failed.
     :ivar harness_error: Sanitized harness selection error, if any.
@@ -634,7 +633,6 @@ class DoctorContext:
     project_invalid_reason: str | None = None
     recorded_workspace: Path | None = None
     image_tag: str | None = None
-    image_tag_error: str | None = None
 
 
 def build_context(workspace: Path, *, verbose: bool = False) -> DoctorContext:
@@ -662,12 +660,8 @@ def build_context(workspace: Path, *, verbose: bool = False) -> DoctorContext:
             )
         except HarnessError as e:
             context.harness_error = safe_error_detail(e)
-        try:
-            context.image_tag = resolve_image_tag(
-                context.config.image, context.workspace
-            )
-        except ConfigurationError as e:
-            context.image_tag_error = safe_error_detail(e)
+        if context.harnesses is not None:
+            context.image_tag = current_composite_tag(context.config, context.harnesses)
     try:
         context.binary = resolve_msb_binary(
             context.config.binary if context.config else None
@@ -845,14 +839,17 @@ def collect_results(context: DoctorContext) -> tuple[DoctorResult, ...]:
             results.append(
                 skip_result("msb.image", "Skipped: the configuration is invalid.")
             )
-        elif context.image_tag_error is not None:
+        elif context.image_tag is None:
+            # The tag is unknown when the harness selection failed or
+            # when the image is not prepared (no stored base, missing
+            # layer). Both mean the sandbox image check cannot run.
             results.append(
                 DoctorResult(
                     "msb.image",
-                    DoctorStatus.FAIL,
-                    "The image tag cannot be computed.",
-                    detail=context.image_tag_error,
-                    remedy="Check [image] dockerfile in the configuration.",
+                    DoctorStatus.WARN,
+                    "The image is not prepared yet.",
+                    detail=context.harness_error,
+                    remedy="Run agent-circus build.",
                 )
             )
         else:

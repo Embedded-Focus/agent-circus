@@ -433,27 +433,16 @@ def test_msb_image_skips_when_inspect_fails():
     assert result.detail is not None
 
 
-def test_msb_image_fails_when_tag_cannot_be_computed(tmp_path, monkeypatch):
+def test_msb_image_warns_when_image_is_not_prepared(tmp_path, monkeypatch):
     invoker = ScriptedMsb(inspect_json=inspect_document())
-    context = make_sandbox_context(
-        tmp_path,
-        monkeypatch,
-        invoker,
-        config_text='[image]\ndockerfile = "missing/Dockerfile"\n',
-    )
+    context = make_sandbox_context(tmp_path, monkeypatch, invoker)
     assert context.image_tag is None
-    assert context.image_tag_error is not None
     monkeypatch.setattr(doctor_module, "probe_version", lambda _b: "0.7.12")
     results = collect_results(context)
     by_id = {r.check_id: r for r in results}
-    assert by_id["msb.image"].status is FAIL
-    assert by_id["msb.image"].summary == "The image tag cannot be computed."
-    assert field(by_id["msb.image"], "remedy").startswith("Check [image] dockerfile")
-    sandbox_image_result = by_id["sandbox.image"]
-    assert sandbox_image_result.status is SKIP
-    assert sandbox_image_result.summary == (
-        "Skipped: the image tag cannot be computed."
-    )
+    assert by_id["msb.image"].status is WARN
+    assert by_id["msb.image"].summary == "The image is not prepared yet."
+    assert by_id["msb.image"].remedy == "Run agent-circus build."
 
 
 def test_sandbox_image_passes_for_current_image():
