@@ -22,6 +22,7 @@ from .config import (
     docker_volume_name_for_sandbox,
     resolve_agent_config_mounts,
     resolve_agent_skill_mounts,
+    shadow_source_file,
 )
 from .sandbox import (
     GuestDiskConfig,
@@ -165,6 +166,42 @@ def worktree_mirror_mount_missing(
         return False
     host_path = str(workspace)
     return (host_path, host_path) not in binds
+
+
+def shadow_mask_problems(
+    masks: list[tuple[str, str]], binds: list[tuple[str, str]]
+) -> tuple[list[str], list[str]]:
+    """Compare the requested shadow masks with a sandbox's bind mounts.
+
+    A mask is a bind mount of the shared empty source file (the host side
+    of every mask, see :func:`agent_circus.config.shadow_source_file`) at
+    one guest target. Mounts are fixed at sandbox creation, so a changed
+    shadow configuration shows up as missing or stale masks.
+
+    :param masks: ``(source file, guest target)`` pairs the configuration
+        requests (see :func:`agent_circus.config.resolve_shadow_masks`).
+    :param binds: Bind mounts parsed from ``msb inspect``.
+    :returns: Tuple of ``(missing, stale)`` guest target lists. *missing*
+        holds requested targets with no matching mount; *stale* holds
+        mounts of the source file whose target the configuration no
+        longer requests. Guest paths are compared without mount options.
+    """
+    if not masks:
+        source = str(shadow_source_file())
+        stale = [guest.split(":", 1)[0] for host, guest in binds if host == source]
+        return [], stale
+    source_values = {source for source, _target in masks}
+    mounted = {
+        (host, guest.split(":", 1)[0]) for host, guest in binds if host in source_values
+    }
+    missing = [target for source, target in masks if (source, target) not in mounted]
+    wanted_targets = {target for _source, target in masks}
+    stale = [
+        guest.split(":", 1)[0]
+        for host, guest in binds
+        if host in source_values and guest.split(":", 1)[0] not in wanted_targets
+    ]
+    return missing, stale
 
 
 def host_cas_drift(config: AgentCircusConfig, answer: str) -> bool:

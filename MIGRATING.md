@@ -42,7 +42,7 @@ an error.
   msb binary);
 - the top-level tables `[image]`, `[agent]`, `[tracing]`, `[skills]`,
   `[[daemons]]`, `[hooks]`, `[env]`, `[logging]`, `[git]`, `[ssh]`,
-  `[hosts]`, plus `env_passthrough`, `[[additional_dirs]]` and
+  `[hosts]`, plus `env_passthrough`, `shadow`, `[[additional_dirs]]` and
   `[[port_forwards]]`.
 
 The stricter rules:
@@ -66,6 +66,25 @@ The stricter rules:
 | `[hooks]` | `[hooks]` (see below) |
 | `[ca_certs]` | `[msb.network] trust_host_cas = true` (see below) |
 | `[env]` | `[env]` still works, but the behavior changes (see below) |
+| `shadow = [...]` | `shadow = [...]` works again (see below) |
+
+### `shadow` in 2.x
+
+1.x covered each `shadow` path with a read-only `/dev/null` bind mount
+in every service. 2.x covers each path with an empty, read-only file
+mount in the sandbox. The path must be relative to the project root,
+and the file must already exist. The mask covers the file at every
+mount that exposes it, including the git worktree mirror.
+
+This protects against ordinary reads in the guest. An agent that can
+change mounts in the guest, or that reads a copy or a hard link of the
+file, can still get the original bytes. Keep real secrets out of the
+workspace when that matters; `env_passthrough` passes them per command.
+
+Mounts are fixed when the sandbox is created. After you change the
+`shadow` list, remove and re-create the sandbox
+(`agent-circus rm -f && agent-circus up`). `agent-circus doctor`
+reports the difference in the `sandbox.shadow` check.
 
 ### `[hooks]` in 2.x
 

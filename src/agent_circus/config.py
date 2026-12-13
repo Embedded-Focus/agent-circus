@@ -14,15 +14,16 @@ from __future__ import annotations
 
 import logging
 import os
+import posixpath
 import re
 import tomllib
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any
 
 from .exceptions import ConfigurationError
-from .system_skills import expand_store_path
+from .system_skills import agent_circus_state_dir, expand_store_path
 
 logger = logging.getLogger(__name__)
 
@@ -46,6 +47,7 @@ DOCS_URL = "https://github.com/Embedded-Focus/agent-circus/blob/main/docs"
 #: which warn.
 SUPPORTED_TOP_LEVEL_KEYS: frozenset[str] = frozenset(
     {
+        "shadow",
         "msb",
         "project",
         "logging",
@@ -74,7 +76,6 @@ MSB_TABLE_KEYS: frozenset[str] = frozenset({"binary", "sandbox", "network", "mou
 #: These get a migration warning instead of an error.
 LEGACY_TOP_LEVEL_KEYS: frozenset[str] = frozenset(
     {
-        "shadow",
         "mcp_servers",
         "data_stores",
         "ca_certs",
@@ -209,6 +210,12 @@ ROUTER_STATUS_HOST = "_circus"
 ROUTER_STATUS_PATH = "/status"
 #: Version of the router status JSON. Bump on incompatible changes.
 ROUTER_STATUS_API = 1
+
+#: Host path (in private agent-circus state, outside every guest share)
+#: of the empty file mounted read-only over each shadowed guest path. One
+#: file serves every project: it stays empty, and guests see it read-only.
+SHADOW_SOURCE_DIR_NAME = "shadow-masks"
+SHADOW_SOURCE_FILE_NAME = "empty"
 
 #: Read-write bind mounts of host agent harness config directories into the
 #: guest, mirroring agent-circus's ``DEFAULT_AGENT_CONFIG_MOUNTS``. Values
@@ -644,6 +651,10 @@ class AgentCircusConfig:
         is set in the configuration.
     :ivar git: Git settings; ``None`` when the ``[git]`` table is absent.
     :ivar uv: uv project environment settings (``[uv]``).
+    :ivar shadow: Workspace-relative paths hidden from agents in the
+        sandbox (top-level ``shadow`` list). Each path must resolve to an
+        existing regular file below a mounted share; the guest reads an
+        empty file at the same path instead. Empty by default.
     :ivar ssh: SSH agent forwarding settings; ``None`` disables forwarding.
     :ivar hosts: Host entry forwarding; ``None`` disables it.
     :ivar logging_level: Log level for agent-circus's own logging.
@@ -669,6 +680,7 @@ class AgentCircusConfig:
     git_worktree_mirror_explicit: bool = False
     git: GitConfig | None = None
     uv: UVConfig = field(default_factory=UVConfig)
+    shadow: tuple[str, ...] = ()
     ssh: SshConfig | None = None
     hosts: HostsConfig | None = None
     logging_level: str = "INFO"
@@ -1038,6 +1050,199 @@ def effective_mounts(
         taken.add(guest)
         mounts.append((entry.path, f"{guest}:ro" if entry.readonly else guest))
     return mounts
+
+
+def parse_shadow_paths(raw: Any) -> tuple[str, ...]:
+    """Parse the top-level ``shadow`` list of workspace-relative paths.
+
+    Entries are literal relative paths below a mounted share (the
+    workspace, its git worktree mirror, or an ``additional_dirs``
+    directory). The parser accepts only the portable subset and rejects
+    everything a sandbox could not mask safely: absolute paths, empty or
+    ``.`` entries, and any path containing a ``..`` component. Entries
+    are normalized (``./a/.env`` becomes ``a/.env``) and deduplicated,
+    keeping the first occurrence's position.
+
+    Whether an entry names an existing regular file on a share is checked
+    later, against the resolved share list (see
+    :func:`resolve_shadow_masks`).
+
+    :param raw: Raw configuration value or ``None``.
+    :returns: Tuple of normalized relative paths in configuration order.
+    :raises ConfigurationError: If the value is not a list of non-empty
+        strings, or an entry is absolute or escapes the workspace.
+    """
+    if raw is None:
+        return ()
+    if not isinstance(raw, list) or not all(isinstance(p, str) for p in raw):
+        raise ConfigurationError("shadow must be a list of strings")
+    result: list[str] = []
+    for entry in raw:
+        if not entry:
+            raise ConfigurationError("shadow entries must be non-empty strings")
+        if PurePosixPath(entry).is_absolute():
+            raise ConfigurationError(
+                f"shadow entry {entry!r} must be a path relative to the "
+                "project root, not an absolute path"
+            )
+        normalized = posixpath.normpath(entry)
+        if normalized in (".", ""):
+            raise ConfigurationError(
+                f"shadow entry {entry!r} does not name a file below the project root"
+            )
+        if normalized.startswith("../") or "/../" in f"/{normalized}/":
+            raise ConfigurationError(
+                f"shadow entry {entry!r} must stay below the project root"
+            )
+        if normalized not in result:
+            result.append(normalized)
+    return tuple(result)
+
+
+def resolve_shadow_masks(
+    config: AgentCircusConfig, workspace: Path
+) -> list[tuple[str, str]]:
+    """Resolve configured shadow paths to file masks over every share.
+
+    Each shadow path is resolved against every directory share that
+    exposes it: the canonical workspace mount, the git worktree mirror,
+    custom ``[msb.mounts]`` entries, and ``additional_dirs``. Every
+    matching guest path gets its own mask (one per share), so a masked
+    file is hidden at both the ``/workspace`` path and the mirror path.
+
+    Only existing regular files are supported. A missing file, a
+    directory, or a symlink anywhere in the masked path stops the
+    command, before any sandbox starts. The host file itself is never
+    read or written: the mask source is the shared empty file from
+    :func:`shadow_source_file`.
+
+    :param config: Resolved agent-circus configuration.
+    :param workspace: Workspace directory (absolute host path).
+    :returns: ``(source file path, guest target path)`` pairs, one per
+        covered guest path, in share then configuration order.
+    :raises ConfigurationError: If a shadow path does not resolve to an
+        existing regular file on any share, its masked path contains a
+        symlink, or a mask target would cover a directory mount.
+    """
+    if not config.shadow:
+        return []
+    source = str(shadow_source_file())
+    shares = [
+        (host, guest.split(":", 1)[0])
+        for host, guest in effective_mounts(config, workspace)
+    ]
+    masks: list[tuple[str, str]] = []
+    seen_targets: set[str] = set()
+    for share_host, share_guest in shares:
+        for rel in config.shadow:
+            host_file = Path(share_host) / rel
+            _reject_symlinked_mask_path(Path(share_host), rel, host_file)
+            if host_file.is_dir():
+                raise ConfigurationError(
+                    f"shadow entry {rel!r} matches {str(host_file)!r}, which "
+                    "is not a regular file; only regular files can be shadowed"
+                )
+            if not host_file.is_file():
+                # Missing on this share; another share may still expose it.
+                continue
+            guest_target = posixpath.join(share_guest, rel)
+            if guest_target in seen_targets:
+                continue
+            for _other_host, other_guest in shares:
+                if guest_target == other_guest:
+                    raise ConfigurationError(
+                        f"shadow entry {rel!r} would mask {guest_target!r}, "
+                        "which is a directory mount target in the sandbox"
+                    )
+            seen_targets.add(guest_target)
+            masks.append((source, guest_target))
+    for rel in config.shadow:
+        if not any(
+            (Path(share_host) / rel).is_file()
+            and not _path_has_symlink(Path(share_host), rel)
+            for share_host, _share_guest in shares
+        ):
+            raise ConfigurationError(
+                f"shadow entry {rel!r} is not an existing file below any "
+                "mounted directory. Create the file on the host, or remove "
+                "the entry from the shadow configuration."
+            )
+    return masks
+
+
+def _path_has_symlink(root: Path, rel: str) -> bool:
+    """Tell whether any path component below *root* is a symlink.
+
+    :param root: Share root directory (never itself checked).
+    :param rel: Workspace-relative path below the root.
+    :returns: ``True`` when *root/rel* or any of its parent components is
+        a symbolic link.
+    """
+    current = root
+    for part in PurePosixPath(rel).parts:
+        current = current / part
+        if current.is_symlink():
+            return True
+    return False
+
+
+def _reject_symlinked_mask_path(root: Path, rel: str, host_file: Path) -> None:
+    """Raise when the masked host path contains a symlink component.
+
+    A symlink could point outside its share, so the masked path would no
+    longer be the file the user named. Such a path is rejected instead of
+    masked, both for the final component and for parent components.
+
+    :param root: Share root directory.
+    :param rel: Workspace-relative path below the root.
+    :param host_file: Resolved host path (used in the error message).
+    :raises ConfigurationError: If any component of the path is a symlink.
+    """
+    if _path_has_symlink(root, rel):
+        raise ConfigurationError(
+            f"shadow entry {rel!r} resolves to {str(host_file)!r}, which "
+            "contains a symbolic link; shadow paths must be plain "
+            "directories and files below the share"
+        )
+
+
+def shadow_source_file(environ: dict[str, str] | None = None) -> Path:
+    """Return the host path of the shared empty shadow source file.
+
+    The file lives in private agent-circus state, outside every guest
+    share, so masking a workspace file cannot recurse through the share
+    that exposes it.
+
+    :param environ: Environment mapping for the XDG lookup.
+    :returns: Path of the empty file (not created; see
+        :func:`ensure_shadow_source_file`).
+    """
+    return (
+        agent_circus_state_dir(environ)
+        / SHADOW_SOURCE_DIR_NAME
+        / SHADOW_SOURCE_FILE_NAME
+    )
+
+
+def ensure_shadow_source_file(environ: dict[str, str] | None = None) -> Path:
+    """Create the shared empty shadow source file if needed.
+
+    The file is created empty and never written again. A sandbox start
+    re-mounts the host path, so a deleted file is recreated silently.
+
+    :param environ: Environment mapping for the XDG lookup.
+    :returns: Path of the empty file.
+    :raises ConfigurationError: If the file cannot be created.
+    """
+    path = shadow_source_file(environ)
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.touch(exist_ok=True)
+    except OSError as e:
+        raise ConfigurationError(
+            f"Cannot create the shadow source file {str(path)!r}: {e}"
+        ) from e
+    return path
 
 
 def resolve_agent_workdir(config: AgentCircusConfig, workspace: Path) -> str:
@@ -2232,6 +2437,7 @@ def parse_config(config: dict[str, Any]) -> AgentCircusConfig:
         ),
         git=git,
         uv=_parse_uv(config.get("uv")),
+        shadow=parse_shadow_paths(config.get("shadow")),
         ssh=_parse_ssh(config.get("ssh")),
         hosts=_parse_hosts(config.get("hosts")),
         logging_level=level,

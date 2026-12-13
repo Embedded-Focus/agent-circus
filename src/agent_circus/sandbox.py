@@ -34,6 +34,7 @@ def build_run_args(
     memory: str = DEFAULT_MEMORY,
     cpus: int | None = None,
     mounts: list[tuple[str, str]] | None = None,
+    file_mounts: list[tuple[str, str]] | None = None,
     net: str | None = None,
     port_forwards: tuple[PortForward, ...] | list[PortForward] | None = None,
     env: dict[str, str] | None = None,
@@ -60,6 +61,11 @@ def build_run_args(
         include options, e.g. ``"/workspace:ro"``). A list because the
         same host path may be mounted at several guest targets (git
         worktree mirror).
+    :param file_mounts: ``(host file, guest spec)`` pairs of single-file
+        mounts (shadow masks), sent as ``--mount-file``; kept apart from
+        *mounts* so the workspace directory bind stays the canonical
+        project-root mount. A guest spec may include options, e.g.
+        ``"/workspace/.env:ro"``.
     :param net: Optional network profile (e.g. ``"public,private"``).
     :param port_forwards: Optional guest ports to publish on the host.
     :param env: Optional sandbox-level environment variables.
@@ -87,6 +93,8 @@ def build_run_args(
         args += ["--cpus", str(cpus)]
     for host, guest in mounts or []:
         args += ["--volume", f"{host}:{guest}"]
+    for host, guest in file_mounts or []:
+        args += ["--mount-file", f"{host}:{guest}"]
     if root_disk is not None:
         args += ["--root-disk", root_disk]
     if docker_disk is not None:

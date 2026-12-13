@@ -46,6 +46,7 @@ from .config import (
     docker_volume_name_for_sandbox,
     docker_volume_name_for_workspace,
     effective_mounts,
+    ensure_shadow_source_file,
     exposed_routes,
     load_config,
     load_hook_script,
@@ -56,6 +57,7 @@ from .config import (
     resolve_agent_workdir,
     resolve_mounts,
     resolve_proxy_port,
+    resolve_shadow_masks,
 )
 from .daemons import (
     EXIT_SVSCAN_NOT_READY,
@@ -82,6 +84,7 @@ from .drift import (
     missing_agent_config_mounts,
     missing_agent_skill_mounts,
     port_forwards_match,
+    shadow_mask_problems,
     worktree_mirror_mount_missing,
 )
 from .engines import resolve_build_engine
@@ -394,10 +397,20 @@ def init(
             help="Replace an existing .agent-circus/config.toml.",
         ),
     ] = False,
+    shadow: Annotated[
+        list[str] | None,
+        typer.Option(
+            "--shadow",
+            help="Workspace-relative file to hide from agents in the sandbox "
+            "(repeatable). The file must already exist.",
+        ),
+    ] = None,
 ) -> None:
     """Write a starter .agent-circus/config.toml into the project."""
     try:
-        config_path, project_name = write_project_config(workspace, name, force)
+        config_path, project_name = write_project_config(
+            workspace, name, force, shadow=shadow
+        )
     except ConfigurationError as e:
         print(f"Error: {e}")
         raise typer.Exit(code=1) from e
@@ -1810,6 +1823,67 @@ def _warn_on_mount_drift(
             "it (agent-circus rm -f && agent-circus up), or set [git] worktree_mirror = "
             "false in .agent-circus/config.toml to keep the old behavior.",
             name,
+        )
+
+
+def _ensure_shadow_masks(
+    invoker: MsbInvoker,
+    config: AgentCircusConfig,
+    name: str,
+    masks: list[tuple[str, str]],
+) -> None:
+    """Stop the command when a requested shadow mask is missing.
+
+    Every entry point that reaches a sandbox (``up``, ``exec``, ``start``)
+    runs this check. A missing mask means the sandbox cannot hide a file
+    the configuration asks it to hide, and mounts are fixed at sandbox
+    creation, so the only repair is a re-create; the command fails
+    instead of continuing with the secret readable. A stale mask (the
+    sandbox still covers a removed entry) only warns, because it hides
+    more than needed, not less. An unreadable inspect output fails when
+    masking is requested and is skipped otherwise, mirroring
+    :func:`_warn_on_mount_drift`.
+
+    :param invoker: Invoker bound to the resolved msb binary.
+    :param config: Resolved agent-circus configuration.
+    :param name: Sandbox name to inspect.
+    :param masks: ``(source file, guest target)`` pairs requested by the
+        current configuration (see
+        :func:`agent_circus.config.resolve_shadow_masks`); empty when the
+        configuration has no shadow entries.
+    :raises typer.Exit: If a requested mask is missing or the sandbox
+        mounts cannot be read while masking is requested.
+    """
+    try:
+        result = invoker.run(build_inspect_args(name))
+        binds = parse_inspect_bind_mounts(result.stdout)
+    except (MsbCommandError, ConfigurationError) as e:
+        if config.shadow:
+            typer.echo(
+                f"Error: cannot verify the shadow masks of sandbox {name}: {e}",
+                err=True,
+            )
+            raise typer.Exit(code=1) from e
+        logger.debug("Shadow mask check for %s failed: %s", name, e)
+        return
+    missing, stale = shadow_mask_problems(masks, binds)
+    if missing:
+        typer.echo(
+            f"Error: sandbox {name} does not shadow {', '.join(missing)}. "
+            "Mounts are fixed at sandbox creation, so the sandbox was created "
+            "without these masks. Remove and re-create it to apply: "
+            "agent-circus rm -f && agent-circus up.",
+            err=True,
+        )
+        raise typer.Exit(code=1)
+    if stale:
+        logger.warning(
+            "Sandbox %s still shadows %s, but the shadow configuration no "
+            "longer lists it. Mounts are fixed at sandbox creation; re-create "
+            "the sandbox to remove the stale mask (agent-circus rm -f && "
+            "agent-circus up).",
+            name,
+            ", ".join(stale),
         )
 
 
@@ -3406,6 +3480,13 @@ def _ensure_sandbox_running(
     except ConfigurationError as e:
         typer.echo(f"Error: {e}", err=True)
         raise typer.Exit(code=1) from e
+    try:
+        shadow_masks = resolve_shadow_masks(config, workspace)
+    except ConfigurationError as e:
+        typer.echo(f"Error: {e}", err=True)
+        raise typer.Exit(code=1) from e
+    if shadow_masks:
+        ensure_shadow_source_file()
 
     link = _prepare_ssh_agent(config)
 
@@ -3442,6 +3523,7 @@ def _ensure_sandbox_running(
         _warn_on_disk_drift(invoker, config, name)
         _warn_on_mount_drift(invoker, config, name, workspace)
         _warn_on_trust_host_cas_drift(invoker, config, name)
+        _ensure_shadow_masks(invoker, config, name, shadow_masks)
         if image_tag is None:
             logger.debug(
                 "Cannot compute the current image tag; skipping the image "
@@ -3466,6 +3548,7 @@ def _ensure_sandbox_running(
         logger.info("Starting existing sandbox %s...", name)
         _fail_on_occupied_ports(config)
         _warn_on_occupied_router_port(invoker, name)
+        _ensure_shadow_masks(invoker, config, name, shadow_masks)
         try:
             invoker.run(build_start_args(name))
         except MsbCommandError as e:
@@ -3544,6 +3627,7 @@ def _ensure_sandbox_running(
                         + resolve_agent_skill_mounts()
                         + _system_skill_mounts(config, create=True)
                     ),
+                    file_mounts=[(host, f"{guest}:ro") for host, guest in shadow_masks],
                     net=config.network.mode,
                     port_forwards=boot_port_forwards(config),
                     workdir=resolve_agent_workdir(config, workspace),
@@ -4004,6 +4088,14 @@ def start(
     _warn_on_missing_worktrees(workspace)
     _warn_on_broken_skill_links(config, workspace)
     _prepare_sandbox_worktrees(config, workspace)
+    try:
+        shadow_masks = resolve_shadow_masks(config, workspace)
+    except ConfigurationError as e:
+        typer.echo(f"Error: {e}", err=True)
+        raise typer.Exit(code=1) from e
+    if shadow_masks:
+        ensure_shadow_source_file()
+    _ensure_shadow_masks(invoker, config, name, shadow_masks)
     # A running sandbox holds its own forwarded ports; only probe before a
     # real start. If the status probe fails, still run the check.
     try:
