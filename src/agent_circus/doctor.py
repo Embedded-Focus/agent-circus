@@ -1630,10 +1630,14 @@ def check_sandbox_shadow(
             "sandbox.shadow", "Skipped: the sandbox configuration is unreadable."
         )
     try:
+        # create=False: doctor must not create the system skill store or
+        # any other state; it only compares an existing sandbox with the
+        # configuration. The fresh-sandbox path keeps create=True, so its
+        # validation list matches what it boots.
         masks = resolve_shadow_masks(
             config,
             workspace,
-            shares=collect_sandbox_mounts(config, workspace, create=True),
+            shares=collect_sandbox_mounts(config, workspace, create=False),
         )
     except ConfigurationError as e:
         return DoctorResult(
@@ -1644,24 +1648,29 @@ def check_sandbox_shadow(
         )
     try:
         mounts = parse_inspect_mask_mounts(inspect_output, active=running)
-        missing, stale = shadow_mask_problems(config, workspace, masks, mounts)
     except (MsbCommandError, ConfigurationError) as e:
+        # An unreadable or state-mismatched inspect document is a
+        # verification gap, not a finding: the launch path applies the
+        # same policy (it only stops when masking is requested).
         return DoctorResult(
             "sandbox.shadow",
-            DoctorStatus.FAIL
-            if isinstance(e, ConfigurationError)
-            else DoctorStatus.SKIP,
-            (
-                "The sandbox shadow masks cannot be verified."
-                if isinstance(e, ConfigurationError)
-                else "Skipped: the sandbox mounts are unreadable."
-            ),
+            DoctorStatus.SKIP,
+            "Skipped: the sandbox mounts are unreadable.",
+            detail=safe_error_detail(e),
+        )
+    try:
+        missing, stale = shadow_mask_problems(config, workspace, masks, mounts)
+    except ConfigurationError as e:
+        # Only the source-exposure conflict raises here; that is a real
+        # finding, so it fails the check.
+        return DoctorResult(
+            "sandbox.shadow",
+            DoctorStatus.FAIL,
+            "The sandbox shadow masks cannot be verified.",
             detail=safe_error_detail(e),
             remedy=(
                 "Remove that mount from the configuration and re-create the "
                 "sandbox: agent-circus rm -f && agent-circus up"
-                if isinstance(e, ConfigurationError)
-                else None
             ),
         )
     if not missing and not stale:
