@@ -9,6 +9,8 @@ import pytest
 from harness_helpers import builtin_selection
 
 import agent_circus.doctor as doctor_module
+from agent_circus.base_image import StoredBase
+from agent_circus.composite import CompositeStatus
 from agent_circus.config import (
     ROUTER_GUEST_PORT,
     AgentCircusConfig,
@@ -21,11 +23,13 @@ from agent_circus.doctor import (
     DoctorStatus,
     check_config_parse,
     check_config_paths,
+    check_harness_definitions,
     check_host_git,
     check_host_kvm,
     check_host_platform,
+    check_image_base,
+    check_image_composite,
     check_msb_binary,
-    check_msb_image,
     check_msb_storage,
     check_msb_version,
     check_ports_forwarded,
@@ -47,6 +51,9 @@ from agent_circus.exceptions import (
 )
 from agent_circus.hostports import pick_free_port
 from agent_circus.msb import KvmProblem, MsbCommandError, MsbInvoker
+from agent_circus.oci.reference import parse_reference
+from agent_circus.oci.registry import PulledImage
+from agent_circus.oci.state import BaseImageState, parse_image_api
 from agent_circus.sandbox import SandboxInfo
 
 PASS = DoctorStatus.PASS
@@ -329,6 +336,36 @@ def test_check_config_parse_passes_and_fails():
     assert "config.toml" in failed.remedy
 
 
+def test_config_parse_no_longer_reports_harness_errors():
+    # The harness selection error moves to harness.definitions, so each
+    # error shows once; config.parse only judges the configuration.
+    assert check_config_parse(AgentCircusConfig(), None).status is PASS
+
+
+def test_harness_definitions_passes_and_lists_sources(tmp_path):
+    selection = builtin_selection(tmp_path)
+    result = check_harness_definitions(AgentCircusConfig(), selection, None)
+    assert result.status is PASS
+    assert result.summary == (
+        "Harnesses: claude-code (built-in), codex (built-in), "
+        "opencode (built-in), pi (built-in)."
+    )
+
+
+def test_harness_definitions_fails_with_selection_error():
+    result = check_harness_definitions(AgentCircusConfig(), None, "harness pi: broken")
+    assert result.status is FAIL
+    assert result.detail == "harness pi: broken"
+    assert result.remedy is not None
+    assert "Fix the harness definition" in result.remedy
+
+
+def test_harness_definitions_skips_with_invalid_config():
+    result = check_harness_definitions(None, None, None)
+    assert result.status is SKIP
+    assert result.summary == "Skipped: the configuration is invalid."
+
+
 def test_check_msb_binary_passes_with_verbose_path():
     result = check_msb_binary(Path("/usr/bin/msb"), None, verbose=True)
     assert result.status is PASS
@@ -412,37 +449,178 @@ class ImageProbeInvoker:
         raise AssertionError(f"unexpected command: {args}")
 
 
-def test_msb_image_passes_when_image_is_cached():
-    result = check_msb_image(cast(MsbInvoker, ImageProbeInvoker(0)), "img:1")
+def _stored_base() -> StoredBase:
+    """Build a stored base for the doctor image checks."""
+    image = PulledImage(
+        reference=parse_reference("ghcr.io/example/base:1"),
+        manifest_digest="sha256:" + "a" * 64,
+        platform="linux/amd64",
+        config_digest="sha256:" + "b" * 64,
+        config={},
+        layer_digests=(),
+        layer_media_types=(),
+    )
+    return StoredBase(image=image, image_api=parse_image_api("1.4.0"), pulled=False)
+
+
+def _base_state(reference: str) -> BaseImageState:
+    """Build a base image state for the doctor image checks."""
+    return BaseImageState(
+        reference=reference,
+        manifest_digest="sha256:" + "a" * 64,
+        platform="linux/amd64",
+        image_api="1.4.0",
+        pulled_at="2026-12-12T08:00:00Z",
+    )
+
+
+def _composite_status(
+    tag: str | None,
+    *,
+    base: StoredBase | None = None,
+    missing_layers: tuple[str, ...] = (),
+    unsupported: tuple[str, ...] = (),
+) -> CompositeStatus:
+    """Build a composite status for the doctor image checks."""
+    return CompositeStatus(
+        tag=tag,
+        base=base,
+        missing_layers=missing_layers,
+        unsupported=unsupported,
+    )
+
+
+def test_image_base_passes_with_stored_base():
+    result = check_image_base(
+        "ghcr.io/example/base:1", _stored_base(), _base_state("ghcr.io/example/base:1")
+    )
     assert result.status is PASS
-    assert result.summary == "Image img:1 is in the msb cache."
+    assert result.summary == (
+        "Base image ghcr.io/example/base:1 is stored "
+        "(image-api 1.4.0, aaaaaaaaaaaa, pulled 2026-12-12T08:00:00Z)."
+    )
 
 
-def test_msb_image_warns_when_image_is_missing():
-    result = check_msb_image(cast(MsbInvoker, ImageProbeInvoker(1)), "img:1")
+def test_image_base_warns_without_stored_base():
+    result = check_image_base("ghcr.io/example/base:1", None, None)
     assert result.status is WARN
-    assert result.summary == "Image img:1 is not in the msb cache."
-    assert result.remedy is not None
-    assert "agent-circus build" in result.remedy
+    assert result.summary == "No base image is stored for ghcr.io/example/base:1."
+    assert result.remedy == "Run: agent-circus image pull"
+    assert result.detail is None
 
 
-def test_msb_image_skips_when_inspect_fails():
-    result = check_msb_image(cast(MsbInvoker, ImageProbeInvoker(fail=True)), "img:1")
+def test_image_base_warn_names_other_stored_reference():
+    state = _base_state("ghcr.io/example/other:1")
+    result = check_image_base("ghcr.io/example/base:1", None, state)
+    assert result.status is WARN
+    assert result.detail == "The stored base is ghcr.io/example/other:1."
+
+
+def test_image_composite_passes_when_image_is_in_msb_cache():
+    status = _composite_status(
+        "localhost/agent-circus:" + "a" * 12, base=_stored_base()
+    )
+    result = check_image_composite(cast(MsbInvoker, ImageProbeInvoker(0)), status)
+    assert result.status is PASS
+    assert result.summary == (
+        "Image localhost/agent-circus:aaaaaaaaaaaa is in the msb cache."
+    )
+
+
+def test_image_composite_warns_when_image_is_not_in_msb_cache():
+    status = _composite_status(
+        "localhost/agent-circus:" + "a" * 12, base=_stored_base()
+    )
+    result = check_image_composite(cast(MsbInvoker, ImageProbeInvoker(1)), status)
+    assert result.status is WARN
+    assert result.summary == (
+        "Image localhost/agent-circus:aaaaaaaaaaaa is not in the msb cache."
+    )
+    assert result.remedy == "Run: agent-circus build"
+
+
+def test_image_composite_skips_when_inspect_fails():
+    status = _composite_status(
+        "localhost/agent-circus:" + "a" * 12, base=_stored_base()
+    )
+    result = check_image_composite(
+        cast(MsbInvoker, ImageProbeInvoker(fail=True)), status
+    )
     assert result.status is SKIP
     assert result.summary == "Skipped: msb image inspect failed."
     assert result.detail is not None
 
 
-def test_msb_image_warns_when_image_is_not_prepared(tmp_path, monkeypatch):
+def test_image_composite_warns_without_base():
+    status = _composite_status(None)
+    result = check_image_composite(cast(MsbInvoker, ImageProbeInvoker(0)), status)
+    assert result.status is WARN
+    assert result.summary == "The image is not prepared: no base image is stored."
+    assert result.remedy == "Run: agent-circus build"
+
+
+def test_image_composite_warns_with_missing_layer_names():
+    status = _composite_status(
+        None, base=_stored_base(), missing_layers=("claude-code", "pi")
+    )
+    result = check_image_composite(cast(MsbInvoker, ImageProbeInvoker(0)), status)
+    assert result.status is WARN
+    assert result.summary == "The image is not prepared: no layer for claude-code, pi."
+
+
+def test_image_composite_warns_with_unsupported_harness():
+    status = _composite_status(None, base=_stored_base(), unsupported=("pi",))
+    result = check_image_composite(cast(MsbInvoker, ImageProbeInvoker(0)), status)
+    assert result.status is WARN
+    assert result.summary == (
+        "The image is not prepared: pi does not support the base image-api 1.4.0."
+    )
+
+
+def test_image_composite_skips_when_harness_selection_fails(tmp_path, monkeypatch):
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    (tmp_path / ".git").mkdir()
+    broken = tmp_path / ".agent-circus" / "harnesses" / "pi"
+    broken.mkdir(parents=True)
+    (broken / "harness.toml").write_bytes(b"name = ")
+    monkeypatch.setattr(doctor_module, "resolve_msb_binary", lambda _b: Path("/fake"))
+    monkeypatch.setattr(doctor_module, "MsbInvoker", FailingInvoker)
+    context = doctor_module.build_context(tmp_path)
+    results = collect_results(context)
+    by_id = {r.check_id: r for r in results}
+    assert by_id["harness.definitions"].status is FAIL
+    assert by_id["image.composite"].status is SKIP
+    assert by_id["image.composite"].summary == "Skipped: the harness selection failed."
+    assert by_id["config.parse"].status is PASS
+
+
+def test_image_composite_warns_when_image_is_not_prepared(tmp_path, monkeypatch):
     invoker = ScriptedMsb(inspect_json=inspect_document())
     context = make_sandbox_context(tmp_path, monkeypatch, invoker)
     assert context.image_tag is None
     monkeypatch.setattr(doctor_module, "probe_version", lambda _b: "0.7.12")
     results = collect_results(context)
     by_id = {r.check_id: r for r in results}
-    assert by_id["msb.image"].status is WARN
-    assert by_id["msb.image"].summary == "The image is not prepared yet."
-    assert by_id["msb.image"].remedy == "Run agent-circus build."
+    assert by_id["image.composite"].status is WARN
+    assert by_id["image.composite"].summary == (
+        "The image is not prepared: no base image is stored."
+    )
+    assert by_id["image.composite"].remedy == "Run: agent-circus build"
+
+
+def test_doctor_json_lists_new_check_ids_in_order(isolated_doctor):
+    context = doctor_module.build_context(isolated_doctor)
+    document = DoctorReport(results=collect_results(context)).to_json()
+    entries = cast("list[dict[str, object]]", document["results"])
+    ids = [str(entry["id"]) for entry in entries]
+    assert ids == list(CHECK_ORDER)
+    assert "harness.definitions" in ids
+    assert "image.base" in ids
+    assert "image.composite" in ids
+    assert ids.index("harness.definitions") == ids.index("config.parse") + 1
+    assert ids.index("image.base") == ids.index("image.composite") - 1
 
 
 def test_sandbox_image_passes_for_current_image():
@@ -515,7 +693,7 @@ def test_collect_results_runs_host_checks_without_msb(isolated_doctor, monkeypat
     assert by_id["msb.binary"].status is FAIL
     assert by_id["msb.version"].status is SKIP
     assert by_id["msb.storage"].status is SKIP
-    assert by_id["msb.image"].status is SKIP
+    assert by_id["image.composite"].status is SKIP
     assert DoctorReport(results=results).ok is False
 
 
@@ -834,8 +1012,8 @@ def test_check_ports_forwarded_ignores_sandbox_owned_ports():
 
 
 def test_doctor_reports_invalid_harness_selection(tmp_path, monkeypatch):
-    """A broken harness definition fails config.parse; the other config
-    checks still run."""
+    """A broken harness definition fails harness.definitions, while
+    config.parse passes; the other config checks still run."""
     home = tmp_path / "home"
     home.mkdir()
     monkeypatch.setenv("HOME", str(home))
@@ -853,8 +1031,9 @@ def test_doctor_reports_invalid_harness_selection(tmp_path, monkeypatch):
     assert context.harness_error is not None
     results = collect_results(context)
     by_id = {r.check_id: r for r in results}
-    assert by_id["config.parse"].status is FAIL
-    assert "harness definition" in by_id["config.parse"].summary
+    assert by_id["config.parse"].status is PASS
+    assert by_id["harness.definitions"].status is FAIL
+    assert "harness definition" in by_id["harness.definitions"].summary
     assert by_id["config.paths"].status is PASS
 
 

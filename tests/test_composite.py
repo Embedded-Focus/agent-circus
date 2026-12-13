@@ -18,6 +18,7 @@ from agent_circus.base_image import StoredBase, ensure_stored_base
 from agent_circus.composite import (
     COMPOSITE_REPOSITORY,
     HARNESSES_LABEL,
+    composite_status,
     composite_tag,
     current_composite_tag,
     harnesses_label,
@@ -154,6 +155,88 @@ def test_current_composite_tag_is_none_without_stored_base(
 
     harnesses = select_harnesses(config.harnesses, tmp_path / "ws", _environ(tmp_path))
     assert current_composite_tag(config, harnesses, _environ(tmp_path)) is None
+
+
+def test_composite_status_is_none_tag_without_stored_base(
+    builtins, tmp_path: Path
+) -> None:
+    config = parse_config({})
+    from agent_circus.harness import select_harnesses
+
+    harnesses = select_harnesses(config.harnesses, tmp_path / "ws", _environ(tmp_path))
+    status = composite_status(config, harnesses, _environ(tmp_path))
+    assert status.tag is None
+    assert status.base is None
+    assert status.missing_layers == ()
+    assert status.unsupported == ()
+
+
+def test_composite_status_reports_missing_layers(
+    builtins, stored, tmp_path: Path
+) -> None:
+    _blob_cache, _stored_base, reference = stored
+    config = parse_config({"image": {"base": reference}})
+    from agent_circus.harness import select_harnesses
+
+    harnesses = select_harnesses(config.harnesses, tmp_path / "ws", _environ(tmp_path))
+    # No layer is cached.
+    status = composite_status(config, harnesses, _environ(tmp_path))
+    assert status.tag is None
+    assert status.base is not None
+    assert status.missing_layers == tuple(
+        sorted(selected.name for selected in builtins.harnesses)
+    )
+    assert status.unsupported == ()
+
+
+def test_composite_status_reports_unsupported_harness(stored, tmp_path: Path) -> None:
+    _blob_cache, _stored_base, reference = stored
+    from harness_helpers import MINIMAL_HARNESS_TOML, write_definition
+
+    workspace = tmp_path / "ws"
+    write_definition(
+        workspace / ".agent-circus" / "harnesses",
+        "sample",
+        MINIMAL_HARNESS_TOML.format(name="sample").replace(
+            'image_api = "1"', 'image_api = "9"'
+        ),
+    )
+    config = parse_config(
+        {"image": {"base": reference}, "harnesses": {"enabled": ["sample"]}}
+    )
+    from agent_circus.harness import select_harnesses
+
+    harnesses = select_harnesses(config.harnesses, workspace, _environ(tmp_path))
+    status = composite_status(config, harnesses, _environ(tmp_path))
+    assert status.tag is None
+    assert status.base is not None
+    assert status.missing_layers == ()
+    assert status.unsupported == ("sample",)
+
+
+def test_composite_status_reports_tag_when_every_layer_is_cached(
+    builtins, stored, tmp_path: Path
+) -> None:
+    blob_cache, stored_base, reference = stored
+    config = parse_config({"image": {"base": reference}})
+    from agent_circus.harness import select_harnesses
+
+    harnesses = select_harnesses(config.harnesses, tmp_path / "ws", _environ(tmp_path))
+    cache = LayerCache(layer_cache_dir(_environ(tmp_path)))
+    keys = _fill_cache(cache, builtins, blob_cache, stored_base)
+    status = composite_status(config, harnesses, _environ(tmp_path))
+    expected = composite_tag(
+        stored_base.image.manifest_digest,
+        [
+            (name, record.diff_id)
+            for name, key in keys.items()
+            if (record := cache.get(key)) is not None
+        ],
+    )
+    assert status.tag == expected
+    assert status.base is not None
+    assert status.missing_layers == ()
+    assert status.unsupported == ()
 
 
 def test_current_composite_tag_is_none_when_layer_missing(

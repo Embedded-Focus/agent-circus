@@ -85,6 +85,96 @@ def harnesses_label(layers: Sequence[tuple[str, str]]) -> str:
     return ",".join(f"{name}={key[:12]}" for name, key in sorted(layers))
 
 
+@dataclass(frozen=True)
+class CompositeStatus:
+    """Whether the current composite image is prepared, and why not.
+
+    :ivar tag: The composite tag, or ``None`` when it cannot be
+        computed.
+    :ivar base: The stored base, or ``None`` when no usable base is
+        stored.
+    :ivar missing_layers: Names of the selected harnesses whose layer
+        is not in the cache; only filled when ``tag`` is ``None`` and a
+        base is stored.
+    :ivar unsupported: Names of the harnesses that do not support the
+        image-api of the stored base; only filled when ``tag`` is
+        ``None`` and a base is stored.
+    """
+
+    tag: str | None
+    base: StoredBase | None
+    missing_layers: tuple[str, ...]
+    unsupported: tuple[str, ...]
+
+
+def composite_status(
+    config: AgentCircusConfig,
+    harnesses: SelectedHarnesses,
+    environ: Mapping[str, str] | None = None,
+) -> CompositeStatus:
+    """Return whether the composite image is prepared, and why not.
+
+    The status is only known when the stored base is usable and every
+    selected harness supports its image-api and has its layer in the
+    cache. The function never uses the network and never runs msb;
+    every problem becomes a status field instead of an error.
+
+    :param config: Resolved agent-circus configuration.
+    :param harnesses: The selected harnesses.
+    :param environ: Environment mapping for the cache and state paths.
+    :returns: The composite status.
+    """
+    from agent_circus.layers import compute_layer_key
+
+    base = stored_base_for(config, environ)
+    if base is None:
+        return CompositeStatus(tag=None, base=None, missing_layers=(), unsupported=())
+    unsupported = tuple(
+        selected.name
+        for selected in harnesses.harnesses
+        if not selected.definition.supports_image_api(base.image_api)
+    )
+    if unsupported:
+        return CompositeStatus(
+            tag=None, base=base, missing_layers=(), unsupported=unsupported
+        )
+    cache = LayerCache(layer_cache_dir(environ))
+    missing: list[str] = []
+    layers: list[tuple[str, str]] = []
+    for selected in harnesses.harnesses:
+        try:
+            key = compute_layer_key(
+                selected.definition.path,
+                selected.name,
+                selected.versions,
+                base.image_api.major,
+                base.arch,
+            )
+        except HarnessError:
+            # The key cannot be computed, so the layer cannot be
+            # prepared; the doctor warning names the harness.
+            missing.append(selected.name)
+            continue
+        record = cache.get(key)
+        if record is None:
+            missing.append(selected.name)
+            continue
+        layers.append((selected.name, record.diff_id))
+    if missing:
+        return CompositeStatus(
+            tag=None,
+            base=base,
+            missing_layers=tuple(sorted(missing)),
+            unsupported=(),
+        )
+    return CompositeStatus(
+        tag=composite_tag(base.image.manifest_digest, layers),
+        base=base,
+        missing_layers=(),
+        unsupported=(),
+    )
+
+
 def current_composite_tag(
     config: AgentCircusConfig,
     harnesses: SelectedHarnesses,
@@ -102,31 +192,7 @@ def current_composite_tag(
     :param environ: Environment mapping for the cache and state paths.
     :returns: The composite tag, or ``None`` when it is unknown.
     """
-
-    base = stored_base_for(config, environ)
-    if base is None:
-        return None
-    for selected in harnesses.harnesses:
-        if not selected.definition.supports_image_api(base.image_api):
-            logger.debug(
-                "Harness %s does not support the base image-api %s",
-                selected.name,
-                base.image_api,
-            )
-            return None
-    cache = LayerCache(layer_cache_dir(environ))
-    layers: list[tuple[str, str]] = []
-    try:
-        for name, key in _layer_keys(harnesses, base).items():
-            record = cache.get(key)
-            if record is None:
-                logger.debug("The layer of %s is not cached", name)
-                return None
-            layers.append((name, record.diff_id))
-    except HarnessError as error:
-        logger.debug("Cannot compute a layer key: %s", error)
-        return None
-    return composite_tag(base.image.manifest_digest, layers)
+    return composite_status(config, harnesses, environ).tag
 
 
 def current_layer_keys(
