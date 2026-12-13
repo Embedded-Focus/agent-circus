@@ -9,14 +9,14 @@ needs a host with microsandbox; see tasks/shadow-mounts-todo.md.
 import logging
 import tomllib
 from pathlib import Path
-from types import SimpleNamespace
 from typing import cast
 
 import pytest
 
-from agent_circus.cli import _ensure_shadow_masks
+from agent_circus.cli import _ensure_shadow_masks, _verify_shadow_masks
 from agent_circus.config import (
     ensure_shadow_source_file,
+    mask_guest_targets,
     parse_config,
     parse_shadow_paths,
     resolve_shadow_masks,
@@ -25,7 +25,11 @@ from agent_circus.config import (
 from agent_circus.drift import shadow_mask_problems
 from agent_circus.exceptions import ConfigurationError
 from agent_circus.msb import MsbInvoker
-from agent_circus.sandbox import build_inspect_args, build_run_args
+from agent_circus.sandbox import (
+    build_inspect_args,
+    build_run_args,
+    parse_inspect_mask_mounts,
+)
 
 
 def shadow_config(**overrides) -> dict:
@@ -112,29 +116,51 @@ def test_resolve_shadow_masks_covers_workspace_mount_only(tmp_path: Path) -> Non
     assert masks == [(source, "/workspace/.env")]
 
 
-def test_resolve_shadow_masks_covers_mirror_and_additional_dirs(
-    tmp_path: Path,
-) -> None:
+def test_resolve_shadow_masks_covers_mirror(tmp_path: Path) -> None:
     (tmp_path / ".env").write_text("SECRET=1", encoding="utf-8")
-    extra = tmp_path / "extra"
-    extra.mkdir()
-    (extra / ".env").write_text("SECRET=2", encoding="utf-8")
-    raw = shadow_config(
-        git={"worktree_mirror": True},
-        additional_dirs=[{"path": str(extra), "name": "extra"}],
-    )
+    raw = shadow_config(git={"worktree_mirror": True})
     masks = resolve_shadow_masks(parse_config(raw), tmp_path)
-    targets = {guest for _source, guest in masks}
-    assert targets == {
-        "/workspace/.env",
-        f"{tmp_path}/.env",
-        "/workspaces/extra/.env",
+    source = str(shadow_source_file())
+    assert set(masks) == {
+        (source, "/workspace/.env"),
+        (source, f"{tmp_path}/.env"),
     }
 
 
-def test_resolve_shadow_masks_readonly_additional_dir_is_covered(
+def test_resolve_shadow_masks_covers_custom_subdirectory_mount(
     tmp_path: Path,
 ) -> None:
+    """A mount of a workspace subdirectory cannot bypass the mask."""
+    (tmp_path / "sub").mkdir()
+    (tmp_path / "sub" / ".env").write_text("SECRET=1", encoding="utf-8")
+    raw = shadow_config(
+        shadow=["sub/.env"],
+        msb={"mounts": {".": "/workspace", str(tmp_path / "sub"): "/alias"}},
+    )
+    masks = resolve_shadow_masks(parse_config(raw), tmp_path)
+    source = str(shadow_source_file())
+    assert set(masks) == {
+        (source, "/workspace/sub/.env"),
+        (source, "/alias/.env"),
+    }
+
+
+def test_mask_guest_targets_maps_through_containing_shares(tmp_path: Path) -> None:
+    (tmp_path / "sub").mkdir()
+    file = tmp_path / "sub" / ".env"
+    file.write_text("x", encoding="utf-8")
+    shares = [
+        (str(tmp_path), "/workspace"),
+        (str(tmp_path / "sub"), "/alias"),
+        ("/elsewhere", "/other"),
+    ]
+    assert mask_guest_targets(file, shares) == ["/workspace/sub/.env", "/alias/.env"]
+
+
+def test_resolve_shadow_masks_requires_file_below_project_root(
+    tmp_path: Path,
+) -> None:
+    """A file that exists only in an additional directory is not shadowable."""
     extra = tmp_path / "extra"
     extra.mkdir()
     (extra / "secret.key").write_text("k", encoding="utf-8")
@@ -142,8 +168,28 @@ def test_resolve_shadow_masks_readonly_additional_dir_is_covered(
         shadow=["secret.key"],
         additional_dirs=[{"path": str(extra), "name": "extra", "readonly": True}],
     )
-    masks = resolve_shadow_masks(parse_config(raw), tmp_path)
-    assert masks == [(str(shadow_source_file()), "/workspaces/extra/secret.key")]
+    with pytest.raises(ConfigurationError, match="below the project root"):
+        resolve_shadow_masks(parse_config(raw), tmp_path)
+
+
+def test_resolve_shadow_masks_rejects_source_inside_share(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    (tmp_path / ".env").write_text("SECRET=1", encoding="utf-8")
+    state = tmp_path / "state"
+    raw = shadow_config(
+        additional_dirs=[{"path": str(state), "name": "state"}],
+    )
+    config = parse_config(raw)
+    import agent_circus.config as config_module
+
+    monkey_source = state / "agent-circus" / "shadow-masks" / "empty"
+    monkeypatch.setattr(
+        config_module, "shadow_source_file", lambda environ=None: monkey_source
+    )
+    with pytest.raises(ConfigurationError, match="inside the mounted share"):
+        resolve_shadow_masks(config, tmp_path)
 
 
 def test_resolve_shadow_masks_empty_list_adds_no_masks(tmp_path: Path) -> None:
@@ -234,6 +280,51 @@ def test_build_run_args_keeps_file_mounts_separate_from_binds() -> None:
     assert args[args.index("--mount-file") + 1] == "/state/empty:/workspace/.env:ro"
 
 
+# --- Inspect parsing ----------------------------------------------------------
+
+INSPECT_SAVED = """{
+    "config": {
+        "mounts": [
+            {"type": "Bind", "host": "/ws", "guest": "/workspace"},
+            {"type": "Bind", "host": "%s", "guest": "%s",
+             "options": {"readonly": true}}
+        ]
+    }
+}"""
+
+INSPECT_ACTIVE_DIFFERS = """{
+    "config": {
+        "mounts": [
+            {"type": "Bind", "host": "%s", "guest": "%s"}
+        ]
+    },
+    "active_config": {
+        "mounts": [
+            {"type": "Bind", "host": "%s", "guest": "%s",
+             "options": {"readonly": true}}
+        ]
+    }
+}"""
+
+
+def test_parse_inspect_mask_mounts_reads_saved_mounts_by_default() -> None:
+    mounts = parse_inspect_mask_mounts(INSPECT_SAVED % ("/src", "/tgt"))
+    assert mounts == [("/ws", "/workspace", False), ("/src", "/tgt", True)]
+
+
+def test_parse_inspect_mask_mounts_prefers_active_document() -> None:
+    output = INSPECT_ACTIVE_DIFFERS % ("/writable", "/tgt", "/src", "/tgt")
+    saved = parse_inspect_mask_mounts(output)
+    active = parse_inspect_mask_mounts(output, active=True)
+    assert saved == [("/writable", "/tgt", False)]
+    assert active == [("/src", "/tgt", True)]
+
+
+def test_parse_inspect_mask_mounts_falls_back_when_active_missing() -> None:
+    mounts = parse_inspect_mask_mounts(INSPECT_SAVED % ("/src", "/tgt"), active=True)
+    assert mounts == [("/ws", "/workspace", False), ("/src", "/tgt", True)]
+
+
 # --- Source file in private state --------------------------------------------
 
 
@@ -256,6 +347,25 @@ def test_ensure_shadow_source_file_creates_empty_file(tmp_path: Path) -> None:
     assert ensure_shadow_source_file(environ) == path
 
 
+def test_ensure_shadow_source_file_rejects_filled_file(tmp_path: Path) -> None:
+    environ = {"XDG_STATE_HOME": str(tmp_path)}
+    path = ensure_shadow_source_file(environ)
+    path.write_text("SECRET=1", encoding="utf-8")
+    with pytest.raises(ConfigurationError, match="not empty"):
+        ensure_shadow_source_file(environ)
+
+
+def test_ensure_shadow_source_file_rejects_symlink(tmp_path: Path) -> None:
+    environ = {"XDG_STATE_HOME": str(tmp_path)}
+    secret = tmp_path / "secret"
+    secret.write_text("SECRET=1", encoding="utf-8")
+    path = tmp_path / "agent-circus" / "shadow-masks" / "empty"
+    path.parent.mkdir(parents=True)
+    path.symlink_to(secret)
+    with pytest.raises(ConfigurationError, match="regular file"):
+        ensure_shadow_source_file(environ)
+
+
 def test_ensure_shadow_source_file_reports_unwritable_location(
     tmp_path: Path,
 ) -> None:
@@ -268,106 +378,241 @@ def test_ensure_shadow_source_file_reports_unwritable_location(
 # --- Drift comparison ---------------------------------------------------------
 
 SOURCE = str(shadow_source_file())
-
-INSPECT_TEMPLATE = """{
-    "config": {
-        "mounts": [
-            {"type": "Bind", "host": "/ws", "guest": "/workspace"},
-            {"type": "Bind", "host": "%s", "guest": "%s", "options": {"readonly": true}}
-        ]
-    }
-}"""
+WS = Path("/ws")
 
 
-class FakeInspectInvoker:
-    """Invoker double returning a canned inspect document."""
-
-    def __init__(self, host: str, guest: str) -> None:
-        self.inspect_json = INSPECT_TEMPLATE % (host, guest)
-
-    def run(self, args, **kwargs):
-        assert args == build_inspect_args("agents-x")
-        return SimpleNamespace(returncode=0, stdout=self.inspect_json, stderr="")
-
-
-def fake_inspect_invoker(host: str, guest: str) -> FakeInspectInvoker:
-    """Invoker double whose sandbox has one mask-shaped bind mount."""
-    return FakeInspectInvoker(host, guest)
+def mask_mount(host: str, guest: str, readonly: bool = True) -> tuple[str, str, bool]:
+    return (host, guest, readonly)
 
 
 MASKS = [(SOURCE, "/workspace/.env")]
 
 
 def test_shadow_mask_problems_accepts_matching_mask() -> None:
-    binds = [("/ws", "/workspace"), (SOURCE, "/workspace/.env")]
-    assert shadow_mask_problems(MASKS, binds) == ([], [])
+    mounts = [("/ws", "/workspace", False), mask_mount(SOURCE, "/workspace/.env")]
+    assert shadow_mask_problems(parse_config(shadow_config()), WS, MASKS, mounts) == (
+        [],
+        [],
+    )
 
 
 def test_shadow_mask_problems_reports_missing_mask() -> None:
-    binds = [("/ws", "/workspace")]
-    missing, stale = shadow_mask_problems(MASKS, binds)
+    mounts = [("/ws", "/workspace", False)]
+    missing, stale = shadow_mask_problems(
+        parse_config(shadow_config()), WS, MASKS, mounts
+    )
     assert missing == ["/workspace/.env"]
     assert stale == []
 
 
+def test_shadow_mask_problems_rejects_writable_mask_mount() -> None:
+    mounts = [
+        ("/ws", "/workspace", False),
+        mask_mount(SOURCE, "/workspace/.env", False),
+    ]
+    missing, _stale = shadow_mask_problems(
+        parse_config(shadow_config()), WS, MASKS, mounts
+    )
+    assert missing == ["/workspace/.env"]
+
+
 def test_shadow_mask_problems_reports_stale_mask() -> None:
-    binds = [("/ws", "/workspace"), (SOURCE, "/workspace/.env"), (SOURCE, "/old")]
-    missing, stale = shadow_mask_problems(MASKS, binds)
+    mounts = [
+        ("/ws", "/workspace", False),
+        mask_mount(SOURCE, "/workspace/.env"),
+        mask_mount(SOURCE, "/old"),
+    ]
+    missing, stale = shadow_mask_problems(
+        parse_config(shadow_config()), WS, MASKS, mounts
+    )
     assert missing == []
     assert stale == ["/old"]
 
 
 def test_shadow_mask_problems_detects_stale_mask_without_shadow_config() -> None:
-    missing, stale = shadow_mask_problems([], [(SOURCE, "/workspace/.env")])
+    missing, stale = shadow_mask_problems(
+        parse_config({"git": {"worktree_mirror": False}}),
+        WS,
+        [],
+        [mask_mount(SOURCE, "/workspace/.env")],
+    )
     assert missing == []
     assert stale == ["/workspace/.env"]
 
 
 def test_shadow_mask_problems_ignores_unrelated_binds() -> None:
-    binds = [
-        ("/ws", "/workspace"),
-        (SOURCE, "/workspace/.env:ro"),
-        ("/other", "/workspace/other"),
+    mounts = [
+        ("/ws", "/workspace", False),
+        (SOURCE, "/workspace/.env:ro", True),
+        ("/other", "/workspace/other", False),
     ]
-    assert shadow_mask_problems(MASKS, binds) == ([], [])
-    assert shadow_mask_problems([], [("/ws", "/workspace")]) == ([], [])
+    config = parse_config(shadow_config())
+    assert shadow_mask_problems(config, WS, MASKS, mounts) == ([], [])
+    assert shadow_mask_problems(
+        parse_config({"git": {"worktree_mirror": False}}),
+        WS,
+        [],
+        [("/ws", "/workspace", False)],
+    ) == ([], [])
+
+
+def test_shadow_mask_problems_requires_mask_for_dropped_sandbox_share() -> None:
+    """A sandbox share that the config dropped still exposes the file."""
+    mounts = [
+        ("/ws", "/workspace", False),
+        # Old sandbox still carries the mirror the config turned off.
+        ("/ws", "/ws", False),
+        mask_mount(SOURCE, "/workspace/.env"),
+    ]
+    missing, _stale = shadow_mask_problems(
+        parse_config(shadow_config()), WS, MASKS, mounts
+    )
+    assert missing == ["/ws/.env"]
+
+
+def test_shadow_mask_problems_accepts_mask_covering_dropped_share() -> None:
+    mounts = [
+        ("/ws", "/workspace", False),
+        ("/ws", "/ws", False),
+        mask_mount(SOURCE, "/workspace/.env"),
+        mask_mount(SOURCE, "/ws/.env"),
+    ]
+    assert shadow_mask_problems(parse_config(shadow_config()), WS, MASKS, mounts) == (
+        [],
+        [],
+    )
+
+
+def test_shadow_mask_problems_rejects_source_inside_sandbox_share() -> None:
+    share = str(Path(SOURCE).parents[2])
+    mounts = [
+        ("/ws", "/workspace", False),
+        (share, "/state", False),
+        mask_mount(SOURCE, "/workspace/.env"),
+    ]
+    with pytest.raises(ConfigurationError, match="source file"):
+        shadow_mask_problems(parse_config(shadow_config()), WS, MASKS, mounts)
 
 
 # --- Launch-path enforcement --------------------------------------------------
 
 
-def test_ensure_shadow_masks_passes_when_mask_is_mounted() -> None:
-    invoker = cast("MsbInvoker", fake_inspect_invoker(SOURCE, "/workspace/.env"))
-    _ensure_shadow_masks(invoker, parse_config(shadow_config()), "agents-x", MASKS)
+class FakeInspectInvoker:
+    """Invoker double returning a canned inspect document."""
+
+    def __init__(self, inspect_json: str) -> None:
+        self.inspect_json = inspect_json
+
+    def run(self, args, **kwargs):
+        assert args == build_inspect_args("agents-x")
+        from types import SimpleNamespace
+
+        return SimpleNamespace(returncode=0, stdout=self.inspect_json, stderr="")
 
 
-def test_ensure_shadow_masks_fails_when_mask_is_missing() -> None:
+def invoker_with_masks(
+    host: str, guest: str, readonly: bool = True
+) -> FakeInspectInvoker:
+    """Invoker double whose sandbox has one mask-shaped bind mount."""
+    option = '"options": {"readonly": true}' if readonly else '"options": {}'
+    document = (
+        '{"config": {"mounts": ['
+        '{"type": "Bind", "host": "/ws", "guest": "/workspace"},'
+        f'{{"type": "Bind", "host": "{host}", "guest": "{guest}", {option}}}]}}}}'
+    )
+    return FakeInspectInvoker(document)
+
+
+def test_ensure_shadow_masks_passes_when_mask_is_mounted(tmp_path: Path) -> None:
+    (tmp_path / ".env").write_text("SECRET=1", encoding="utf-8")
+    invoker = cast(
+        MsbInvoker, invoker_with_masks(SOURCE, "/workspace/.env", readonly=True)
+    )
+    _ensure_shadow_masks(
+        invoker, parse_config(shadow_config()), "agents-x", tmp_path, running=True
+    )
+
+
+def test_ensure_shadow_masks_fails_when_mask_is_missing(tmp_path: Path) -> None:
     import typer
 
-    invoker = cast("MsbInvoker", fake_inspect_invoker("/ws", "/workspace"))
+    (tmp_path / ".env").write_text("SECRET=1", encoding="utf-8")
+    invoker = cast(MsbInvoker, invoker_with_masks("/ws", "/workspace"))
     with pytest.raises(typer.Exit):
-        _ensure_shadow_masks(invoker, parse_config(shadow_config()), "agents-x", MASKS)
+        _ensure_shadow_masks(
+            invoker,
+            parse_config(shadow_config()),
+            "agents-x",
+            tmp_path,
+            running=True,
+        )
 
 
-def test_ensure_shadow_masks_fails_when_inspect_is_unreadable_and_masking_requested() -> (
-    None
-):
-    import typer
+def test_verify_shadow_masks_raises_configuration_error(tmp_path: Path) -> None:
+    """The proxy shell path relies on the typed error, not on typer.Exit."""
+    (tmp_path / ".env").write_text("SECRET=1", encoding="utf-8")
+    invoker = cast(MsbInvoker, invoker_with_masks("/ws", "/workspace"))
+    with pytest.raises(ConfigurationError, match="does not shadow"):
+        _verify_shadow_masks(
+            invoker,
+            parse_config(shadow_config()),
+            "agents-x",
+            tmp_path,
+            running=True,
+        )
 
+
+def test_verify_shadow_masks_reads_active_mounts_when_running(
+    tmp_path: Path,
+) -> None:
+    """A writable saved mask and a read-only active mask pass while running."""
+    (tmp_path / ".env").write_text("SECRET=1", encoding="utf-8")
+    document = INSPECT_ACTIVE_DIFFERS % (
+        SOURCE,
+        "/workspace/.env",
+        SOURCE,
+        "/workspace/.env",
+    )
+    invoker = cast(MsbInvoker, FakeInspectInvoker(document))
+    _verify_shadow_masks(
+        invoker,
+        parse_config(shadow_config()),
+        "agents-x",
+        tmp_path,
+        running=True,
+    )
+    # The same document fails for a stopped sandbox: the saved mount is
+    # writable, so it is not a mask.
+    with pytest.raises(ConfigurationError, match="does not shadow"):
+        _verify_shadow_masks(
+            invoker,
+            parse_config(shadow_config()),
+            "agents-x",
+            tmp_path,
+            running=False,
+        )
+
+
+def test_verify_shadow_masks_fails_when_inspect_is_unreadable_and_masking_requested(
+    tmp_path: Path,
+) -> None:
     class BrokenInvoker:
         def run(self, args, **kwargs):
             raise ConfigurationError("bad inspect output")
 
-    with pytest.raises(typer.Exit):
-        _ensure_shadow_masks(
-            cast("MsbInvoker", BrokenInvoker()),
+    (tmp_path / ".env").write_text("SECRET=1", encoding="utf-8")
+    with pytest.raises(ConfigurationError, match="cannot verify the shadow masks"):
+        _verify_shadow_masks(
+            cast(MsbInvoker, BrokenInvoker()),
             parse_config(shadow_config()),
             "agents-x",
-            MASKS,
+            tmp_path,
+            running=True,
         )
 
 
-def test_ensure_shadow_masks_skips_inspect_errors_without_shadow_config(
+def test_verify_shadow_masks_skips_inspect_errors_without_shadow_config(
+    tmp_path: Path,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     class BrokenInvoker:
@@ -375,25 +620,30 @@ def test_ensure_shadow_masks_skips_inspect_errors_without_shadow_config(
             raise ConfigurationError("bad inspect output")
 
     with caplog.at_level(logging.DEBUG, logger="agent_circus.cli"):
-        _ensure_shadow_masks(
-            cast("MsbInvoker", BrokenInvoker()),
+        _verify_shadow_masks(
+            cast(MsbInvoker, BrokenInvoker()),
             parse_config({"git": {"worktree_mirror": False}}),
             "agents-x",
-            [],
+            tmp_path,
+            running=True,
         )
     assert not [r for r in caplog.records if r.levelno >= logging.ERROR]
 
 
-def test_ensure_shadow_masks_warns_on_stale_mask(
+def test_verify_shadow_masks_warns_on_stale_mask(
+    tmp_path: Path,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    invoker = cast("MsbInvoker", fake_inspect_invoker(SOURCE, "/workspace/.old"))
+    invoker = cast(
+        MsbInvoker, invoker_with_masks(SOURCE, "/workspace/.old", readonly=True)
+    )
     with caplog.at_level(logging.WARNING, logger="agent_circus.cli"):
-        _ensure_shadow_masks(
+        _verify_shadow_masks(
             invoker,
             parse_config({"git": {"worktree_mirror": False}}),
             "agents-x",
-            [],
+            tmp_path,
+            running=True,
         )
     assert any("stale" in r.getMessage() for r in caplog.records)
 

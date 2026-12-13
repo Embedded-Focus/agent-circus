@@ -97,6 +97,7 @@ from .sandbox import (
     build_list_args,
     parse_inspect_bind_mounts,
     parse_inspect_disk_config,
+    parse_inspect_mask_mounts,
     parse_inspect_ports_ordered,
     parse_sandbox_list_output,
     router_forward,
@@ -943,7 +944,9 @@ def _collect_sandbox_results(context: DoctorContext) -> list[DoctorResult]:
         check_sandbox_ports(context.config, context.published_ports),
         check_sandbox_disks(context.config, name, context.inspect_output),
         check_sandbox_mounts(context.config, context.workspace, context.inspect_output),
-        check_sandbox_shadow(context.config, context.workspace, context.inspect_output),
+        check_sandbox_shadow(
+            context.config, context.workspace, context.inspect_output, running=running
+        ),
         check_sandbox_host_cas(invoker, context.config, name, running=running),
         check_sandbox_exec(invoker, name, running=running),
         check_sandbox_init(invoker, context.config, name, running=running),
@@ -1598,13 +1601,19 @@ def check_sandbox_mounts(
 
 
 def check_sandbox_shadow(
-    config: AgentCircusConfig, workspace: Path, inspect_output: str | None
+    config: AgentCircusConfig,
+    workspace: Path,
+    inspect_output: str | None,
+    *,
+    running: bool,
 ) -> DoctorResult:
     """Compare the sandbox's shadow masks with the shadow configuration.
 
     Uses the same comparison as the launch path (see
-    :func:`agent_circus.drift.shadow_mask_problems`). Doctor only warns:
-    the ``up``/``exec``/``start`` commands stop when a requested mask is
+    :func:`agent_circus.drift.shadow_mask_problems`), against the live
+    ``active_config`` mounts when the sandbox is running and the saved
+    ``config`` mounts when it is stopped. Doctor only warns: the
+    ``up``/``exec``/``start`` commands stop when a requested mask is
     missing, so doctor mainly explains an existing sandbox's state and
     names the repair.
 
@@ -1612,6 +1621,7 @@ def check_sandbox_shadow(
     :param workspace: Workspace directory.
     :param inspect_output: Raw ``msb inspect`` output, or ``None`` when
         the inspect failed.
+    :param running: Whether the sandbox is running.
     :returns: The ``sandbox.shadow`` result.
     """
     if inspect_output is None:
@@ -1628,15 +1638,27 @@ def check_sandbox_shadow(
             detail=str(e),
         )
     try:
-        binds = parse_inspect_bind_mounts(inspect_output)
+        mounts = parse_inspect_mask_mounts(inspect_output, active=running)
+        missing, stale = shadow_mask_problems(config, workspace, masks, mounts)
     except (MsbCommandError, ConfigurationError) as e:
         return DoctorResult(
             "sandbox.shadow",
-            DoctorStatus.SKIP,
-            "Skipped: the sandbox mounts are unreadable.",
+            DoctorStatus.FAIL
+            if isinstance(e, ConfigurationError)
+            else DoctorStatus.SKIP,
+            (
+                "The sandbox shadow masks cannot be verified."
+                if isinstance(e, ConfigurationError)
+                else "Skipped: the sandbox mounts are unreadable."
+            ),
             detail=safe_error_detail(e),
+            remedy=(
+                "Remove that mount from the configuration and re-create the "
+                "sandbox: agent-circus rm -f && agent-circus up"
+                if isinstance(e, ConfigurationError)
+                else None
+            ),
         )
-    missing, stale = shadow_mask_problems(masks, binds)
     if not missing and not stale:
         if not config.shadow:
             return DoctorResult(

@@ -597,11 +597,18 @@ def _walk_dicts(node: Any) -> Iterator[dict[str, Any]]:
             yield from _walk_dicts(item)
 
 
-def _load_inspect_config(output: str) -> dict[str, Any]:
+def _load_inspect_config(output: str, *, prefer_active: bool = False) -> dict[str, Any]:
     """Extract the persisted sandbox config object from inspect output.
 
+    msb keeps two documents: ``config`` (the saved creation settings)
+    and ``active_config`` (the live settings of a running sandbox).
+
     :param output: Raw stdout of an ``msb inspect --format json`` command.
-    :returns: The ``config`` (or ``active_config``) object.
+    :param prefer_active: Read ``active_config`` first (a running
+        sandbox's live mounts); ``False`` reads ``config`` first (a
+        stopped sandbox's saved creation mounts). The other document is
+        the fallback when the preferred one is absent.
+    :returns: The selected config object.
     :raises ConfigurationError: If the output is not valid JSON or does
         not have the expected top-level shape.
     """
@@ -613,7 +620,10 @@ def _load_inspect_config(output: str) -> dict[str, Any]:
         ) from e
     if not isinstance(document, dict):
         raise ConfigurationError("Unexpected msb inspect output: expected an object")
-    config = document.get("config", document.get("active_config"))
+    primary, fallback = (
+        ("active_config", "config") if prefer_active else ("config", "active_config")
+    )
+    config = document.get(primary, document.get(fallback))
     if not isinstance(config, dict):
         raise ConfigurationError(
             "Unexpected msb inspect output: no 'config' or 'active_config' object"
@@ -623,6 +633,12 @@ def _load_inspect_config(output: str) -> dict[str, Any]:
 
 def parse_inspect_bind_mounts(output: str) -> list[tuple[str, str]]:
     """Extract bind mounts from ``msb inspect --format json`` output.
+
+    Reads the saved ``config`` document first (see
+    :func:`_load_inspect_config`). For shadow masks, use
+    :func:`parse_inspect_mask_mounts` instead: it can read the live
+    ``active_config`` of a running sandbox and reports the read-only
+    option.
 
     The parse is defensive: only entries whose ``type`` is ``"Bind"``
     with string ``host`` and ``guest`` fields are returned (the shape of
@@ -634,14 +650,47 @@ def parse_inspect_bind_mounts(output: str) -> list[tuple[str, str]]:
     :raises ConfigurationError: If the output is not valid JSON or does
         not have the expected top-level shape.
     """
-    config = _load_inspect_config(output)
     return [
-        (entry["host"], entry["guest"])
-        for entry in _walk_dicts(config)
-        if entry.get("type") == "Bind"
-        and isinstance(entry.get("host"), str)
-        and isinstance(entry.get("guest"), str)
+        (host, guest) for host, guest, _readonly in parse_inspect_mask_mounts(output)
     ]
+
+
+def parse_inspect_mask_mounts(
+    output: str, *, active: bool = False
+) -> list[tuple[str, str, bool]]:
+    """Extract bind mounts with their read-only option from inspect output.
+
+    The shadow-mask checks need the sandbox's real mounts, not the
+    creation settings: msb stores the creation settings in ``config``
+    and the live settings of a running sandbox in ``active_config``, and
+    the two can differ. Callers pass ``active=True`` for a running
+    sandbox and ``active=False`` (saved creation mounts) before starting
+    a stopped one.
+
+    The parse is defensive: only entries whose ``type`` is ``"Bind"``
+    with string ``host`` and ``guest`` fields are returned; anything
+    else is ignored. A mount without an ``options`` object counts as
+    writable.
+
+    :param output: Raw stdout of an ``msb inspect --format json`` command.
+    :param active: Prefer the live ``active_config`` document.
+    :returns: ``(host_path, guest_path, readonly)`` per bind mount.
+    :raises ConfigurationError: If the output is not valid JSON or does
+        not have the expected top-level shape.
+    """
+    config = _load_inspect_config(output, prefer_active=active)
+    mounts: list[tuple[str, str, bool]] = []
+    for entry in _walk_dicts(config):
+        if entry.get("type") != "Bind":
+            continue
+        host = entry.get("host")
+        guest = entry.get("guest")
+        if not isinstance(host, str) or not isinstance(guest, str):
+            continue
+        options = entry.get("options")
+        readonly = bool(options.get("readonly")) if isinstance(options, dict) else False
+        mounts.append((host, guest, readonly))
+    return mounts
 
 
 def parse_inspect_disk_config(output: str) -> GuestDiskConfig:

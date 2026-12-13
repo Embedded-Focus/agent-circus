@@ -292,17 +292,18 @@ so their variables must be stored in the guest. See
 
 The `shadow` key hides project files from agents in the sandbox. Each
 entry is a path relative to the project root, and the file must already
-exist on the host. In the sandbox, the guest reads an empty file at the
-same path and cannot write to it. The file on the host keeps its
-content.
+exist below the project root on the host. In the sandbox, the guest
+reads an empty file at the same path and cannot write to it. The file
+on the host keeps its content.
 
 ``` toml
 shadow = [".env", ".env.local"]
 ```
 
-Each entry is covered at every mount that exposes the file: the project
-root at `/workspace`, the git worktree mirror, and each
-`[[additional_dirs]]` directory. agent-circus rejects a path that is
+agent-circus covers the same host file at every mount that exposes it:
+the project root at `/workspace`, the git worktree mirror, a custom
+mount of a workspace subdirectory, and an `[[additional_dirs]]`
+directory that contains the file. agent-circus rejects a path that is
 absolute, leaves the project root (`..`), contains a symbolic link, or
 names anything but a regular file. `agent-circus init --shadow .env`
 writes the same list into a new project configuration; pass the option
@@ -317,10 +318,12 @@ command.
 Mounts are fixed when the sandbox is created. After you change the
 `shadow` list, remove and re-create the sandbox
 (`agent-circus rm -f && agent-circus up`). The commands that start or
-enter a sandbox (`up`, `exec`, `start`) stop with an error when the
-sandbox is missing a mask that the configuration asks for.
-`agent-circus doctor` reports the difference in the `sandbox.shadow`
-check.
+enter a sandbox (`up`, `exec`, `start`, `daemon start`,
+`daemon restart`, and a `proxy --shell` session) stop with an error
+when the sandbox is missing a mask that the configuration asks for, or
+when the sandbox still carries a mount that exposes a masked file
+without its mask. `agent-circus doctor` reports the difference in the
+`sandbox.shadow` check.
 
 ## Python Virtual Environments (uv)
 

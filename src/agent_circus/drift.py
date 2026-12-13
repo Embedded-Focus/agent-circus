@@ -14,6 +14,8 @@ the callers.
 
 from __future__ import annotations
 
+import os
+import posixpath
 from pathlib import Path
 
 from .config import (
@@ -23,7 +25,9 @@ from .config import (
     resolve_agent_config_mounts,
     resolve_agent_skill_mounts,
     shadow_source_file,
+    share_exposes_file,
 )
+from .exceptions import ConfigurationError
 from .sandbox import (
     GuestDiskConfig,
     configured_ports,
@@ -169,38 +173,81 @@ def worktree_mirror_mount_missing(
 
 
 def shadow_mask_problems(
-    masks: list[tuple[str, str]], binds: list[tuple[str, str]]
+    config: AgentCircusConfig,
+    workspace: Path,
+    masks: list[tuple[str, str]],
+    mounts: list[tuple[str, str, bool]],
 ) -> tuple[list[str], list[str]]:
-    """Compare the requested shadow masks with a sandbox's bind mounts.
+    """Compare the requested shadow masks with a sandbox's mounts.
 
-    A mask is a bind mount of the shared empty source file (the host side
-    of every mask, see :func:`agent_circus.config.shadow_source_file`) at
-    one guest target. Mounts are fixed at sandbox creation, so a changed
-    shadow configuration shows up as missing or stale masks.
+    A mask is a read-only bind mount of the shared empty source file
+    (the host side of every mask, see
+    :func:`agent_circus.config.shadow_source_file`) at one guest target.
+    A mount of the source file that is writable does not count as a
+    mask: it would let the guest fill the file behind every mask.
 
-    :param masks: ``(source file, guest target)`` pairs the configuration
-        requests (see :func:`agent_circus.config.resolve_shadow_masks`).
-    :param binds: Bind mounts parsed from ``msb inspect``.
+    The sandbox's own directory mounts also count: an older sandbox can
+    still carry a share (a git worktree mirror, a custom mount) that
+    the current configuration dropped, and that share would expose a
+    masked file at an unmasked guest path. Every sandbox directory
+    mount that contains the masked host file therefore adds an implied
+    target that must be covered too.
+
+    :param config: Resolved agent-circus configuration.
+    :param workspace: Workspace directory (absolute host path); host
+        anchor for the sandbox-implied targets.
+    :param masks: ``(source file, guest target)`` pairs the current
+        configuration requests (see
+        :func:`agent_circus.config.resolve_shadow_masks`); empty when
+        the configuration has no shadow entries.
+    :param mounts: ``(host, guest, readonly)`` triples of the sandbox's
+        bind mounts, parsed from the inspect document that matches the
+        sandbox state (see
+        :func:`agent_circus.sandbox.parse_inspect_mask_mounts`).
     :returns: Tuple of ``(missing, stale)`` guest target lists. *missing*
-        holds requested targets with no matching mount; *stale* holds
-        mounts of the source file whose target the configuration no
-        longer requests. Guest paths are compared without mount options.
+        holds requested targets with no matching read-only mount;
+        *stale* holds mounts of the source file whose target the
+        configuration no longer requests. Guest paths are compared
+        without mount options.
+    :raises ConfigurationError: If a sandbox directory mount would
+        expose the source file itself.
     """
-    if not masks:
-        source = str(shadow_source_file())
-        stale = [guest.split(":", 1)[0] for host, guest in binds if host == source]
-        return [], stale
-    source_values = {source for source, _target in masks}
+    source = str(shadow_source_file())
+    targets: dict[str, str] = {target: src for src, target in masks}
+    if config.shadow:
+        dir_mounts = [(host, guest) for host, guest, _ro in mounts if host != source]
+        for host_dir, _guest_dir in dir_mounts:
+            if share_exposes_file(host_dir, source) or os.path.realpath(
+                host_dir
+            ) == os.path.realpath(source):
+                raise ConfigurationError(
+                    f"Sandbox mounts expose the shadow source file "
+                    f"{source!r} through the share {host_dir!r}. Remove that "
+                    "mount from the configuration and re-create the sandbox."
+                )
+        for rel in config.shadow:
+            # masks were resolved upstream, so the file exists below the
+            # workspace; only the path math runs here.
+            host_file = workspace / rel
+            for host_dir, guest_dir in dir_mounts:
+                if not share_exposes_file(host_dir, host_file):
+                    continue
+                relative = Path(os.path.relpath(host_file, host_dir)).as_posix()
+                targets.setdefault(posixpath.join(guest_dir, relative), source)
     mounted = {
-        (host, guest.split(":", 1)[0]) for host, guest in binds if host in source_values
+        (host, guest.split(":", 1)[0])
+        for host, guest, readonly in mounts
+        if host == source and readonly
     }
-    missing = [target for source, target in masks if (source, target) not in mounted]
-    wanted_targets = {target for _source, target in masks}
-    stale = [
+    missing = sorted(
+        target for target, src in targets.items() if (src, target) not in mounted
+    )
+    wanted_targets = set(targets)
+    stale = sorted(
         guest.split(":", 1)[0]
-        for host, guest in binds
-        if host in source_values and guest.split(":", 1)[0] not in wanted_targets
-    ]
+        for host, guest, _readonly in mounts
+        if host == source and guest.split(":", 1)[0] not in wanted_targets
+    )
     return missing, stale
 
 

@@ -73,8 +73,10 @@ The stricter rules:
 1.x covered each `shadow` path with a read-only `/dev/null` bind mount
 in every service. 2.x covers each path with an empty, read-only file
 mount in the sandbox. The path must be relative to the project root,
-and the file must already exist. The mask covers the file at every
-mount that exposes it, including the git worktree mirror.
+and the file must already exist below the project root. The mask
+follows the same host file through every mount that exposes it,
+including the git worktree mirror and a custom mount of a workspace
+subdirectory.
 
 This protects against ordinary reads in the guest. An agent that can
 change mounts in the guest, or that reads a copy or a hard link of the
