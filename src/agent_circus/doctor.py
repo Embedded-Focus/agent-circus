@@ -36,7 +36,8 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from . import __version__
-from .composite import current_composite_tag
+from .base_image import StoredBase
+from .composite import CompositeStatus, composite_status, stored_base_for
 from .config import (
     INIT_NONE,
     AgentCircusConfig,
@@ -91,6 +92,7 @@ from .msb import (
     remediation_hint,
     resolve_msb_binary,
 )
+from .oci.state import BaseImageState, default_state_path, load_base_state
 from .projects import (
     CANONICAL_GUEST_PROJECT_ROOT,
     ProjectIdentity,
@@ -401,14 +403,14 @@ def check_host_kvm(
 def check_config_parse(
     config: AgentCircusConfig | None,
     config_error: str | None,
-    harness_error: str | None = None,
 ) -> DoctorResult:
     """Report whether the merged configuration could be loaded.
 
+    Harness definition errors are reported by ``harness.definitions``
+    instead, so each error shows once.
+
     :param config: The loaded configuration, or ``None`` on failure.
     :param config_error: Sanitized error text when loading failed.
-    :param harness_error: Sanitized error text when the harness
-        selection failed, or ``None``.
     :returns: The ``config.parse`` result.
     """
     if config is None:
@@ -422,9 +424,29 @@ def check_config_parse(
                 "the user config ~/.config/agent-circus/config.toml."
             ),
         )
-    if harness_error is not None:
+    return DoctorResult("config.parse", DoctorStatus.PASS, "Configuration is valid.")
+
+
+def check_harness_definitions(
+    config: AgentCircusConfig | None,
+    harnesses: SelectedHarnesses | None,
+    harness_error: str | None,
+) -> DoctorResult:
+    """Report whether every selected harness definition loads.
+
+    :param config: The loaded configuration, or ``None`` when invalid;
+        without a configuration the harness selection never ran.
+    :param harnesses: The selected harnesses, or ``None`` on failure.
+    :param harness_error: Sanitized harness selection error, if any.
+    :returns: The ``harness.definitions`` result.
+    """
+    if config is None:
+        return skip_result(
+            "harness.definitions", "Skipped: the configuration is invalid."
+        )
+    if harnesses is None or harness_error is not None:
         return DoctorResult(
-            "config.parse",
+            "harness.definitions",
             DoctorStatus.FAIL,
             "A harness definition or the harness selection is invalid.",
             detail=harness_error,
@@ -432,7 +454,13 @@ def check_config_parse(
                 "Fix the harness definition or the [harnesses] table in the config."
             ),
         )
-    return DoctorResult("config.parse", DoctorStatus.PASS, "Configuration is valid.")
+    listed = ", ".join(
+        f"{selected.name} ({selected.definition.source})"
+        for selected in harnesses.harnesses
+    )
+    return DoctorResult(
+        "harness.definitions", DoctorStatus.PASS, f"Harnesses: {listed}."
+    )
 
 
 def check_msb_binary(
@@ -539,35 +567,101 @@ def check_msb_storage(
     )
 
 
-def check_msb_image(invoker: MsbInvoker, image_tag: str) -> DoctorResult:
-    """Report whether the current image tag is in the msb image cache.
+def check_image_base(
+    reference: str | None,
+    stored: StoredBase | None,
+    state: BaseImageState | None,
+) -> DoctorResult:
+    """Report whether a base image is stored for the configured reference.
 
-    A missing image warns (instead of failing), because doctor is
-    read-only and ``agent-circus build`` fixes the condition.
+    The check reads only the state file and the blob cache; it never
+    uses the network. When the state file names another reference, the
+    detail says which base is stored instead.
+
+    :param reference: Configured base image reference, or ``None`` when
+        the configuration is invalid.
+    :param stored: The usable stored base for *reference*, or ``None``.
+    :param state: The raw state file content, or ``None`` when it does
+        not hold a usable state.
+    :returns: The ``image.base`` result.
+    """
+    if reference is None:
+        return skip_result("image.base", "Skipped: the configuration is invalid.")
+    if stored is None:
+        detail = None
+        if state is not None and state.reference != reference:
+            detail = f"The stored base is {state.reference}."
+        return DoctorResult(
+            "image.base",
+            DoctorStatus.WARN,
+            f"No base image is stored for {reference}.",
+            detail=detail,
+            remedy="Run: agent-circus image pull",
+        )
+    assert state is not None
+    hex12 = stored.image.manifest_digest.removeprefix("sha256:")[:12]
+    return DoctorResult(
+        "image.base",
+        DoctorStatus.PASS,
+        f"Base image {reference} is stored (image-api {stored.image_api}, "
+        f"{hex12}, pulled {state.pulled_at}).",
+    )
+
+
+def check_image_composite(invoker: MsbInvoker, status: CompositeStatus) -> DoctorResult:
+    """Report whether the current composite image is in the msb cache.
+
+    When the tag is unknown, the warning names the reason: no stored
+    base, a harness without a cached layer, or a harness that does not
+    support the base image-api. A missing image warns (instead of
+    failing), because doctor is read-only and ``agent-circus build``
+    fixes the condition.
 
     :param invoker: Invoker bound to the resolved msb binary.
-    :param image_tag: Image tag the configuration resolves to.
-    :returns: The ``msb.image`` result.
+    :param status: The composite status of the workspace.
+    :returns: The ``image.composite`` result.
     """
+    tag = status.tag
+    if tag is None:
+        if status.base is None:
+            summary = "The image is not prepared: no base image is stored."
+        elif status.unsupported:
+            names = ", ".join(status.unsupported)
+            verb = (
+                "does not support" if len(status.unsupported) == 1 else "do not support"
+            )
+            api = status.base.image_api
+            summary = (
+                f"The image is not prepared: {names} {verb} the base image-api {api}."
+            )
+        else:
+            names = ", ".join(status.missing_layers)
+            summary = f"The image is not prepared: no layer for {names}."
+        return DoctorResult(
+            "image.composite",
+            DoctorStatus.WARN,
+            summary,
+            remedy="Run: agent-circus build",
+        )
     try:
-        probe = invoker.run(build_image_inspect_args(image_tag), check=False)
+        probe = invoker.run(build_image_inspect_args(tag), check=False)
     except AgentCircusError as e:
         return DoctorResult(
-            "msb.image",
+            "image.composite",
             DoctorStatus.SKIP,
             "Skipped: msb image inspect failed.",
             detail=safe_error_detail(e),
         )
     if probe.returncode == 0:
         return DoctorResult(
-            "msb.image",
+            "image.composite",
             DoctorStatus.PASS,
-            f"Image {image_tag} is in the msb cache.",
+            f"Image {tag} is in the msb cache.",
         )
     return DoctorResult(
-        "msb.image",
+        "image.composite",
         DoctorStatus.WARN,
-        f"Image {image_tag} is not in the msb cache.",
+        f"Image {tag} is not in the msb cache.",
         remedy="Run: agent-circus build",
     )
 
@@ -609,6 +703,12 @@ class DoctorContext:
         project-root mount, or ``None`` when unknown.
     :ivar image_tag: The current composite tag, or ``None`` when the
         harness selection failed or the image is not prepared.
+    :ivar composite: The composite status of the workspace, or ``None``
+        when the configuration or the harness selection failed.
+    :ivar stored_base: The usable stored base of the configured
+        reference, or ``None``.
+    :ivar base_state: The raw base image state file content, or
+        ``None`` when it does not hold a usable state.
     :ivar harnesses: The selected harnesses, or ``None`` when the
         selection failed.
     :ivar harness_error: Sanitized harness selection error, if any.
@@ -633,6 +733,9 @@ class DoctorContext:
     project_invalid_reason: str | None = None
     recorded_workspace: Path | None = None
     image_tag: str | None = None
+    composite: CompositeStatus | None = None
+    stored_base: StoredBase | None = None
+    base_state: BaseImageState | None = None
 
 
 def build_context(workspace: Path, *, verbose: bool = False) -> DoctorContext:
@@ -660,8 +763,11 @@ def build_context(workspace: Path, *, verbose: bool = False) -> DoctorContext:
             )
         except HarnessError as e:
             context.harness_error = safe_error_detail(e)
-        if context.harnesses is not None:
-            context.image_tag = current_composite_tag(context.config, context.harnesses)
+        context.stored_base = stored_base_for(context.config)
+    context.base_state = load_base_state(default_state_path())
+    if context.config is not None and context.harnesses is not None:
+        context.composite = composite_status(context.config, context.harnesses)
+        context.image_tag = context.composite.tag
     try:
         context.binary = resolve_msb_binary(
             context.config.binary if context.config else None
@@ -731,6 +837,7 @@ CHECK_ORDER: tuple[str, ...] = (
     "host.git",
     "host.kvm",
     "config.parse",
+    "harness.definitions",
     "config.paths",
     "workspace.worktree",
     "workspace.worktrees",
@@ -738,7 +845,8 @@ CHECK_ORDER: tuple[str, ...] = (
     "msb.binary",
     "msb.version",
     "msb.storage",
-    "msb.image",
+    "image.base",
+    "image.composite",
     "ports.forwarded",
     "ports.proxy",
     "sandbox.exists",
@@ -771,7 +879,10 @@ def collect_results(context: DoctorContext) -> tuple[DoctorResult, ...]:
         check_host_platform(),
         check_host_git(),
         check_host_kvm(),
-        check_config_parse(context.config, context.config_error, context.harness_error),
+        check_config_parse(context.config, context.config_error),
+        check_harness_definitions(
+            context.config, context.harnesses, context.harness_error
+        ),
     ]
     if context.config is None:
         results.extend(
@@ -824,7 +935,7 @@ def collect_results(context: DoctorContext) -> tuple[DoctorResult, ...]:
             (
                 skip_result("msb.version", "Skipped: no msb binary was found."),
                 skip_result("msb.storage", "Skipped: no msb binary was found."),
-                skip_result("msb.image", "Skipped: no msb binary was found."),
+                skip_result("image.composite", "Skipped: no msb binary was found."),
             )
         )
     else:
@@ -834,27 +945,32 @@ def collect_results(context: DoctorContext) -> tuple[DoctorResult, ...]:
                 check_msb_storage(context.sandboxes, context.list_error),
             )
         )
+    results.append(
+        check_image_base(
+            context.config.image.base if context.config else None,
+            context.stored_base,
+            context.base_state,
+        )
+    )
+    # Without msb the composite check already skipped above; the status
+    # needs a valid configuration and a working harness selection.
     if context.binary is not None:
         if context.config is None:
             results.append(
-                skip_result("msb.image", "Skipped: the configuration is invalid.")
+                skip_result("image.composite", "Skipped: the configuration is invalid.")
             )
-        elif context.image_tag is None:
-            # The tag is unknown when the harness selection failed or
-            # when the image is not prepared (no stored base, missing
-            # layer). Both mean the sandbox image check cannot run.
+        elif context.harnesses is None:
             results.append(
                 DoctorResult(
-                    "msb.image",
-                    DoctorStatus.WARN,
-                    "The image is not prepared yet.",
+                    "image.composite",
+                    DoctorStatus.SKIP,
+                    "Skipped: the harness selection failed.",
                     detail=context.harness_error,
-                    remedy="Run agent-circus build.",
                 )
             )
         else:
-            assert context.image_tag is not None and context.invoker is not None
-            results.append(check_msb_image(context.invoker, context.image_tag))
+            assert context.composite is not None and context.invoker is not None
+            results.append(check_image_composite(context.invoker, context.composite))
     if context.config is None:
         # resolve_proxy_port does not need the config, but an invalid
         # proxy port is a configuration problem, and the config is
@@ -996,11 +1112,11 @@ def _collect_sandbox_results(context: DoctorContext) -> list[DoctorResult]:
 def _order_results(results: list[DoctorResult]) -> tuple[DoctorResult, ...]:
     """Sort results into :data:`CHECK_ORDER` (stable, contract-fixed).
 
-    The sort keeps the documented presentation order even when a group
-    emits extra results for split IDs: results sort first by their ID
-    prefix (the group's position in :data:`CHECK_ORDER`), then by their
-    exact position in :data:`CHECK_ORDER`, with unknown IDs last in
-    insertion order.
+    Known check IDs sort by their position in :data:`CHECK_ORDER`. The
+    documented presentation order holds even when a group emits extra
+    results for split IDs: an unknown ID sorts after the known IDs of
+    its ID prefix (the group's position in :data:`CHECK_ORDER`), with
+    unknown IDs last in insertion order.
 
     :param results: Results in execution order.
     :returns: Results in presentation order.
@@ -1009,6 +1125,8 @@ def _order_results(results: list[DoctorResult]) -> tuple[DoctorResult, ...]:
 
     def key(pair: tuple[int, DoctorResult]) -> tuple[int, int, int]:
         index, result = pair
+        if result.check_id in exact_rank:
+            return exact_rank[result.check_id], 0, index
         prefix = result.check_id.split(".")[0]
         prefix_rank = next(
             (
@@ -1018,7 +1136,7 @@ def _order_results(results: list[DoctorResult]) -> tuple[DoctorResult, ...]:
             ),
             len(CHECK_ORDER),
         )
-        return prefix_rank, exact_rank.get(result.check_id, len(CHECK_ORDER)), index
+        return prefix_rank, 1, index
 
     return tuple(result for _, result in sorted(enumerate(results), key=key))
 
