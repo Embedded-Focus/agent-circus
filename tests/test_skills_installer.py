@@ -93,7 +93,7 @@ def installer(tmp_path, monkeypatch: pytest.MonkeyPatch):
         lambda *args, **kwargs: _fake_base(tmp_path),
     )
     config = AgentCircusConfig(
-        image=ImageConfig(tag="img:1"), skills=SkillsConfig(store=str(store))
+        image=ImageConfig(), skills=SkillsConfig(store=str(store))
     )
     calls = FakeInvoker.behavior["calls"] = []
 

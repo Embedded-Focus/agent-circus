@@ -31,8 +31,6 @@ from agent_circus.exceptions import ConfigurationError
 def test_parse_config_returns_defaults_for_empty_dict():
     config = parse_config({})
     assert config.binary is None
-    assert config.image.tag is None
-    assert config.image.dockerfile is None
     assert config.sandbox.memory == "4G"
     assert config.sandbox.cpus is None
     assert config.sandbox.init == "auto"
@@ -60,7 +58,6 @@ def test_parse_config_interprets_supported_keys():
         {
             "env_passthrough": ["OPENAI_API_KEY", "ANTHROPIC_API_KEY"],
             "logging": {"level": "DEBUG", "file": "/tmp/msbc.log"},
-            "image": {"tag": "example:1", "platform": "linux/arm64"},
             "agent": {"command": ["opencode", "acp"], "workdir": "/w"},
             "tracing": {
                 "enabled": True,
@@ -80,8 +77,6 @@ def test_parse_config_interprets_supported_keys():
         }
     )
     assert config.binary == "/usr/local/bin/msb"
-    assert config.image.tag == "example:1"
-    assert config.image.platform == "linux/arm64"
     assert config.sandbox.memory == "8G"
     assert config.sandbox.cpus == 4
     assert config.network.mode == "none"
@@ -121,7 +116,7 @@ def test_parse_config_warns_on_legacy_keys_and_rejects_unknown(caplog):
     [
         ({"msb": "nope"}, "msb must be a table"),
         ({"msb": {"binary": 1}}, "msb.binary must be a string"),
-        ({"image": {"tag": ""}}, "image.tag must be a non-empty string"),
+        ({"image": {"tag": ""}}, "image.tag was removed in agent-circus 3.0"),
         ({"msb": {"sandbox": {"memory": ""}}}, "msb.sandbox.memory"),
         ({"msb": {"sandbox": {"cpus": "four"}}}, "msb.sandbox.cpus"),
         ({"agent": {"command": []}}, "agent.command"),

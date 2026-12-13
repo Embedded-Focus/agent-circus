@@ -256,35 +256,6 @@ def test_up_reuses_running_sandbox_when_current_image_is_missing(tmp_path, fake_
     assert not [c for c in fake_msb["calls"] if c[0] in ("run", "start", "load")]
 
 
-def _write_unreadable_dockerfile_config(tmp_path: Path) -> None:
-    """Write a config whose [image] dockerfile does not exist.
-
-    :param tmp_path: Workspace directory that receives the config.
-    """
-    config_dir = tmp_path / ".agent-circus"
-    config_dir.mkdir()
-    (config_dir / "config.toml").write_bytes(
-        b'[image]\ndockerfile = "missing/Dockerfile"\n'
-    )
-
-
-def test_up_reuses_running_sandbox_when_dockerfile_is_unreadable(tmp_path, fake_msb):
-    name = sandbox_name_for_workspace(tmp_path)
-    _write_unreadable_dockerfile_config(tmp_path)
-    fake_msb["list_output"] = json.dumps([{"name": name, "status": "Running"}])
-    result = runner.invoke(app, ["up", "--workspace", str(tmp_path)])
-    assert result.exit_code == 0
-    assert not [c for c in fake_msb["calls"] if c[0] in ("run", "start", "load")]
-
-
-def test_exec_reuses_running_sandbox_when_dockerfile_is_unreadable(tmp_path, fake_msb):
-    name = sandbox_name_for_workspace(tmp_path)
-    _write_unreadable_dockerfile_config(tmp_path)
-    fake_msb["list_output"] = json.dumps([{"name": name, "status": "Running"}])
-    result = runner.invoke(app, ["exec", "--workspace", str(tmp_path), "--", "true"])
-    assert result.exit_code == 0
-
-
 def warning_messages(records: list[logging.LogRecord]) -> list[str]:
     """Return the messages of WARNING-level records as strings.
 
