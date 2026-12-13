@@ -214,12 +214,16 @@ def test_up_rejects_invalid_pull_value(tmp_path, fake_msb, preparations):
     assert preparations["calls"] == []
 
 
-def test_up_build_option_only_warns(tmp_path, fake_msb, preparations, capture_records):
-    result, records = capture_records(["up", "--build", "--workspace", str(tmp_path)])
-    assert result.exit_code == 0
-    warnings = "\n".join(messages(records, logging.WARNING))
-    assert "up --build is no longer needed" in warnings
-    assert len(preparations["calls"]) == 1
+def test_up_build_option_is_gone(tmp_path):
+    result = runner.invoke(app, ["up", "--build", "--workspace", str(tmp_path)])
+    assert result.exit_code == 2
+    assert "No such option" in result.output
+
+
+def test_import_command_is_gone(tmp_path):
+    result = runner.invoke(app, ["import", "x.tar", "--workspace", str(tmp_path)])
+    assert result.exit_code == 2
+    assert "No such command" in result.output
 
 
 def test_exec_prepares_image_with_config_pull_policy(
@@ -366,4 +370,3 @@ def test_drift_warning_names_up_without_build(
     assert "uses image localhost/agent-circus:111111111111" in warnings
     assert "the current image is localhost/agent-circus:222222222222" in warnings
     assert "agent-circus rm -f && agent-circus up." in warnings
-    assert "up --build" not in warnings

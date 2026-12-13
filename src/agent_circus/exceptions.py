@@ -93,10 +93,6 @@ class MsbCommandError(AgentCircusError):
         self.stderr = stderr
 
 
-class BuildEngineError(AgentCircusError):
-    """Raised when no working container engine can be found for a build."""
-
-
 class OciError(AgentCircusError):
     """Raised when an image cannot be pulled, read, or written."""
 

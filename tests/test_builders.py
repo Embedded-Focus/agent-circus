@@ -6,10 +6,9 @@ from agent_circus.envs import quote_shell_word, redact_env, resolve_passthrough
 from agent_circus.exceptions import ConfigurationError
 from agent_circus.exec_ import build_exec_args
 from agent_circus.images import (
+    build_image_inspect_args,
     build_image_list_args,
     build_load_args,
-    build_podman_build_args,
-    build_podman_save_args,
 )
 from agent_circus.sandbox import (
     build_list_args,
@@ -123,41 +122,17 @@ def test_build_exec_args_rejects_empty_command():
         build_exec_args("agents-x", [])
 
 
-def test_build_podman_build_args():
-    args = build_podman_build_args(
-        dockerfile="Dockerfile.msb-agents",
-        tag="docker.io/library/msb-agents:26",
-        platform="linux/amd64",
-    )
-    assert args == [
-        "podman",
-        "build",
-        "--file",
-        "Dockerfile.msb-agents",
-        "--target",
-        "agents",
-        "--platform",
-        "linux/amd64",
-        "--tag",
-        "docker.io/library/msb-agents:26",
-        ".",
-    ]
+def test_build_image_inspect_args():
+    assert build_image_inspect_args("img:1") == ["image", "inspect", "img:1"]
 
 
-def test_build_podman_save_args_engines():
-    podman = build_podman_save_args("img:1")
-    assert podman == [
-        "podman",
-        "save",
-        "--format",
-        "docker-archive",
-        "--output",
-        "msb-agents.tar",
-        "img:1",
-    ]
-    assert build_podman_save_args("img:1", "out.tar", engine="docker")[0] == "docker"
-    with pytest.raises(ValueError, match="Unsupported engine"):
-        build_podman_save_args("img:1", engine="nerdctl")
+def test_build_image_remove_args_never_forces():
+    from agent_circus.images import LEGACY_IMAGE_TAG, build_image_remove_args
+
+    args = build_image_remove_args(LEGACY_IMAGE_TAG)
+    assert args == ["image", "remove", LEGACY_IMAGE_TAG]
+    assert "-f" not in args
+    assert "--force" not in args
 
 
 def test_build_load_args():

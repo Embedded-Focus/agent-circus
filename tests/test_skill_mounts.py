@@ -223,28 +223,28 @@ def test_resolve_agent_skill_mounts_mounts_opencode_skill_dirs(tmp_path) -> None
 def test_system_skill_mounts_created_on_demand_and_expected_in_drift(
     tmp_path, monkeypatch
 ) -> None:
-    """``_system_skill_mounts`` creates the store; missing store yields none."""
-    from agent_circus.cli import _system_skill_mounts
+    """``resolve_system_skill_mounts`` creates the store; missing store
+    yields none."""
+    from agent_circus.system_skills import resolve_system_skill_mounts
 
     monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "xdg-data"))
     monkeypatch.setenv("HOME", str(tmp_path))
     config = AgentCircusConfig()
-    assert _system_skill_mounts(config, create=False) == []
-    mounts = _system_skill_mounts(config, create=True)
+    assert resolve_system_skill_mounts(config, create=False) == []
+    mounts = resolve_system_skill_mounts(config, create=True)
     store = tmp_path / "xdg-data" / "agent-circus" / "system-skills"
     assert (store / ".agents" / "skills").is_dir()
     assert mounts == [
         (str(store / ".agents/skills"), "/root/.agents/skills:ro"),
         (str(store / ".agents/skills"), CLAUDE_MANAGED_SKILLS_GUEST_DIR + ":ro"),
     ]
-    assert _system_skill_mounts(config, create=False) == mounts
+    assert resolve_system_skill_mounts(config, create=False) == mounts
 
 
 def test_system_skill_mounts_warns_and_skips_when_store_cannot_be_created(
     tmp_path, monkeypatch, caplog
 ) -> None:
     """A store that cannot be created gives no mount and a warning."""
-    import agent_circus.cli as cli_module
     import agent_circus.system_skills as system_skills_module
 
     def fail(_store: Path) -> Path:
@@ -253,6 +253,8 @@ def test_system_skill_mounts_warns_and_skips_when_store_cannot_be_created(
     monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "xdg-data"))
     monkeypatch.setattr(system_skills_module, "ensure_store", fail)
     with caplog.at_level(logging.WARNING):
-        mounts = cli_module._system_skill_mounts(AgentCircusConfig(), create=True)
+        mounts = system_skills_module.resolve_system_skill_mounts(
+            AgentCircusConfig(), create=True
+        )
     assert mounts == []
     assert "cannot create the system skill store" in caplog.text
