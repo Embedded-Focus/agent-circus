@@ -1,7 +1,7 @@
 .DEFAULT_GOAL := help
 DOTENV        := .env
 
-.PHONY: help test lint format check-format type-check check audit pre-commit sops-edit sops-decrypt sops-encrypt sops-updatekeys
+.PHONY: help test lint format check-format type-check check audit pre-commit update-templates update-templates-dryrun sops-edit sops-decrypt sops-encrypt sops-updatekeys
 
 help: ## Show this help
 	@grep -E '^[a-zA-Z_-]+:.*?## .*$$' $(MAKEFILE_LIST) | sort | awk 'BEGIN {FS = ":.*?## "}; {printf "\033[36m%-24s\033[0m %s\n", $$1, $$2}'
@@ -28,6 +28,12 @@ audit: ## Audit locked Python dependencies
 
 pre-commit: ## Run pre-commit hooks on all tracked files
 	uv run pre-commit run --all-files
+
+update-templates-dryrun: ## Print current vs. latest base image and built-in harness versions
+	uv run python scripts/update_templates.py
+
+update-templates: ## Write latest base image and built-in harness versions
+	uv run python scripts/update_templates.py --apply
 
 sops-edit: ## Edit a SOPS-encrypted file
 	sops edit $(DOTENV)
