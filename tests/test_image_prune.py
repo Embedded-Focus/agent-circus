@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import subprocess
 from datetime import UTC, datetime
@@ -10,6 +11,7 @@ from typing import Any, cast
 
 import pytest
 from harness_helpers import FakeInvoker
+from oci_helpers import sha256_hex
 from typer.testing import CliRunner
 
 import agent_circus.cli as cli_module
@@ -25,6 +27,12 @@ from agent_circus.images import ImageEntry
 from agent_circus.layers import LayerCache, layer_cache_dir
 from agent_circus.msb import MsbCommandError, MsbInvoker
 from agent_circus.oci.blobs import BlobCache, default_blob_cache_dir
+from agent_circus.oci.platform import host_platform
+from agent_circus.oci.state import (
+    BaseImageState,
+    default_state_path,
+    save_base_state,
+)
 from agent_circus.prune import (
     PruneInputs,
     PrunePlan,
@@ -47,6 +55,8 @@ TAG_LEGACY = "docker.io/library/msb-agents:26"
 KEY_1 = "f" * 64
 KEY_2 = "e" * 64
 BLOB_HEX = "1" * 64
+REF_X = "ghcr.io/example/base-x:1"
+REF_Y = "ghcr.io/example/base-y:1"
 
 
 def _environ(tmp_path: Path) -> dict[str, str]:
@@ -84,6 +94,49 @@ def _write_blob(tmp_path: Path, hex_part: str) -> Path:
     path.write_bytes(b"blob-bytes")
     os.utime(path, (OLD, OLD))
     return path
+
+
+def _store_base_of_other_reference(tmp_path: Path) -> str:
+    """Store a base for reference Y: state file plus all blobs.
+
+    :param tmp_path: Root of the isolated XDG folders.
+    :returns: Hex part of the manifest digest.
+    """
+    config_hex = sha256_hex(b"config-bytes")
+    layer_hex = sha256_hex(b"layer-bytes")
+    manifest_bytes = json.dumps(
+        {
+            "config": {
+                "mediaType": "application/vnd.docker.container.image.v1+json",
+                "digest": f"sha256:{config_hex}",
+                "size": 12,
+            },
+            "layers": [
+                {
+                    "mediaType": "application/vnd.docker.image.rootfs.diff.tar.gzip",
+                    "digest": f"sha256:{layer_hex}",
+                    "size": 11,
+                }
+            ],
+        }
+    ).encode()
+    manifest_hex = sha256_hex(manifest_bytes)
+    folder = default_blob_cache_dir(_environ(tmp_path)) / "sha256"
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / manifest_hex).write_bytes(manifest_bytes)
+    (folder / config_hex).write_bytes(b"config-bytes")
+    (folder / layer_hex).write_bytes(b"layer-bytes")
+    save_base_state(
+        default_state_path(_environ(tmp_path)),
+        BaseImageState(
+            reference=REF_Y,
+            manifest_digest=f"sha256:{manifest_hex}",
+            platform=host_platform(),
+            image_api="1.0.0",
+            pulled_at="2026-12-12T00:00:00Z",
+        ),
+    )
+    return manifest_hex
 
 
 def _make_plan(
@@ -404,6 +457,83 @@ def test_image_prune_warns_and_continues_without_valid_config(
     assert result.exit_code == 0
     assert "Warning: cannot read the project configuration" in result.output
     assert "Nothing to remove." in result.output
+
+
+def test_image_prune_keeps_stored_base_of_other_reference(
+    pruner: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # One state file holds the stored base for all projects. The config
+    # here names reference X, the state names reference Y with all its
+    # blobs in the blob cache: Y's blobs and Y's base tag stay.
+    config_dir = pruner / "ws" / ".agent-circus"
+    config_dir.mkdir(parents=True)
+    (config_dir / "config.toml").write_text(f'[image]\nbase = "{REF_X}"\n')
+    manifest_hex = _store_base_of_other_reference(pruner)
+    base_tag = f"localhost/agent-circus-base:{manifest_hex[:12]}"
+    image_list = (
+        f'[{{"reference": "{TAG_REMOVED}", "size_bytes": 2048}},'
+        f'{{"reference": "{base_tag}", "size_bytes": 4096}}]'
+    )
+    invoker = _patch_invoker(monkeypatch, {"image_list": image_list})
+
+    result = runner.invoke(app, ["image", "prune", "-w", str(pruner / "ws")])
+
+    assert result.exit_code == 0
+    assert ["image", "remove", TAG_REMOVED] in invoker.calls
+    assert ["image", "remove", base_tag] not in invoker.calls
+    assert f"Removed image {TAG_REMOVED}" in result.output
+    # Y's blobs stay in the blob cache.
+    folder = default_blob_cache_dir(_environ(pruner)) / "sha256"
+    assert (folder / manifest_hex).exists()
+
+
+def test_image_prune_plans_inside_installer_lock(
+    pruner: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    invoker = _patch_invoker(monkeypatch, {})
+    real_lock = cli_module.installer_lock
+
+    def locking_lock(path: Path, description: str = "test") -> Any:
+        invoker.calls.append(["<lock>"])
+        return real_lock(path, description=description)
+
+    monkeypatch.setattr(cli_module, "installer_lock", locking_lock)
+
+    result = runner.invoke(app, ["image", "prune", "-w", str(pruner / "ws")])
+
+    assert result.exit_code == 0
+    # The plan is computed while the lock is held: the lock comes first,
+    # then the msb listings.
+    assert invoker.calls[0] == ["<lock>"]
+    assert ["image", "list", "--format", "json"] in invoker.calls
+
+
+def test_image_prune_reports_removal_without_size(
+    pruner: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    image_list = f'[{{"reference": "{TAG_REMOVED}"}}]'
+    _patch_invoker(monkeypatch, {"image_list": image_list})
+
+    result = runner.invoke(app, ["image", "prune", "-w", str(pruner / "ws")])
+
+    assert result.exit_code == 0
+    assert f"Removed image {TAG_REMOVED}." in result.output
+    assert "Nothing to remove." not in result.output
+
+
+def test_image_prune_dry_run_reports_removal_without_size(
+    pruner: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    image_list = f'[{{"reference": "{TAG_REMOVED}"}}]'
+    _patch_invoker(monkeypatch, {"image_list": image_list})
+
+    result = runner.invoke(
+        app, ["image", "prune", "-w", str(pruner / "ws"), "--dry-run"]
+    )
+
+    assert result.exit_code == 0
+    assert f"Would remove image {TAG_REMOVED}." in result.output
+    assert "Nothing to remove." not in result.output
 
 
 def test_image_prune_stops_when_msb_list_fails(

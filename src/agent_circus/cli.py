@@ -37,7 +37,6 @@ from .composite import (
     current_layer_keys,
     outdated_agent_circus_images,
     prepare_composite_image,
-    stored_base_for,
 )
 from .composite_index import (
     default_composite_index_path,
@@ -1496,19 +1495,6 @@ def image_prune(
         raise typer.Exit(code=1) from e
     invoker = MsbInvoker(binary)
 
-    try:
-        image_result = invoker.run(build_image_list_args())
-        images = parse_image_entries(image_result.stdout)
-        sandboxes = _list_sandboxes(invoker, running_only=False)
-    except AgentCircusError as e:
-        typer.echo(f"Error: {e}", err=True)
-        raise typer.Exit(code=1) from e
-    images_in_use = frozenset(
-        reference
-        for sandbox in sandboxes
-        if (reference := sandbox_image(sandbox)) is not None
-    )
-
     harnesses = None
     if config is not None:
         try:
@@ -1525,23 +1511,79 @@ def image_prune(
     if config is not None and harnesses is not None:
         current_tag = current_composite_tag(config, harnesses)
         current_keys = current_layer_keys(config, harnesses)
-    if config is not None:
-        stored = stored_base_for(config)
-    else:
-        # Without a config, prune reads the state file for the reference
-        # of the stored base.
-        state = load_base_state(default_state_path())
-        stored = (
-            stored_base(
-                state.reference,
-                BlobCache(default_blob_cache_dir()),
-                default_state_path(),
-            )
-            if state is not None
-            else None
-        )
 
-    inputs = PruneInputs(
+    if dry_run:
+        # The dry run only reads, so it needs no lock.
+        try:
+            inputs = _prune_inputs(invoker, current_tag, current_keys, legacy)
+        except AgentCircusError as e:
+            typer.echo(f"Error: {e}", err=True)
+            raise typer.Exit(code=1) from e
+        _print_prune_plan(plan_prune(inputs))
+        return
+
+    # Plan and run while the installer lock is held, so no install adds
+    # or removes layers while prune decides what to remove.
+    try:
+        with installer_lock(
+            harness_installer_lock_path(), description="agent-circus image prune"
+        ):
+            inputs = _prune_inputs(invoker, current_tag, current_keys, legacy)
+            plan = plan_prune(inputs)
+            result = run_prune(
+                invoker,
+                plan,
+                layer_cache=LayerCache(layer_cache_dir()),
+                index_path=default_composite_index_path(),
+                progress=typer.echo,
+            )
+    except (AgentCircusError, InstallerError) as e:
+        typer.echo(f"Error: {e}", err=True)
+        raise typer.Exit(code=1) from e
+    _print_prune_result(result)
+
+
+def _prune_inputs(
+    invoker: MsbInvoker,
+    current_tag: str | None,
+    current_keys: frozenset[str] | None,
+    legacy: bool,
+) -> PruneInputs:
+    """Collect the plain inputs of the prune plan.
+
+    Lists the msb images and sandboxes, reads the base image state
+    file, and snapshots the caches. One state file holds the stored
+    base for all projects, so the stored base comes from the state
+    file, not from the project configuration: prune keeps the base
+    that the state file names.
+
+    :param invoker: Invoker bound to the resolved msb binary.
+    :param current_tag: Composite tag of the current workspace, or
+        ``None`` when the project configuration is unreadable.
+    :param current_keys: Layer keys of the current workspace, or
+        ``None`` when the project configuration is unreadable.
+    :param legacy: Also remove unused 2.x images.
+    :returns: The inputs for :func:`plan_prune`.
+    :raises AgentCircusError: When msb cannot list images or sandboxes.
+    """
+    image_result = invoker.run(build_image_list_args())
+    images = parse_image_entries(image_result.stdout)
+    sandboxes = _list_sandboxes(invoker, running_only=False)
+    images_in_use = frozenset(
+        reference
+        for sandbox in sandboxes
+        if (reference := sandbox_image(sandbox)) is not None
+    )
+    # One state file holds the stored base for all projects; prune keeps
+    # the base that the state file names, not the base of this config.
+    state_path = default_state_path()
+    state = load_base_state(state_path)
+    stored = (
+        stored_base(state.reference, BlobCache(default_blob_cache_dir()), state_path)
+        if state is not None
+        else None
+    )
+    return PruneInputs(
         images=images,
         images_in_use=images_in_use,
         current_tag=current_tag,
@@ -1553,27 +1595,6 @@ def image_prune(
         now=datetime.now(UTC),
         legacy=legacy,
     )
-    plan = plan_prune(inputs)
-
-    if dry_run:
-        _print_prune_plan(plan)
-        return
-
-    try:
-        with installer_lock(
-            harness_installer_lock_path(), description="agent-circus image prune"
-        ):
-            result = run_prune(
-                invoker,
-                plan,
-                layer_cache=LayerCache(layer_cache_dir()),
-                index_path=default_composite_index_path(),
-                progress=typer.echo,
-            )
-    except InstallerError as e:
-        typer.echo(f"Error: {e}", err=True)
-        raise typer.Exit(code=1) from e
-    _print_prune_result(result)
 
 
 def _print_prune_plan(plan: PrunePlan) -> None:
@@ -1597,10 +1618,18 @@ def _print_prune_plan(plan: PrunePlan) -> None:
         + freed_layers
         + freed_blobs
     )
-    if total > 0:
-        typer.echo(f"Would free about {format_size(total)}.")
-    else:
+    has_removals = bool(
+        plan.images
+        or plan.layers
+        or plan.orphan_layers
+        or plan.blobs
+        or plan.temporary_blobs
+    )
+    # A removal with an unknown size still counts as a removal.
+    if not has_removals:
         typer.echo("Nothing to remove.")
+    elif total > 0:
+        typer.echo(f"Would free about {format_size(total)}.")
 
 
 def _plan_freed_layers(plan: PrunePlan) -> int:
@@ -1632,10 +1661,18 @@ def _print_prune_result(result: PruneResult) -> None:
         result.freed_blobs,
         would=False,
     )
-    if result.freed_total > 0:
-        typer.echo(f"Freed about {format_size(result.freed_total)}.")
-    else:
+    # A removal with an unknown size still counts as a removal.
+    has_removals = bool(
+        result.removed_images
+        or result.removed_layer_keys
+        or result.removed_orphan_paths
+        or result.removed_blob_digests
+        or result.removed_temporary_paths
+    )
+    if not has_removals:
         typer.echo("Nothing to remove.")
+    elif result.freed_total > 0:
+        typer.echo(f"Freed about {format_size(result.freed_total)}.")
 
 
 def _print_prune_kind_lines(
