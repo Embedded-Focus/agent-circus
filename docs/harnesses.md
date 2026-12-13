@@ -1,0 +1,241 @@
+# Harnesses
+
+This page describes harness definitions: what a harness is, how
+agent-circus selects and installs them, and how you write your own
+definition.
+
+## What a Harness Is
+
+A harness is one agent program and, when needed, its ACP adapter. The
+sandbox needs the harness installed before an agent can run in it. A
+harness definition is a folder that tells agent-circus how to install
+one harness:
+
+- `harness.toml`: the definition file with the name, the default
+  versions, and the settings
+- `install.sh`: the install script that agent-circus runs in the
+  installer sandbox
+- npm files when the harness comes from npm: `package.json`,
+  `package-lock.json`, and often `.npmrc`
+
+agent-circus runs `install.sh` in a short-lived installer sandbox, tars
+the result, and adds the tar to the sandbox image as one layer. The
+base image (`ghcr.io/embedded-focus/agent-circus-base`) carries no
+harness. This keeps the harness downloads on your machine, which the
+licenses of some agents require.
+
+## The Built-in Harnesses
+
+Four definitions ship with agent-circus:
+
+| Harness | What it brings |
+| --- | --- |
+| `pi` | [Pi](https://pi.dev/) (Earendil Works), the default interactive harness, and the `pi-acp` ACP adapter |
+| `opencode` | [OpenCode](https://opencode.ai/) (SST), which has ACP support built in |
+| `claude-code` | [Claude Code](https://github.com/anthropics/claude-code) (Anthropic) and the `claude-agent-acp` ACP adapter |
+| `codex` | [Codex](https://github.com/openai/codex) (OpenAI) and the `codex-acp` ACP adapter |
+
+`agent-circus harness list` shows the four with their source, versions,
+and layer state.
+
+## Selection and Version Pins
+
+The `[harnesses]` table selects the harnesses and pins their versions.
+By default all four built-ins are enabled. The keys:
+
+``` toml
+[harnesses]
+enabled = ["pi", "codex"]        # only these get installed
+
+[harnesses.codex.versions]
+codex = "0.176.0"                # pin one version key
+codex-acp = "latest"             # or let the install resolve it
+
+[harnesses.installer]            # the installer sandbox
+# memory = "4G"                  # default
+# cpus = 2                       # default
+# root_disk = "16G"              # default; must not be flat:
+```
+
+Every other key under `[harnesses]` is a harness name with a
+`versions` table. A pin names a version key of the definition and
+replaces its default. `latest` is allowed: `install.sh` then resolves
+the newest version from npm and records what it installed.
+
+### Get a New Version of an Agent
+
+- **Pin the version.** Set it in `[harnesses.<name>.versions]`, then
+  re-create the sandbox. This is the stable choice.
+- **Use `latest`.** Set the pin to `"latest"` (or leave the default
+  `latest` of a definition), then run
+  `agent-circus harness install <name> --refresh`. The install resolves
+  the newest version. Then re-create the sandbox.
+- A new agent-circus release also brings new default versions for the
+  built-in definitions. `up` warns when a sandbox uses an older image;
+  re-create it to move to the new versions.
+
+Mounts are fixed at sandbox creation, so a new harness version reaches
+a sandbox only when you re-create it:
+
+``` shell
+agent-circus rm -f && agent-circus up
+```
+
+Your workspace files stay on the host.
+
+## The Definition Folder
+
+agent-circus finds a definition in three locations, in this order, and
+the first match wins. It never merges folders and never falls back to
+the next location when a found folder is broken.
+
+| Location | Path |
+| --- | --- |
+| Project | `<workspace>/.agent-circus/harnesses/<name>/` |
+| User | `$XDG_CONFIG_HOME/agent-circus/harnesses/<name>/` (default `~/.config/...`) |
+| Built-in | ships inside the agent-circus package |
+
+### harness.toml
+
+The loader accepts these top-level keys:
+
+| Key | Required | Meaning |
+| --- | --- | --- |
+| `name` | yes | Harness name; must match the folder name (lowercase letters, digits, and `-`). |
+| `description` | yes | One line for `harness list`. |
+| `image_api` | yes | Minimum base-image contract version the harness needs, for example `"1"`. The install fails when the base image is older. |
+| `install` | yes | Table with `file`, the install script name (usually `install.sh`). |
+| `versions` | no | Version key -> default version. Each key becomes the environment variable `HARNESS_VERSION_<KEY>` (upper case, `-` becomes `_`). |
+| `commands` | no | Command link name -> path below the install folder. The installer links each one into `/usr/local/bin` and removes the link after the layer is built. |
+| `env` | no | Extra variables for `exec`, hooks, and daemons of this harness. The project `[env]` wins over them. |
+| `config_mounts` | no | Array of `host`/`guest` pairs; host folders mounted into the guest read-write at sandbox creation. `~` in `host` means the home directory. |
+| `config_copies` | no | Array of `host`/`guest` pairs; host files copied into the guest one-way after every boot or start. |
+| `skill_mounts` | no | Array of `host`/`guest` pairs; host skill folders mounted read-only. |
+| `check` | no | Table with `command`, a command list that the installer runs after the install. A failure stops the install. |
+| `hooks` | no | Table with `startup`; a table form (`script` or `file`) like the project hooks. It runs as `harness-<name>` before the project hooks. The `file` form must name a file in the definition folder. |
+
+The loader rejects unknown keys, so a typing error does not go
+unnoticed.
+
+### install.sh
+
+agent-circus runs the script as root with `sh` inside the installer
+sandbox, in a **copy** of the definition folder. The contract:
+
+- Environment: `HARNESS_NAME`, `HARNESS_PREFIX` (`/opt/harnesses/<name>`),
+  `HARNESS_ARCH` (`amd64` or `arm64`), and one `HARNESS_VERSION_<KEY>`
+  per `[versions]` key.
+- Everything below `$HARNESS_PREFIX` becomes the layer. Files elsewhere
+  (for example in `/usr/local/bin`) do not; the installer carries the
+  `[commands]` links itself.
+- The script must write `.harness/versions.json` below
+  `$HARNESS_PREFIX`, with the versions that it really installed
+  (`latest` resolved to a number). The installer fails without it.
+- The network is not restricted: the installer sandbox uses the
+  configured network profile, and npm reaches the registry.
+- Exit codes that the installer reports: `10` the script failed, `11`
+  no `.harness/versions.json`, `12` a command target does not exist,
+  `13` a command link name already exists in the base image, `14` the
+  `[check]` command failed.
+
+The npm-based built-ins install with `npm ci` (when the lockfile
+matches the pins) or `npm install --save-exact`, then verify with the
+recorded versions.
+
+### Lockfiles and .npmrc
+
+A `package-lock.json` pins the npm dependency tree of the harness, and
+`.npmrc` can carry npm settings such as registry or script permissions.
+Both are part of the definition and go into the layer key, so a change
+to either builds a new layer. The maintainer script
+`scripts/update_templates.py` (see
+[Operations](operations.md#updating-versions-maintainers)) keeps the
+lockfiles in step with the pinned versions.
+
+## Commands
+
+| Command | Effect |
+| --- | --- |
+| `agent-circus harness list` | Show the known harnesses with source, versions, and layer state. |
+| `agent-circus harness install [NAME...]` | Install the missing layers now. Skips layers that are cached. |
+| `agent-circus harness install <name> --refresh` | Build the layer again, also when it is cached. |
+| `agent-circus harness new <name>` | Create a definition from a small npm template, in the user folder. |
+| `agent-circus harness new <name> --from <built-in>` | Copy a built-in definition as the starting point. |
+| `agent-circus harness new <name> --project` | Create the definition in the project folder instead of the user folder. |
+
+`up`, `exec`, and `build` install missing layers by themselves, so
+`harness install` is mainly for preparing, for refreshing `latest`, or
+for retrying a failed install.
+
+## Where Layers and Images Live
+
+- Harness layers: `$XDG_CACHE_HOME/agent-circus/layers/<key>.tar`
+  (default `~/.cache/...`). The layer key is a hash of the definition
+  files, the effective versions, the image-api major, and the CPU
+  architecture.
+- Base image blobs: `$XDG_CACHE_HOME/agent-circus/oci/blobs`, with the
+  state in `$XDG_STATE_HOME/agent-circus/image-state.json`.
+- Composite images: loaded into the msb image cache as
+  `localhost/agent-circus:<hash12>`.
+
+`agent-circus image prune` removes composite images that no sandbox
+uses, harness layers that no kept image needs, and blobs of old bases.
+Files changed in the last hour stay. See
+[Operations](operations.md#images-and-disk-use).
+
+## Examples
+
+### Pin a Version
+
+``` toml
+[harnesses.codex.versions]
+codex = "0.176.0"
+```
+
+Then `agent-circus rm -f && agent-circus up`. The sandbox comes back
+with Codex 0.176.0.
+
+### A Minimal User Harness
+
+This example installs a different npm-based agent. Create the folder
+with `agent-circus harness new myagent --project` and fill the two
+files:
+
+``` toml
+# .agent-circus/harnesses/myagent/harness.toml
+name = "myagent"
+description = "MyAgent CLI with its ACP adapter"
+image_api = "1"
+
+[install]
+file = "install.sh"
+
+[versions]
+myagent = "2.3.0"
+myagent-acp = "0.4.1"
+
+[commands]
+myagent = "node_modules/.bin/myagent"
+myagent-acp = "node_modules/.bin/myagent-acp"
+
+[check]
+command = ["myagent", "--version"]
+```
+
+``` shell
+# .agent-circus/harnesses/myagent/install.sh
+#!/bin/sh
+set -eu
+mkdir -p "$HARNESS_PREFIX"
+cp package.json package-lock.json "$HARNESS_PREFIX/"
+cd "$HARNESS_PREFIX"
+npm ci --no-fund --no-audit
+mkdir -p .harness
+printf '{"myagent": "%s", "myagent-acp": "%s"}\n' \
+  "$HARNESS_VERSION_MYAGENT" "$HARNESS_VERSION_MYAGENT_ACP" \
+  > .harness/versions.json
+```
+
+Add the definition folder files (`package.json`, `package-lock.json`)
+for the two npm packages, then run `agent-circus up`. Add the harness
+to `[harnesses] enabled` if you turned the default selection off.

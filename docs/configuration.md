@@ -83,27 +83,40 @@ env_passthrough = ["OPENAI_API_KEY", "ANTHROPIC_API_KEY"]
 # binary = "/usr/local/bin/msb"        # default: the bundled msb binary
 
 [image]
-# tag = "docker.io/library/msb-agents:26-custom"  # default: derived from
-                                                   # the Dockerfile
-# Without `tag`, agent-circus computes the tag from the Dockerfile, for
-# example `docker.io/library/msb-agents:26-3f9a1c2b7d4e`. A changed
-# Dockerfile gives a new tag, so `agent-circus build` builds the new
-# image. If your own Dockerfile copies files from the build context, a
-# change to those files does not change the tag. Run
-# `agent-circus build --force` then.
-# dockerfile = "Dockerfile.msb-agents" # default: the bundled Dockerfile
-# platform = "linux/arm64"             # default: the host architecture
+base = "ghcr.io/embedded-focus/agent-circus-base:1"  # the published base
+                                        # image; see "Images" in Basics
+# pull = "missing"                      # when to check the registry for a
+                                        # new base: missing (default),
+                                        # always, or never; up and build can
+                                        # override it with --pull
+
+[harnesses]
+# enabled = ["pi", "opencode", "claude-code", "codex"]  # default: all four
+                                        # built-in harnesses; see "Harnesses"
+
+[harnesses.codex.versions]
+# codex = "0.176.0"                     # pin a version key of the harness
+                                        # definition; "latest" is allowed
+
+[harnesses.installer]
+# memory = "4G"                         # memory of the installer sandbox
+# cpus = 2                              # CPUs of the installer sandbox
+# root_disk = "16G"                     # root disk of the installer sandbox;
+                                        # must not be flat: (msb cannot boot
+                                        # loaded images with flat: roots)
 
 [msb.sandbox]
 memory = "4G"
 # cpus = 2                              # default: 1
-# init = "auto"                         # "none" for custom images without
-                                        # an init; or an absolute init path.
+# init = "auto"                         # "none" only for images without an
+                                        # init; or an absolute init path.
                                         # Applies at sandbox creation only.
 # stop_timeout = 45                     # seconds to wait for a clean stop
 # docker_stop_timeout = 20              # seconds dockerd may take to stop
                                         # containers at shutdown
-# root_disk = "flat:32G"                # root disk spec, see "Docker and Disks"
+# root_disk = "16G"                     # root disk size; flat: root disks do
+                                        # not boot images that agent-circus
+                                        # loads (see "Docker and Disks")
 # docker_disk = "10G"                   # docker opt-in: dedicated ext4 disk
                                         # for /var/lib/docker; unset = no docker
 # docker_disk_persist = false           # keep docker data in a named volume
@@ -550,31 +563,24 @@ another. A sandbox without disk configuration therefore cannot run
 containers. The sandbox boots, and every `docker` command fails with
 "Cannot connect to the Docker daemon". The boot log explains why.
 
-Enable docker with one of two settings under `[msb.sandbox]`:
+A `flat:` root disk (`root_disk = "flat:32G"`) is rejected at config
+load: msb cannot boot an image that agent-circus loads with
+`msb load` from a flat root. Use a plain size such as
+`root_disk = "16G"` for more root space, and `docker_disk` for Docker.
+
+Enable docker with a setting under `[msb.sandbox]`:
 
 ``` toml
 [msb.sandbox]
-# Option 1: a dedicated ext4 disk for docker data, removed with the
+# A dedicated ext4 disk for docker data, removed with the
 # sandbox. Docker data does not count against the root disk size.
 docker_disk = "10G"
-
-# Option 2: a flat root. The whole root filesystem becomes one real
-# filesystem with no overlayfs, and docker data shares it with the rest
-# of the guest. Size it for image content plus docker data (about 3G of
-# image content plus your docker usage).
-root_disk = "flat:32G"
 ```
-
-Both settings can be combined: `root_disk = "flat:32G"` with
-`docker_disk = "10G"` puts docker data on its own disk inside a flat
-root. A plain size such as `root_disk = "16G"` keeps the managed root
-and does not enable docker.
 
 Without `root_disk`, the managed root stays at the msb default of 4G.
 Docker data does not count against it, but image content and rootfs
-writes do. The sandbox image carries about 3G of content, so expect
-roughly 1G of headroom. If your agents write a lot outside
-`/var/lib/docker`, raise the root next to the docker disk.
+writes do. If your agents write a lot outside `/var/lib/docker`, raise
+the root next to the docker disk.
 
 dockerd runs as a supervised s6 service inside the sandbox. It is
 restarted when it crashes and stopped cleanly when the sandbox stops.
