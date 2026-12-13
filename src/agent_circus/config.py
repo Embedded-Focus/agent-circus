@@ -1120,21 +1120,38 @@ def share_exposes_file(share_dir: str | Path, host_file: str | Path) -> bool:
 def mask_guest_targets(host_file: Path, shares: Sequence[tuple[str, str]]) -> list[str]:
     """Map one host file through every share that exposes it.
 
+    All comparisons and the relative path run on resolved (symlink-free)
+    paths, so a share root reached through a symbolic link produces the
+    alias target the guest actually sees (``/extra/.env``, not a path
+    that escapes the alias).
+
     A directory share mounted at ``guest_dir`` exposes the file at
-    ``guest_dir`` plus the path of the file relative to the share's host
-    directory. This is how one workspace file becomes readable at
-    several guest paths (the canonical workspace mount, the git
-    worktree mirror, a custom mount of a subdirectory).
+    ``guest_dir`` plus the path of the file relative to the share's
+    resolved host directory. This is how one workspace file becomes
+    readable at several guest paths (the canonical workspace mount, the
+    git worktree mirror, a custom mount of a subdirectory).
 
     :param host_file: Absolute host path of the file.
     :param shares: ``(host directory, guest directory)`` pairs.
     :returns: Guest paths where the file is visible, in share order.
+    :raises ConfigurationError: If a share binds the file itself (a
+        direct file bind); its guest destination would then hold the
+        original bytes with an undefined order against the mask.
     """
+    real_file = Path(os.path.realpath(host_file))
     targets: list[str] = []
     for host_dir, guest_dir in shares:
-        if not share_exposes_file(host_dir, host_file):
+        real_dir = Path(os.path.realpath(host_dir))
+        if real_dir == real_file:
+            raise ConfigurationError(
+                f"A mount binds the shadowed file {str(host_file)!r} itself "
+                f"at guest path {guest_dir!r}. Remove that mount and re-run "
+                "the command; the mask cannot be ordered against a direct "
+                "bind of the same file."
+            )
+        if not real_file.is_relative_to(real_dir):
             continue
-        relative = Path(os.path.relpath(host_file, host_dir)).as_posix()
+        relative = real_file.relative_to(real_dir).as_posix()
         targets.append(posixpath.join(guest_dir, relative))
     return targets
 

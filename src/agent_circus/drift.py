@@ -15,13 +15,13 @@ the callers.
 from __future__ import annotations
 
 import os
-import posixpath
 from pathlib import Path
 
 from .config import (
     ROUTER_GUEST_PORT,
     AgentCircusConfig,
     docker_volume_name_for_sandbox,
+    mask_guest_targets,
     resolve_agent_config_mounts,
     resolve_agent_skill_mounts,
     shadow_source_file,
@@ -210,7 +210,8 @@ def shadow_mask_problems(
         configuration no longer requests. Guest paths are compared
         without mount options.
     :raises ConfigurationError: If a sandbox directory mount would
-        expose the source file itself.
+        expose the source file itself, or a sandbox mount binds a
+        masked file directly.
     """
     source = str(shadow_source_file())
     targets: dict[str, str] = {target: src for src, target in masks}
@@ -227,13 +228,12 @@ def shadow_mask_problems(
                 )
         for rel in config.shadow:
             # masks were resolved upstream, so the file exists below the
-            # workspace; only the path math runs here.
+            # workspace. Reuses the creation-time mapping, so a direct
+            # file bind raises and a symlinked share root maps to the
+            # alias target the guest actually sees.
             host_file = workspace / rel
-            for host_dir, guest_dir in dir_mounts:
-                if not share_exposes_file(host_dir, host_file):
-                    continue
-                relative = Path(os.path.relpath(host_file, host_dir)).as_posix()
-                targets.setdefault(posixpath.join(guest_dir, relative), source)
+            for target in mask_guest_targets(host_file, dir_mounts):
+                targets.setdefault(target, source)
     mounted = {
         (host, guest.split(":", 1)[0])
         for host, guest, readonly in mounts

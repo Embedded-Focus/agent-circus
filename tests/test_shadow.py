@@ -321,8 +321,28 @@ def test_parse_inspect_mask_mounts_prefers_active_document() -> None:
 
 
 def test_parse_inspect_mask_mounts_falls_back_when_active_missing() -> None:
-    mounts = parse_inspect_mask_mounts(INSPECT_SAVED % ("/src", "/tgt"), active=True)
+    mounts = parse_inspect_mask_mounts(INSPECT_SAVED % ("/src", "/tgt"))
     assert mounts == [("/ws", "/workspace", False), ("/src", "/tgt", True)]
+
+
+def test_parse_inspect_mask_mounts_requires_active_for_running() -> None:
+    """A running sandbox must be judged by its live mounts, not saved ones."""
+    with pytest.raises(ConfigurationError, match="no 'active_config'"):
+        parse_inspect_mask_mounts(INSPECT_SAVED % ("/src", "/tgt"), active=True)
+
+
+def test_parse_inspect_mask_mounts_requires_boolean_true_readonly() -> None:
+    document = (
+        '{"active_config": {"mounts": ['
+        '{"type": "Bind", "host": "/a", "guest": "/g", '
+        '"options": {"readonly": "false"}}, '
+        '{"type": "Bind", "host": "/b", "guest": "/h", '
+        '"options": {"readonly": 1}}, '
+        '{"type": "Bind", "host": "/c", "guest": "/i", '
+        '"options": {"readonly": true}}]}}'
+    )
+    mounts = parse_inspect_mask_mounts(document, active=True)
+    assert mounts == [("/a", "/g", False), ("/b", "/h", False), ("/c", "/i", True)]
 
 
 # --- Source file in private state --------------------------------------------
@@ -483,6 +503,36 @@ def test_shadow_mask_problems_accepts_mask_covering_dropped_share() -> None:
     )
 
 
+def test_shadow_mask_problems_rejects_direct_file_bind_of_masked_file() -> None:
+    """A sandbox that binds the shadowed host file itself is a conflict."""
+    mounts = [
+        ("/ws", "/workspace", False),
+        ("/ws/.env", "/alias", False),
+        mask_mount(SOURCE, "/workspace/.env"),
+    ]
+    with pytest.raises(ConfigurationError, match="binds the shadowed file"):
+        shadow_mask_problems(parse_config(shadow_config()), WS, MASKS, mounts)
+
+
+def test_shadow_mask_problems_maps_symlinked_sandbox_share_root(
+    tmp_path: Path,
+) -> None:
+    workspace = tmp_path / "real"
+    workspace.mkdir()
+    (workspace / ".env").write_text("SECRET=1", encoding="utf-8")
+    link = tmp_path / "link"
+    link.symlink_to(workspace)
+    mounts = [
+        (str(workspace), "/workspace", False),
+        (str(link), "/extra", False),
+        mask_mount(SOURCE, "/workspace/.env"),
+    ]
+    missing, _stale = shadow_mask_problems(
+        parse_config(shadow_config()), workspace, MASKS, mounts
+    )
+    assert missing == ["/extra/.env"]
+
+
 def test_shadow_mask_problems_rejects_source_inside_sandbox_share() -> None:
     share = str(Path(SOURCE).parents[2])
     mounts = [
@@ -513,12 +563,18 @@ class FakeInspectInvoker:
 def invoker_with_masks(
     host: str, guest: str, readonly: bool = True
 ) -> FakeInspectInvoker:
-    """Invoker double whose sandbox has one mask-shaped bind mount."""
+    """Invoker double whose sandbox has one mask-shaped bind mount.
+
+    The document carries the mount in both the saved ``config`` and the
+    live ``active_config``, because the verifier reads the latter for a
+    running sandbox.
+    """
     option = '"options": {"readonly": true}' if readonly else '"options": {}'
+    mount = f'{{"type": "Bind", "host": "{host}", "guest": "{guest}", {option}}}'
+    workspace_mount = '{"type": "Bind", "host": "/ws", "guest": "/workspace"}'
     document = (
-        '{"config": {"mounts": ['
-        '{"type": "Bind", "host": "/ws", "guest": "/workspace"},'
-        f'{{"type": "Bind", "host": "{host}", "guest": "{guest}", {option}}}]}}}}'
+        f'{{"config": {{"mounts": [{workspace_mount}, {mount}]}}, '
+        f'"active_config": {{"mounts": [{workspace_mount}, {mount}]}}}}'
     )
     return FakeInspectInvoker(document)
 
