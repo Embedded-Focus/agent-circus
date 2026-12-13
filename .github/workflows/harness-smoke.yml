@@ -93,10 +93,15 @@ jobs:
           print("\n".join(lines))
           PY
 
+      # --entrypoint sh skips the image's /init (s6-overlay), which would
+      # start the sandbox services; the installer sandbox does not need
+      # them either.
       - name: Install the harness in the base image and run its check
+        env:
+          HARNESS: ${{ matrix.harness }}
         run: |
-          docker run --rm \
-            -v "$PWD/src/agent_circus/harnesses/${{ matrix.harness }}:/def:ro" \
+          docker run --rm --entrypoint sh \
+            -v "$PWD/src/agent_circus/harnesses/$HARNESS:/def:ro" \
             -v "$RUNNER_TEMP:/runner-temp:ro" \
             "$BASE_IMAGE" \
-            sh /runner-temp/smoke-script.sh
+            /runner-temp/smoke-script.sh
