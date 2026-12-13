@@ -1675,6 +1675,9 @@ def _print_prune_kind_lines(
 ) -> None:
     """Print one summary line per kind, leaving out empty kinds.
 
+    A layer kind with a size but no full layer (only orphan files) is
+    reported as leftover files, not as "0 harness layers".
+
     :param layer_count: Number of removed harness layers; orphan files
         count into the size but not into this number.
     :param freed_layers: Freed size of the harness layers, orphans
@@ -1686,10 +1689,14 @@ def _print_prune_kind_lines(
     :param would: Use the dry-run wording ("Would remove").
     """
     verb = "Would remove" if would else "Removed"
-    if layer_count > 0 or freed_layers > 0:
+    if layer_count > 0:
         word = "layer" if layer_count == 1 else "layers"
         typer.echo(
             f"{verb} {layer_count} harness {word} ({format_size(freed_layers)})."
+        )
+    elif freed_layers > 0:
+        typer.echo(
+            f"{verb} leftover files from the layer cache ({format_size(freed_layers)})."
         )
     if blob_count > 0 or freed_blobs > 0:
         word = "blob" if blob_count == 1 else "blobs"
@@ -1741,7 +1748,8 @@ def skills(ctx: typer.Context) -> None:
     Forwards its arguments to the ``skills`` CLI (npm, vercel-labs/skills)
     inside a short-lived installer sandbox that mounts the system skill
     store read-write; ``-g`` is added where the CLI needs it. Every
-    command boots a VM (a few seconds). The installer uses the configured
+    command boots a VM and can take up to a minute. The installer uses
+    the configured
     network profile and needs access to npm and the git host; private
     repositories do not work (no SSH agent, no git credentials). dockerd
     in the installer has no disk and fails, which is harmless. A running

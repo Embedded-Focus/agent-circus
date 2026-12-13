@@ -96,6 +96,15 @@ def _write_blob(tmp_path: Path, hex_part: str) -> Path:
     return path
 
 
+def _write_orphan_layer_file(cache: LayerCache) -> Path:
+    """Write one orphan file into the layer cache root; returns its path."""
+    cache.root.mkdir(parents=True, exist_ok=True)
+    path = cache.root / "leftover.tmp"
+    path.write_bytes(b"orphan-bytes")
+    os.utime(path, (OLD, OLD))
+    return path
+
+
 def _store_base_of_other_reference(tmp_path: Path) -> str:
     """Store a base for reference Y: state file plus all blobs.
 
@@ -436,6 +445,38 @@ def test_image_prune_prints_freed_space(
     assert ["image", "remove", TAG_REMOVED] in invoker.calls
     assert ["image", "remove", TAG_IN_USE] not in invoker.calls
     assert not cache.tar_path(KEY_1).exists()
+
+
+def test_image_prune_reports_leftover_files_without_layers(
+    pruner: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cache = LayerCache(layer_cache_dir(_environ(pruner)))
+    _write_orphan_layer_file(cache)
+    _patch_invoker(monkeypatch, {"image_list": "[]", "list_output": "[]"})
+
+    result = runner.invoke(app, ["image", "prune", "-w", str(pruner / "ws")])
+
+    assert result.exit_code == 0
+    assert "Removed leftover files from the layer cache (12 B)." in result.output
+    assert "harness layers" not in result.output
+    assert "Nothing to remove." not in result.output
+
+
+def test_image_prune_dry_run_reports_leftover_files_without_layers(
+    pruner: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cache = LayerCache(layer_cache_dir(_environ(pruner)))
+    _write_orphan_layer_file(cache)
+    _patch_invoker(monkeypatch, {"image_list": "[]", "list_output": "[]"})
+
+    result = runner.invoke(
+        app, ["image", "prune", "-w", str(pruner / "ws"), "--dry-run"]
+    )
+
+    assert result.exit_code == 0
+    assert "Would remove leftover files from the layer cache (12 B)." in result.output
+    assert "harness layers" not in result.output
+    assert "Nothing to remove." not in result.output
 
 
 def test_image_prune_prints_nothing_to_remove(
