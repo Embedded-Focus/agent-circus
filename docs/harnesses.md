@@ -237,5 +237,11 @@ printf '{"myagent": "%s", "myagent-acp": "%s"}\n' \
 ```
 
 Add the definition folder files (`package.json`, `package-lock.json`)
-for the two npm packages, then run `agent-circus up`. Add the harness
-to `[harnesses] enabled` if you turned the default selection off.
+for the two npm packages, list `myagent` under `[harnesses] enabled`
+(the default selection covers only the four built-ins), then run
+`agent-circus up`:
+
+``` toml
+[harnesses]
+enabled = ["pi", "opencode", "claude-code", "codex", "myagent"]
+```

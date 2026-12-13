@@ -143,8 +143,10 @@ myagent = "node_modules/.bin/myagent"
 command = ["myagent", "--version"]
 ```
 
-Create the folder with `agent-circus harness new myagent --project` and
-add the `package.json` and `package-lock.json` of the npm package.
+Create the folder with `agent-circus harness new myagent --project`,
+add the `package.json` and `package-lock.json` of the npm package, and
+list `myagent` under `[harnesses] enabled` (see
+[Harnesses](docs/harnesses.md#a-minimal-user-harness)).
 
 ### Staying on 2.x
 
