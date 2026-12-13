@@ -11,7 +11,7 @@
 FROM docker.io/library/node:26-slim@sha256:d1bc497dd8ceb2b022365a924f667bca16d1cfe64079911ede70f426a8346818
 
 # uv, pinned to the 0.13.6 multi-arch image digest
-COPY --from=ghcr.io/astral-sh/uv:0.13.13@sha256:b22461f453ec935bce4a4c3f81f6a0b108868936a28d19ba268187a561bb27af \
+COPY --from=ghcr.io/astral-sh/uv:0.13.15@sha256:9e1afff0fa28872489c48436636abdb8b81f1a7cb4ad2052e73cb28b834f0027 \
     /uv /uvx /usr/local/bin/
 
 # Docker runtime (dockerd + docker CLI + docker-init/docker-proxy +
@@ -20,9 +20,9 @@ COPY --from=ghcr.io/astral-sh/uv:0.13.13@sha256:b22461f453ec935bce4a4c3f81f6a0b1
 # dockerd 27.x embeds containerd, so the containerd binary itself is not
 # needed (upstream excludes it from dind too). The dind helper script and the
 # alpine-oriented entrypoint are removed again right below.
-COPY --from=docker.io/library/docker:29.10.1-dind@sha256:637dfe00c0d4978768f4037864ecf8cb35f7a7ca6125f588fda21846f324141f \
+COPY --from=docker.io/library/docker:29.10.2-dind@sha256:ea4198646b458d9ba65d6d44df09d10552b16f0daf72d19444efbaa0f1c5728e \
     /usr/local/bin/ /usr/local/bin/
-COPY --from=docker.io/library/docker:29.10.1-dind@sha256:637dfe00c0d4978768f4037864ecf8cb35f7a7ca6125f588fda21846f324141f \
+COPY --from=docker.io/library/docker:29.10.2-dind@sha256:ea4198646b458d9ba65d6d44df09d10552b16f0daf72d19444efbaa0f1c5728e \
     /usr/local/libexec/docker/cli-plugins/ /usr/local/libexec/docker/cli-plugins/
 
 # Runtime dependencies for dockerd (mirrors the upstream dind image's dep

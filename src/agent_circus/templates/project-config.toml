@@ -7,6 +7,10 @@
 # Host variables to pass into the sandbox. Secrets stay on the host.
 # env_passthrough = ["ANTHROPIC_API_KEY", "OPENAI_API_KEY"]
 
+# Hide these workspace files from agents in the sandbox. Each entry is a
+# path relative to this project, and the file must already exist.
+__SHADOW__
+
 [project]
 # The fixed name keeps the same sandbox if you rename the directory.
 name = "__PROJECT_NAME__"

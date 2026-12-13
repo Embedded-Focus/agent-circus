@@ -21,9 +21,9 @@ agent-circus init
 agent-circus applies its own `[msb]` table, plus the top-level tables
 `[project]`, `[image]`, `[agent]`, `[tracing]`, `[skills]`,
 `[[daemons]]`, `[hooks]`, `[env]`, `logging`, `env_passthrough`,
-`additional_dirs`, `git`, `ssh`, `hosts`, and `port_forwards`. Known 1.x
-keys log a warning; any other unknown key stops the command with an
-error.
+`additional_dirs`, `git`, `ssh`, `hosts`, `port_forwards`, and
+`shadow`. Known 1.x keys log a warning; any other unknown key stops the
+command with an error.
 
 agent-circus logs to stderr. Set the level and an optional log file either on
 the command line or in the config; the command line wins.
@@ -118,6 +118,9 @@ memory = "4G"
 mode = "public,private"                # default; unrestricted network access
 # trust_host_cas = false              # trust the host's CAs; see
                                        # "CA Certificates"
+
+# shadow = [".env", ".env.local"]      # hide these project files in the
+                                       # sandbox; see "Shadowed Files"
 
 [skills]                            # user config only
 # store = "~/.local/share/agent-circus/system-skills"  # system skill store;
@@ -284,6 +287,43 @@ For values that are not secret and do not change, use `[env]` instead.
 Daemons are different: s6 starts them in the guest, not `agent-circus exec`,
 so their variables must be stored in the guest. See
 [Daemon Secrets](networking.md#daemon-secrets).
+
+## Shadowed Files
+
+The `shadow` key hides project files from agents in the sandbox. Each
+entry is a path relative to the project root, and the file must already
+exist below the project root on the host. In the sandbox, the guest
+reads an empty file at the same path and cannot write to it. The file
+on the host keeps its content.
+
+``` toml
+shadow = [".env", ".env.local"]
+```
+
+agent-circus covers the same host file at every mount that exposes it:
+the project root at `/workspace`, the git worktree mirror, a custom
+mount of a workspace subdirectory, and an `[[additional_dirs]]`
+directory that contains the file. agent-circus rejects a path that is
+absolute, leaves the project root (`..`), contains a symbolic link, or
+names anything but a regular file. `agent-circus init --shadow .env`
+writes the same list into a new project configuration; pass the option
+once per file.
+
+The mask protects against ordinary reads in the guest. An agent that
+can change mounts in the guest, or that reads a copy or a hard link of
+the file, can still get the original bytes. Keep real secrets out of
+the workspace when that matters; `env_passthrough` passes them per
+command.
+
+Mounts are fixed when the sandbox is created. After you change the
+`shadow` list, remove and re-create the sandbox
+(`agent-circus rm -f && agent-circus up`). The commands that start or
+enter a sandbox (`up`, `exec`, `start`, `daemon start`,
+`daemon restart`, and a `proxy --shell` session) stop with an error
+when the sandbox is missing a mask that the configuration asks for, or
+when the sandbox still carries a mount that exposes a masked file
+without its mask. `agent-circus doctor` reports the difference in the
+`sandbox.shadow` check.
 
 ## Python Virtual Environments (uv)
 

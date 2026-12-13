@@ -46,6 +46,7 @@ from .config import (
     exposed_routes,
     load_config,
     resolve_proxy_port,
+    resolve_shadow_masks,
 )
 from .daemons import build_status_script, parse_status_output
 from .drift import (
@@ -54,6 +55,7 @@ from .drift import (
     missing_agent_config_mounts,
     missing_agent_skill_mounts,
     port_forwards_match,
+    shadow_mask_problems,
     worktree_mirror_mount_missing,
 )
 from .exceptions import (
@@ -75,6 +77,7 @@ from .gitworktree import (
 )
 from .harness import (
     SelectedHarnesses,
+    collect_sandbox_mounts,
     resolve_agent_config_mounts,
     resolve_agent_skill_mounts,
     select_harnesses,
@@ -106,6 +109,7 @@ from .sandbox import (
     build_list_args,
     parse_inspect_bind_mounts,
     parse_inspect_disk_config,
+    parse_inspect_mask_mounts,
     parse_inspect_ports_ordered,
     parse_sandbox_list_output,
     router_forward,
@@ -855,6 +859,7 @@ CHECK_ORDER: tuple[str, ...] = (
     "sandbox.ports",
     "sandbox.disks",
     "sandbox.mounts",
+    "sandbox.shadow",
     "sandbox.host_cas",
     "sandbox.exec",
     "sandbox.init",
@@ -1092,6 +1097,13 @@ def _collect_sandbox_results(context: DoctorContext) -> list[DoctorResult]:
             context.workspace,
             context.inspect_output,
             context.harnesses,
+        ),
+        check_sandbox_shadow(
+            context.config,
+            context.workspace,
+            context.inspect_output,
+            context.harnesses,
+            running=running,
         ),
         check_sandbox_host_cas(invoker, context.config, name, running=running),
         check_sandbox_exec(invoker, name, running=running),
@@ -1481,6 +1493,7 @@ _SANDBOX_CHECK_IDS: tuple[str, ...] = (
     "sandbox.ports",
     "sandbox.disks",
     "sandbox.mounts",
+    "sandbox.shadow",
     "sandbox.host_cas",
     "sandbox.exec",
     "sandbox.init",
@@ -1754,6 +1767,115 @@ def check_sandbox_mounts(
         detail="\n".join(missing)
         + "\nMounts are fixed at sandbox creation, so the sandbox starts "
         "without them until it is re-created.",
+        remedy="Remove and re-create it to apply: agent-circus rm -f && "
+        "agent-circus up",
+    )
+
+
+def check_sandbox_shadow(
+    config: AgentCircusConfig,
+    workspace: Path,
+    inspect_output: str | None,
+    harnesses: SelectedHarnesses | None,
+    *,
+    running: bool,
+) -> DoctorResult:
+    """Compare the sandbox's shadow masks with the shadow configuration.
+
+    Uses the same comparison as the launch path (see
+    :func:`agent_circus.drift.shadow_mask_problems`), against the live
+    ``active_config`` mounts when the sandbox is running and the saved
+    ``config`` mounts when it is stopped. Doctor only warns: the
+    ``up``/``exec``/``start`` commands stop when a requested mask is
+    missing, so doctor mainly explains an existing sandbox's state and
+    names the repair.
+
+    :param config: Resolved agent-circus configuration.
+    :param workspace: Workspace directory.
+    :param inspect_output: Raw ``msb inspect`` output, or ``None`` when
+        the inspect failed.
+    :param harnesses: The selected harnesses, whose mounts join the
+        share list the masks are validated against; ``None`` skips the
+        harness mount comparisons.
+    :param running: Whether the sandbox is running.
+    :returns: The ``sandbox.shadow`` result.
+    """
+    if inspect_output is None:
+        return skip_result(
+            "sandbox.shadow", "Skipped: the sandbox configuration is unreadable."
+        )
+    try:
+        # create=False: doctor must not create the system skill store or
+        # any other state; it only compares an existing sandbox with the
+        # configuration. The fresh-sandbox path keeps create=True, so its
+        # validation list matches what it boots.
+        masks = resolve_shadow_masks(
+            config,
+            workspace,
+            shares=collect_sandbox_mounts(config, workspace, harnesses, create=False),
+        )
+    except ConfigurationError as e:
+        return DoctorResult(
+            "sandbox.shadow",
+            DoctorStatus.FAIL,
+            "The shadow configuration cannot be applied.",
+            detail=str(e),
+        )
+    try:
+        mounts = parse_inspect_mask_mounts(inspect_output, active=running)
+    except (MsbCommandError, ConfigurationError) as e:
+        # An unreadable or state-mismatched inspect document is a
+        # verification gap, not a finding: the launch path applies the
+        # same policy (it only stops when masking is requested).
+        return DoctorResult(
+            "sandbox.shadow",
+            DoctorStatus.SKIP,
+            "Skipped: the sandbox mounts are unreadable.",
+            detail=safe_error_detail(e),
+        )
+    try:
+        missing, stale = shadow_mask_problems(config, workspace, masks, mounts)
+    except ConfigurationError as e:
+        # Only the source-exposure conflict raises here; that is a real
+        # finding, so it fails the check.
+        return DoctorResult(
+            "sandbox.shadow",
+            DoctorStatus.FAIL,
+            "The sandbox shadow masks cannot be verified.",
+            detail=safe_error_detail(e),
+            remedy=(
+                "Remove that mount from the configuration and re-create the "
+                "sandbox: agent-circus rm -f && agent-circus up"
+            ),
+        )
+    if not missing and not stale:
+        if not config.shadow:
+            return DoctorResult(
+                "sandbox.shadow",
+                DoctorStatus.PASS,
+                "No shadow entries are configured.",
+            )
+        return DoctorResult(
+            "sandbox.shadow",
+            DoctorStatus.PASS,
+            "The sandbox shadows the configured files.",
+        )
+    problems: list[str] = []
+    if missing:
+        problems.append(
+            "Missing masks (the file is readable in the sandbox): " + ", ".join(missing)
+        )
+    if stale:
+        problems.append(
+            "Stale masks (the configuration no longer lists them): " + ", ".join(stale)
+        )
+    return DoctorResult(
+        "sandbox.shadow",
+        DoctorStatus.WARN,
+        "The sandbox shadow masks do not match the configuration.",
+        detail="\n".join(problems)
+        + "\nMounts are fixed at sandbox creation, so changed shadow "
+        "entries apply only to a re-created sandbox.",
         remedy="Remove and re-create it to apply: agent-circus rm -f && "
         "agent-circus up",
     )
