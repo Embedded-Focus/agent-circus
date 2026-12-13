@@ -5,10 +5,12 @@ on:
     branches:
       - develop
       - main
+      - "v[0-9]*"
   pull_request:
     branches:
       - develop
       - main
+      - "v[0-9]*"
   workflow_dispatch:
 
 permissions:
