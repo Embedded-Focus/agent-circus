@@ -7,7 +7,24 @@ import json
 import pytest
 
 from agent_circus.exceptions import ConfigurationError
-from agent_circus.images import ImageEntry, parse_image_entries, parse_image_list_output
+from agent_circus.images import (
+    LEGACY_IMAGE_TAG,
+    ImageEntry,
+    is_legacy_agent_image,
+    parse_image_entries,
+    parse_image_list_output,
+)
+
+
+def test_is_legacy_agent_image_still_recognizes_2x_tags() -> None:
+    """The 2.0.0 tag and derived 2.x agent tags stay recognized, so
+    ``image prune --legacy`` can remove them."""
+    assert is_legacy_agent_image("docker.io/library/msb-agents:26")
+    assert is_legacy_agent_image("docker.io/library/msb-agents:26-0123456789ab")
+    assert not is_legacy_agent_image("localhost/agent-circus:0123456789ab")
+    assert not is_legacy_agent_image("node:26")
+    assert not is_legacy_agent_image("docker.io/library/msb-agents:27-0123456789ab")
+    assert LEGACY_IMAGE_TAG == "docker.io/library/msb-agents:26"
 
 
 def test_parse_image_entries_reads_sizes_and_skips_bad_entries() -> None:

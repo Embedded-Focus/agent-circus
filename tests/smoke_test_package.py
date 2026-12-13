@@ -8,7 +8,6 @@ from agent_circus import __version__
 
 #: Files below ``agent_circus/templates`` that the CLI reads at run time.
 BUNDLED_TEMPLATES = (
-    "Dockerfile.msb-agents",
     "circus_router.py",
     "git-wrapper.sh",
     "project-config.toml",

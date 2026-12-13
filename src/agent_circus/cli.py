@@ -186,7 +186,6 @@ from .hosts import (
 from .images import (
     build_image_list_args,
     build_image_remove_args,
-    build_load_args,
     parse_image_entries,
     parse_image_list_output,
 )
@@ -1149,30 +1148,6 @@ def _fail_on_missing_kvm_access() -> None:
         raise typer.Exit(code=1)
 
 
-def _run_host(args: list[str]) -> None:
-    """Run a host command (e.g. podman) inheriting stdout/stderr.
-
-    :param args: Full argv of the host command.
-    :raises typer.Exit: If the command exits non-zero.
-    """
-    logger.debug("Running host command: %s", " ".join(args))
-    try:
-        result = subprocess.run(args, check=False)
-    except FileNotFoundError as e:
-        typer.echo(
-            f"Error: {args[0]!r} not found on PATH; install it or pick a "
-            "different --engine.",
-            err=True,
-        )
-        raise typer.Exit(code=1) from e
-    if result.returncode != 0:
-        typer.echo(
-            f"Error: {' '.join(args[:2])} failed with exit code {result.returncode}",
-            err=True,
-        )
-        raise typer.Exit(code=1)
-
-
 @app.command()
 def build(
     workspace: Annotated[
@@ -1755,40 +1730,6 @@ def _remove_outdated_composite_images(
             )
 
 
-@app.command(name="import")
-def import_(
-    tar: Annotated[
-        Path,
-        typer.Argument(
-            help="Docker-archive tar to import (e.g. from 'podman save').",
-            exists=True,
-            dir_okay=False,
-            resolve_path=True,
-        ),
-    ],
-    workspace: Annotated[
-        Path,
-        typer.Option(
-            "--workspace",
-            "-w",
-            help="Workspace directory path.",
-            exists=True,
-            file_okay=False,
-            resolve_path=True,
-        ),
-    ] = Path("."),
-) -> None:
-    """Import an existing docker-archive tar into the msb image cache."""
-    _config, invoker = _resolve_invoker(workspace)
-    typer.echo(f"Importing {tar} into the msb image cache...")
-    try:
-        invoker.run(build_load_args(str(tar)), capture_output=False)
-    except AgentCircusError as e:
-        typer.echo(f"Error: {e}", err=True)
-        raise typer.Exit(code=1) from e
-    typer.echo(f"✓ Imported {tar}")
-
-
 @app.command(
     name="skills",
     context_settings={"allow_extra_args": True, "ignore_unknown_options": True},
@@ -2138,15 +2079,6 @@ def up(
             resolve_path=True,
         ),
     ] = Path("."),
-    build: Annotated[
-        bool,
-        typer.Option(
-            "--build",
-            "-b",
-            help="(Deprecated; has no effect.) up prepares the image itself.",
-            hidden=True,
-        ),
-    ] = False,
     pull: Annotated[
         str | None,
         typer.Option(
@@ -2185,8 +2117,6 @@ def up(
     starting.
     """
     config, invoker = _resolve_invoker(workspace)
-    if build:
-        logger.warning("up --build is no longer needed; up prepares the image itself.")
     # The linked-worktree guard is a pure host check and stays first;
     # then ownership is resolved and verified before the boot below: a
     # conflict must stop before anything is prepared.
@@ -2861,17 +2791,6 @@ def _ensure_agent_config_copies(
                 name,
                 e,
             )
-
-
-def _system_skill_mounts(
-    config: AgentCircusConfig, *, create: bool
-) -> list[tuple[str, str]]:
-    """Return the read-only system skill mounts for a sandbox.
-
-    Thin wrapper kept for existing callers and tests; the logic lives in
-    :func:`agent_circus.system_skills.resolve_system_skill_mounts`.
-    """
-    return resolve_system_skill_mounts(config, create=create)
 
 
 def _warn_on_agent_config_mount_drift(

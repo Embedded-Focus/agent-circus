@@ -28,7 +28,6 @@ from agent_circus.gitconfig import (
     GIT_GUEST_SIGNING_KEY,
 )
 from agent_circus.gitworktree import GIT_WRAPPER_GUEST_PATH
-from agent_circus.images import bundled_dockerfile_path, derive_image_tag
 from agent_circus.msb import KvmProblem
 from agent_circus.ssh_agent import agent_link_path
 from agent_circus.volumes import format_capacity
@@ -292,14 +291,21 @@ def test_up_warns_when_sandbox_uses_another_image(tmp_path, fake_msb, monkeypatc
     assert "agent-circus rm -f && agent-circus up." in warnings
 
 
-def test_up_does_not_warn_when_sandbox_uses_current_image(tmp_path, fake_msb):
+def test_up_does_not_warn_when_sandbox_uses_current_image(
+    tmp_path, fake_msb, monkeypatch
+):
     name = sandbox_name_for_workspace(tmp_path)
+    monkeypatch.setattr(
+        cli_module,
+        "current_composite_tag",
+        lambda *a, **k: "localhost/agent-circus:222222222222",
+    )
     fake_msb["list_output"] = json.dumps(
         [
             {
                 "name": name,
                 "status": "Running",
-                "image": derive_image_tag(bundled_dockerfile_path()),
+                "image": "localhost/agent-circus:222222222222",
             }
         ]
     )

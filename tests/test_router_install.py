@@ -17,8 +17,8 @@ from agent_circus.router import (
     router_script_source,
 )
 
-TEMPLATE_DIR = (
-    Path(__file__).resolve().parent.parent / "src" / "agent_circus" / "templates"
+BASE_DOCKERFILE = (
+    Path(__file__).resolve().parent.parent / "images" / "base" / "Dockerfile"
 )
 
 
@@ -79,7 +79,7 @@ def test_install_script_routes_json_matches_expected_content():
 def test_image_puts_python3_on_the_default_path():
     """The router probe runs in a plain msb exec shell, which does not
     carry the image ENV: python3 must be reachable without it."""
-    dockerfile = (TEMPLATE_DIR / "Dockerfile.msb-agents").read_text()
+    dockerfile = BASE_DOCKERFILE.read_text()
     # uv installs under /opt/uv-python/cpython-<ver>-<arch>-gnu/ and keeps a
     # stable cpython-3.14-<arch>-gnu symlink; it never creates
     # /opt/uv-python/bin, so the symlink must target the real bin dir.

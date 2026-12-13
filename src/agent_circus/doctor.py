@@ -1625,7 +1625,7 @@ def check_sandbox_image(
         DoctorStatus.WARN,
         f"Sandbox {name} uses image {actual}, not the current image {expected_tag}.",
         remedy="To use the new image, re-create the sandbox: agent-circus "
-        "rm -f && agent-circus up --build. This deletes the files inside "
+        "rm -f && agent-circus up. This deletes the files inside "
         "the sandbox.",
     )
 

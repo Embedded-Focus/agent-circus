@@ -644,7 +644,7 @@ def test_sandbox_image_warns_for_other_image():
         "not the current image img:2."
     )
     assert result.remedy is not None
-    assert "agent-circus rm -f && agent-circus up --build" in result.remedy
+    assert "agent-circus rm -f && agent-circus up." in result.remedy
 
 
 def test_sandbox_image_skips_without_reported_image():

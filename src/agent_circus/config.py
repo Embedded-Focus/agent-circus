@@ -101,13 +101,6 @@ MSB_MOVED_KEYS: dict[str, str] = {
     "env": "[env]",
 }
 
-#: Repository of the agent sandbox image. The default tag appends a
-#: short Dockerfile hash, so a changed Dockerfile changes the tag.
-DEFAULT_IMAGE_REPOSITORY = "docker.io/library/msb-agents"
-#: Prefix of the derived tag part. ``26`` is the Node.js major version of
-#: the base image (``node:26-slim``).
-DEFAULT_IMAGE_TAG_PREFIX = "26"
-
 #: Default reference of the base image that harness layers are installed
 #: on and added to.
 DEFAULT_BASE_IMAGE = "ghcr.io/embedded-focus/agent-circus-base:1"
@@ -117,10 +110,6 @@ DEFAULT_BASE_IMAGE = "ghcr.io/embedded-focus/agent-circus-base:1"
 PULL_POLICIES = ("missing", "always", "never")
 #: Default of ``[image] pull``: pull only when no usable base is stored.
 DEFAULT_PULL_POLICY = "missing"
-#: Fixed tag of agent-circus 2.0.0. Sandboxes created by that release use
-#: this tag; agent-circus treats it as an outdated agent image after a
-#: build with a derived tag.
-LEGACY_IMAGE_TAG = "docker.io/library/msb-agents:26"
 DEFAULT_MEMORY = "4G"
 DEFAULT_INIT = "auto"
 """Default ``--init`` value: msb detects s6-overlay's ``/init``."""
