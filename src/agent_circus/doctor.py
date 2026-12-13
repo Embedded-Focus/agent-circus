@@ -40,6 +40,7 @@ from .config import (
     AGENT_CONFIG_DIR_MOUNTS,
     INIT_NONE,
     AgentCircusConfig,
+    collect_sandbox_mounts,
     docker_enabled,
     effective_mounts,
     exposed_routes,
@@ -1629,7 +1630,11 @@ def check_sandbox_shadow(
             "sandbox.shadow", "Skipped: the sandbox configuration is unreadable."
         )
     try:
-        masks = resolve_shadow_masks(config, workspace)
+        masks = resolve_shadow_masks(
+            config,
+            workspace,
+            shares=collect_sandbox_mounts(config, workspace, create=True),
+        )
     except ConfigurationError as e:
         return DoctorResult(
             "sandbox.shadow",

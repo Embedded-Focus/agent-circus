@@ -42,6 +42,7 @@ from .config import (
     DaemonConfig,
     HookConfig,
     PortForward,
+    collect_sandbox_mounts,
     docker_enabled,
     docker_volume_name_for_sandbox,
     docker_volume_name_for_workspace,
@@ -3511,12 +3512,15 @@ def _ensure_sandbox_running(
     except ConfigurationError as e:
         image_tag_error = e
     try:
-        effective_mounts(config, workspace)
+        # Built once and used for both the mask validation and the boot
+        # argv, so the validation sees exactly the shares the sandbox
+        # will get, including the harness config and skill mounts.
+        sandbox_mounts = collect_sandbox_mounts(config, workspace, create=True)
     except ConfigurationError as e:
         typer.echo(f"Error: {e}", err=True)
         raise typer.Exit(code=1) from e
     try:
-        shadow_masks = resolve_shadow_masks(config, workspace)
+        shadow_masks = resolve_shadow_masks(config, workspace, shares=sandbox_mounts)
     except ConfigurationError as e:
         typer.echo(f"Error: {e}", err=True)
         raise typer.Exit(code=1) from e
@@ -3656,12 +3660,7 @@ def _ensure_sandbox_running(
                     image=image_tag,
                     memory=config.sandbox.memory,
                     cpus=config.sandbox.cpus,
-                    mounts=(
-                        effective_mounts(config, workspace)
-                        + resolve_agent_config_mounts()
-                        + resolve_agent_skill_mounts()
-                        + _system_skill_mounts(config, create=True)
-                    ),
+                    mounts=sandbox_mounts,
                     file_mounts=[(host, f"{guest}:ro") for host, guest in shadow_masks],
                     net=config.network.mode,
                     port_forwards=boot_port_forwards(config),
@@ -4124,7 +4123,11 @@ def start(
     _warn_on_broken_skill_links(config, workspace)
     _prepare_sandbox_worktrees(config, workspace)
     try:
-        shadow_masks = resolve_shadow_masks(config, workspace)
+        shadow_masks = resolve_shadow_masks(
+            config,
+            workspace,
+            shares=collect_sandbox_mounts(config, workspace, create=True),
+        )
     except ConfigurationError as e:
         typer.echo(f"Error: {e}", err=True)
         raise typer.Exit(code=1) from e

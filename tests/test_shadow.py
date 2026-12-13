@@ -192,6 +192,44 @@ def test_resolve_shadow_masks_rejects_source_inside_share(
         resolve_shadow_masks(config, tmp_path)
 
 
+def test_resolve_shadow_masks_sees_harness_config_mounts(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The mask source must stay outside the automatic mounts too."""
+    (tmp_path / ".env").write_text("SECRET=1", encoding="utf-8")
+    import agent_circus.config as config_module
+
+    # XDG_STATE_HOME under ~/.codex: the launch path shares that
+    # directory with the guest, so the source would be exposed.
+    home = tmp_path / "home"
+    state = home / ".codex" / "state"
+    monkeypatch.setenv("XDG_STATE_HOME", str(state))
+    monkeypatch.setattr(
+        config_module,
+        "resolve_agent_config_mounts",
+        lambda **_kwargs: [(str(home / ".codex"), "/root/.codex")],
+    )
+    config = parse_config(shadow_config())
+    with pytest.raises(ConfigurationError, match="inside the mounted share"):
+        resolve_shadow_masks(
+            config,
+            tmp_path,
+            shares=config_module.collect_sandbox_mounts(config, tmp_path, create=False),
+        )
+
+
+def test_collect_sandbox_mounts_combines_all_shares(tmp_path: Path) -> None:
+    import agent_circus.config as config_module
+
+    config = parse_config({"git": {"worktree_mirror": False}})
+    mounts = config_module.collect_sandbox_mounts(config, tmp_path, create=False)
+    assert (str(tmp_path), "/workspace") in mounts
+    # The harness and skill resolvers contribute nothing in the test
+    # environment; every entry must still be a (host, guest-spec) pair.
+    assert all(len(pair) == 2 for pair in mounts)
+
+
 def test_resolve_shadow_masks_empty_list_adds_no_masks(tmp_path: Path) -> None:
     config = parse_config({"git": {"worktree_mirror": False}})
     assert resolve_shadow_masks(config, tmp_path) == []
@@ -320,15 +358,43 @@ def test_parse_inspect_mask_mounts_prefers_active_document() -> None:
     assert active == [("/src", "/tgt", True)]
 
 
-def test_parse_inspect_mask_mounts_falls_back_when_active_missing() -> None:
-    mounts = parse_inspect_mask_mounts(INSPECT_SAVED % ("/src", "/tgt"))
-    assert mounts == [("/ws", "/workspace", False), ("/src", "/tgt", True)]
+def test_parse_inspect_mask_mounts_requires_config_for_stopped() -> None:
+    """A stopped sandbox must be judged by its saved mounts, not live ones."""
+    active_only = (
+        '{"active_config": {"mounts": ['
+        '{"type": "Bind", "host": "/src", "guest": "/tgt", '
+        '"options": {"readonly": true}}]}}'
+    )
+    with pytest.raises(ConfigurationError, match="no 'config' object for a stopped"):
+        parse_inspect_mask_mounts(active_only)
 
 
 def test_parse_inspect_mask_mounts_requires_active_for_running() -> None:
     """A running sandbox must be judged by its live mounts, not saved ones."""
-    with pytest.raises(ConfigurationError, match="no 'active_config'"):
+    with pytest.raises(ConfigurationError, match="no 'active_config' object for a"):
         parse_inspect_mask_mounts(INSPECT_SAVED % ("/src", "/tgt"), active=True)
+
+
+def test_verify_shadow_masks_rejects_active_only_output_for_stopped(
+    tmp_path: Path,
+) -> None:
+    """The pre-start check must read the mounts the next boot will use."""
+    (tmp_path / ".env").write_text("SECRET=1", encoding="utf-8")
+    active_only = (
+        '{"active_config": {"mounts": ['
+        '{"type": "Bind", "host": "/ws", "guest": "/workspace"}, '
+        '{"type": "Bind", "host": "SOURCE_PLACEHOLDER", '
+        '"guest": "/workspace/.env", "options": {"readonly": true}}]}}'
+    ).replace("SOURCE_PLACEHOLDER", SOURCE)
+    invoker = cast(MsbInvoker, FakeInspectInvoker(active_only))
+    with pytest.raises(ConfigurationError, match="cannot verify the shadow masks"):
+        _verify_shadow_masks(
+            invoker,
+            parse_config(shadow_config()),
+            "agents-x",
+            tmp_path,
+            running=False,
+        )
 
 
 def test_parse_inspect_mask_mounts_requires_boolean_true_readonly() -> None:

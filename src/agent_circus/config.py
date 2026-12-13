@@ -24,7 +24,11 @@ from pathlib import Path, PurePosixPath
 from typing import Any
 
 from .exceptions import ConfigurationError
-from .system_skills import agent_circus_state_dir, expand_store_path
+from .system_skills import (
+    agent_circus_state_dir,
+    expand_store_path,
+    resolve_system_skill_mounts,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -1182,8 +1186,39 @@ def _reject_source_inside_shares(
             )
 
 
+def collect_sandbox_mounts(
+    config: AgentCircusConfig, workspace: Path, *, create: bool
+) -> list[tuple[str, str]]:
+    """Combine every share a sandbox gets into one mount list.
+
+    This is the authoritative list of what a sandbox exposes: the
+    configured workspace and directory shares (see
+    :func:`effective_mounts`), the agent harness config directories, the
+    user skill directories, and the system skill store. The launch path
+    sends it to ``msb run`` verbatim, and the shadow-mask validation
+    resolves masks against it, so a mask source inside *any* share is
+    rejected before a sandbox boots, not after.
+
+    :param config: Resolved agent-circus configuration.
+    :param workspace: Workspace directory (absolute host path).
+    :param create: Create the system skill store when missing (sandbox
+        creation); with ``False`` an absent store contributes no mount.
+    :returns: ``(host path, guest spec)`` pairs; a guest spec may carry
+        options such as ``:ro``.
+    :raises ConfigurationError: If the configured mounts collide.
+    """
+    return (
+        effective_mounts(config, workspace)
+        + resolve_agent_config_mounts()
+        + resolve_agent_skill_mounts()
+        + resolve_system_skill_mounts(config, create=create)
+    )
+
+
 def resolve_shadow_masks(
-    config: AgentCircusConfig, workspace: Path
+    config: AgentCircusConfig,
+    workspace: Path,
+    shares: Sequence[tuple[str, str]] | None = None,
 ) -> list[tuple[str, str]]:
     """Resolve configured shadow paths to file masks over every share.
 
@@ -1203,6 +1238,11 @@ def resolve_shadow_masks(
 
     :param config: Resolved agent-circus configuration.
     :param workspace: Workspace directory (absolute host path).
+    :param shares: Full mount list of the sandbox as ``(host path,
+        guest spec)`` pairs. Callers pass
+        :func:`collect_sandbox_mounts` so the source-containment check
+        also sees the harness config and skill mounts the launch path
+        adds; ``None`` uses only the configured shares.
     :returns: ``(source file path, guest target path)`` pairs, one per
         covered guest path, in entry then share order.
     :raises ConfigurationError: If a shadow path does not resolve to an
@@ -1213,12 +1253,11 @@ def resolve_shadow_masks(
     if not config.shadow:
         return []
     source = str(shadow_source_file())
-    shares = [
-        (host, guest.split(":", 1)[0])
-        for host, guest in effective_mounts(config, workspace)
-    ]
-    _reject_source_inside_shares(Path(source), shares)
-    guest_dirs = {guest for _host, guest in shares}
+    if shares is None:
+        shares = effective_mounts(config, workspace)
+    share_pairs = [(host, guest.split(":", 1)[0]) for host, guest in shares]
+    _reject_source_inside_shares(Path(source), share_pairs)
+    guest_dirs = {guest for _host, guest in share_pairs}
     masks: list[tuple[str, str]] = []
     seen_targets: set[str] = set()
     for rel in config.shadow:
@@ -1235,7 +1274,7 @@ def resolve_shadow_masks(
                 "project root. Create the file on the host, or remove the "
                 "entry from the shadow configuration."
             )
-        for target in mask_guest_targets(host_file, shares):
+        for target in mask_guest_targets(host_file, share_pairs):
             if target in guest_dirs:
                 raise ConfigurationError(
                     f"shadow entry {rel!r} would mask {target!r}, which is "
