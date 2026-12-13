@@ -38,10 +38,12 @@ from agent_circus.config import (
     HarnessesConfig,
     HookConfig,
     _parse_hook_table,
+    effective_mounts,
     get_user_config_path,
 )
 from agent_circus.exceptions import ConfigurationError, HarnessError, OciError
 from agent_circus.oci.state import ImageApiVersion, image_api_supported, parse_image_api
+from agent_circus.system_skills import resolve_system_skill_mounts
 
 logger = logging.getLogger(__name__)
 
@@ -957,6 +959,42 @@ def resolve_agent_skill_mounts(
             continue
         mounts.append((str(host_dir), f"{mapping.guest}:ro"))
     return mounts
+
+
+def collect_sandbox_mounts(
+    config: AgentCircusConfig,
+    workspace: Path,
+    harnesses: SelectedHarnesses | None,
+    *,
+    create: bool,
+) -> list[tuple[str, str]]:
+    """Combine every share a sandbox gets into one mount list.
+
+    This is the authoritative list of what a sandbox exposes: the
+    configured workspace and directory shares (see
+    :func:`agent_circus.config.effective_mounts`), the harness config
+    directory and user skill mounts of the selection, and the system
+    skill store. The launch path sends it to ``msb run`` verbatim, and
+    the shadow-mask validation resolves masks against it, so a mask
+    source inside *any* share is rejected before a sandbox boots, not
+    after.
+
+    :param config: Resolved agent-circus configuration.
+    :param workspace: Workspace directory (absolute host path).
+    :param harnesses: The selected harnesses; their config directory and
+        user skill mounts join the list. ``None`` (a failed selection)
+        contributes no harness mounts.
+    :param create: Create the system skill store when missing (sandbox
+        creation); with ``False`` an absent store contributes no mount.
+    :returns: ``(host path, guest spec)`` pairs; a guest spec may carry
+        options such as ``:ro``.
+    :raises ConfigurationError: If the configured mounts collide.
+    """
+    mounts = effective_mounts(config, workspace)
+    if harnesses is not None:
+        mounts += resolve_agent_config_mounts(harnesses)
+        mounts += resolve_agent_skill_mounts(harnesses)
+    return mounts + resolve_system_skill_mounts(config, create=create)
 
 
 def agent_config_file_copies(

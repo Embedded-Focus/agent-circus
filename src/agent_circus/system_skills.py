@@ -100,6 +100,27 @@ def expand_store_path(configured: str) -> Path:
     return path
 
 
+def agent_circus_state_dir(environ: Mapping[str, str] | None = None) -> Path:
+    """Return the agent-circus directory under the XDG state home.
+
+    ``$XDG_STATE_HOME/agent-circus``; if ``XDG_STATE_HOME`` is unset, empty
+    or relative (the XDG spec says to ignore relative values),
+    ``$HOME/.local/state/agent-circus``. Files here are private host state
+    outside every guest share.
+
+    :param environ: Environment mapping read for ``XDG_STATE_HOME`` and
+        ``HOME``; defaults to :data:`os.environ` so tests can pass a dict.
+    :returns: State directory path (not created).
+    """
+    env = os.environ if environ is None else environ
+    state_home = env.get("XDG_STATE_HOME")
+    if state_home and Path(state_home).is_absolute():
+        base = Path(state_home)
+    else:
+        base = Path(env.get("HOME", str(Path.home()))) / ".local/state"
+    return base / "agent-circus"
+
+
 def installer_lock_path(environ: Mapping[str, str] | None = None) -> Path:
     """Return the host path of the skills installer lock file.
 
@@ -111,13 +132,7 @@ def installer_lock_path(environ: Mapping[str, str] | None = None) -> Path:
         ``HOME``; defaults to :data:`os.environ` so tests can pass a dict.
     :returns: Lock file path (not created).
     """
-    env = os.environ if environ is None else environ
-    state_home = env.get("XDG_STATE_HOME")
-    if state_home and Path(state_home).is_absolute():
-        base = Path(state_home)
-    else:
-        base = Path(env.get("HOME", str(Path.home()))) / ".local/state"
-    return base / "agent-circus" / "skills-installer.lock"
+    return agent_circus_state_dir(environ) / "skills-installer.lock"
 
 
 def store_skills_dir(store: Path) -> Path:

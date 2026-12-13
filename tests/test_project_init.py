@@ -103,3 +103,38 @@ def test_write_unusable_directory_name_raises(tmp_path) -> None:
     with pytest.raises(ConfigurationError, match=r"Pass --name, for example"):
         write_project_config(workspace, None, force=False)
     assert not (workspace / ".agent-circus").exists()
+
+
+def test_render_with_shadow_writes_list_and_no_placeholder() -> None:
+    from agent_circus.project_init import SHADOW_PLACEHOLDER
+
+    rendered = render_project_config("demo", shadow=(".env", ".env.local"))
+    assert SHADOW_PLACEHOLDER not in rendered
+    parsed = tomllib.loads(rendered)
+    assert parsed["shadow"] == [".env", ".env.local"]
+
+
+def test_render_without_shadow_writes_commented_sample() -> None:
+    rendered = render_project_config("demo")
+    assert '# shadow = [".env", ".env.local"]' in rendered
+    assert "shadow" not in tomllib.loads(rendered)
+
+
+def test_write_with_shadow_deduplicates_entries(tmp_path) -> None:
+    workspace = tmp_path / "demo"
+    workspace.mkdir()
+    _, name = write_project_config(
+        workspace, "demo", force=False, shadow=[".env", ".env", "./.env.local"]
+    )
+    assert name == "demo"
+    content = (workspace / ".agent-circus" / "config.toml").read_text(encoding="utf-8")
+    parsed = tomllib.loads(content)
+    assert parsed["shadow"] == [".env", ".env.local"]
+
+
+def test_write_with_invalid_shadow_leaves_workspace_unchanged(tmp_path) -> None:
+    workspace = tmp_path / "demo"
+    workspace.mkdir()
+    with pytest.raises(ConfigurationError):
+        write_project_config(workspace, "demo", force=False, shadow=["../out"])
+    assert not (workspace / ".agent-circus").exists()

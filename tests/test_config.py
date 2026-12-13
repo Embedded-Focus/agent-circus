@@ -712,7 +712,6 @@ def test_parse_config_1x_key_still_warns_only(caplog):
 @pytest.mark.parametrize(
     "key",
     [
-        "shadow",
         "mcp_servers",
         "data_stores",
         "ca_certs",

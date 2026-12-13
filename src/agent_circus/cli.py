@@ -64,6 +64,7 @@ from .config import (
     docker_volume_name_for_sandbox,
     docker_volume_name_for_workspace,
     effective_mounts,
+    ensure_shadow_source_file,
     exposed_routes,
     load_config,
     load_hook_script,
@@ -71,6 +72,7 @@ from .config import (
     resolve_agent_workdir,
     resolve_mounts,
     resolve_proxy_port,
+    resolve_shadow_masks,
 )
 from .daemons import (
     EXIT_SVSCAN_NOT_READY,
@@ -97,6 +99,7 @@ from .drift import (
     missing_agent_config_mounts,
     missing_agent_skill_mounts,
     port_forwards_match,
+    shadow_mask_problems,
     worktree_mirror_mount_missing,
 )
 from .envs import merged_env, parse_env_assignments, uv_project_environment
@@ -147,6 +150,7 @@ from .harness import (
     HarnessSource,
     SelectedHarnesses,
     agent_config_file_copies,
+    collect_sandbox_mounts,
     harness_locations,
     missing_harness_config_dir,
     resolve_agent_config_mounts,
@@ -255,6 +259,7 @@ from .sandbox import (
     build_volume_remove_args,
     parse_inspect_bind_mounts,
     parse_inspect_disk_config,
+    parse_inspect_mask_mounts,
     parse_inspect_ports,
     parse_inspect_ports_ordered,
     parse_sandbox_list_output,
@@ -442,10 +447,20 @@ def init(
             help="Replace an existing .agent-circus/config.toml.",
         ),
     ] = False,
+    shadow: Annotated[
+        list[str] | None,
+        typer.Option(
+            "--shadow",
+            help="Workspace-relative file to hide from agents in the sandbox "
+            "(repeatable). The file must already exist.",
+        ),
+    ] = None,
 ) -> None:
     """Write a starter .agent-circus/config.toml into the project."""
     try:
-        config_path, project_name = write_project_config(workspace, name, force)
+        config_path, project_name = write_project_config(
+            workspace, name, force, shadow=shadow
+        )
     except ConfigurationError as e:
         print(f"Error: {e}")
         raise typer.Exit(code=1) from e
@@ -2347,6 +2362,101 @@ def _warn_on_mount_drift(
         )
 
 
+def _verify_shadow_masks(
+    invoker: MsbInvoker,
+    config: AgentCircusConfig,
+    name: str,
+    workspace: Path,
+    *,
+    running: bool,
+) -> None:
+    """Raise when a sandbox does not cover the configured shadow masks.
+
+    Every entry point that reaches a sandbox (``up``, ``exec``,
+    ``start``, ``daemon start``, ``daemon restart``, and the proxy
+    shell) runs this check before it acts. A missing mask means the
+    sandbox cannot hide a file the configuration asks it to hide, and
+    mounts are fixed at sandbox creation, so the only repair is a
+    re-create; the caller fails instead of continuing with the secret
+    readable. A stale mask (the sandbox still covers a removed entry)
+    only warns, because it hides more than needed, not less. An
+    unreadable inspect output fails when masking is requested and is
+    skipped otherwise, mirroring :func:`_warn_on_mount_drift`.
+
+    A running sandbox is checked against its live ``active_config``
+    mounts; a stopped one against its saved ``config`` mounts (see
+    :func:`agent_circus.sandbox.parse_inspect_mask_mounts`).
+
+    :param invoker: Invoker bound to the resolved msb binary.
+    :param config: Resolved agent-circus configuration of *workspace*.
+    :param name: Sandbox name to inspect.
+    :param workspace: Workspace directory (absolute host path).
+    :param running: Whether the sandbox is running.
+    :raises ConfigurationError: If a requested mask is missing, the
+        shadow configuration cannot be resolved, the sandbox mounts
+        cannot be read while masking is requested, or a sandbox mount
+        would expose the shadow source file.
+    """
+    masks = resolve_shadow_masks(config, workspace)
+    if masks:
+        ensure_shadow_source_file()
+    try:
+        result = invoker.run(build_inspect_args(name))
+        mounts = parse_inspect_mask_mounts(result.stdout, active=running)
+    except (MsbCommandError, ConfigurationError) as e:
+        if config.shadow:
+            raise ConfigurationError(
+                f"cannot verify the shadow masks of sandbox {name}: {e}"
+            ) from e
+        logger.debug("Shadow mask check for %s failed: %s", name, e)
+        return
+    missing, stale = shadow_mask_problems(config, workspace, masks, mounts)
+    if missing:
+        raise ConfigurationError(
+            f"sandbox {name} does not shadow {', '.join(missing)}. Mounts are "
+            "fixed at sandbox creation, so the sandbox was created without "
+            "these masks. Remove and re-create it to apply: agent-circus "
+            "rm -f && agent-circus up."
+        )
+    if stale:
+        logger.warning(
+            "Sandbox %s still shadows %s, but the shadow configuration no "
+            "longer lists it. Mounts are fixed at sandbox creation; re-create "
+            "the sandbox to remove the stale mask (agent-circus rm -f && "
+            "agent-circus up).",
+            name,
+            ", ".join(stale),
+        )
+
+
+def _ensure_shadow_masks(
+    invoker: MsbInvoker,
+    config: AgentCircusConfig,
+    name: str,
+    workspace: Path,
+    *,
+    running: bool,
+) -> None:
+    """Stop the command when a requested shadow mask is missing.
+
+    CLI wrapper around :func:`_verify_shadow_masks`: prints the error and
+    exits instead of raising.
+
+    :param invoker: Invoker bound to the resolved msb binary.
+    :param config: Resolved agent-circus configuration of *workspace*.
+    :param name: Sandbox name to inspect.
+    :param workspace: Workspace directory (absolute host path).
+    :param running: Whether the sandbox is running.
+    :raises typer.Exit: If the sandbox does not cover the configured
+        shadow masks (see :func:`_verify_shadow_masks`).
+    """
+    try:
+        _verify_shadow_masks(invoker, config, name, workspace, running=running)
+    except ConfigurationError as e:
+        typer.echo(f"Error: {e}", err=True)
+        raise typer.Exit(code=1) from e
+
+
 def _warn_on_image_drift(sandbox: SandboxInfo, expected_tag: str) -> None:
     """Warn when a sandbox runs another image than the current one.
 
@@ -4009,6 +4119,11 @@ def _ensure_sandbox_running(
     # composition, so an unknown tag only skips the drift check.
     current = current_composite_tag(config, harnesses)
     try:
+        # Config-only validation, no host state is created. The full
+        # prospective mount list (with create=True) is built in the
+        # fresh-sandbox branch only: an existing sandbox must be judged
+        # against its own mounts, not against shares a new boot would
+        # add.
         effective_mounts(config, workspace)
     except ConfigurationError as e:
         typer.echo(f"Error: {e}", err=True)
@@ -4052,6 +4167,7 @@ def _ensure_sandbox_running(
         _warn_on_disk_drift(invoker, config, name)
         _warn_on_mount_drift(invoker, config, name, workspace)
         _warn_on_trust_host_cas_drift(invoker, config, name)
+        _ensure_shadow_masks(invoker, config, name, workspace, running=True)
         if current is None:
             logger.debug(
                 "The current composite image is unknown; skipping the image "
@@ -4081,6 +4197,7 @@ def _ensure_sandbox_running(
         logger.info("Starting existing sandbox %s...", name)
         _fail_on_occupied_ports(config)
         _warn_on_occupied_router_port(invoker, name)
+        _ensure_shadow_masks(invoker, config, name, workspace, running=False)
         try:
             invoker.run(build_start_args(name))
         except MsbCommandError as e:
@@ -4125,6 +4242,23 @@ def _ensure_sandbox_running(
         )
         _log_unused_host_agent_skills()
         logger.info("Booting sandbox %s from %s...", name, image_tag)
+        # Built once and used for both the mask validation and the boot
+        # argv, so the validation sees exactly the shares this boot will
+        # send, including the harness config and skill mounts. An
+        # existing sandbox is verified against its own mounts instead:
+        # a share the boot would add newly must not reject it.
+        try:
+            sandbox_mounts = collect_sandbox_mounts(
+                config, workspace, harnesses, create=True
+            )
+            shadow_masks = resolve_shadow_masks(
+                config, workspace, shares=sandbox_mounts
+            )
+        except ConfigurationError as e:
+            typer.echo(f"Error: {e}", err=True)
+            raise typer.Exit(code=1) from e
+        if shadow_masks:
+            ensure_shadow_source_file()
         docker_volume = (
             docker_volume_name_for_workspace(workspace)
             if config.sandbox.docker_disk_persist
@@ -4141,12 +4275,8 @@ def _ensure_sandbox_running(
                     image=image_tag,
                     memory=config.sandbox.memory,
                     cpus=config.sandbox.cpus,
-                    mounts=(
-                        effective_mounts(config, workspace)
-                        + resolve_agent_config_mounts(harnesses)
-                        + resolve_agent_skill_mounts(harnesses)
-                        + _system_skill_mounts(config, create=True)
-                    ),
+                    mounts=sandbox_mounts,
+                    file_mounts=[(host, f"{guest}:ro") for host, guest in shadow_masks],
                     net=config.network.mode,
                     port_forwards=boot_port_forwards(config),
                     workdir=resolve_agent_workdir(config, workspace),
@@ -4619,6 +4749,7 @@ def start(
         running = {s.name for s in _list_sandboxes(invoker, running_only=True)}
     except (MsbCommandError, ConfigurationError):
         running = set()
+    _ensure_shadow_masks(invoker, config, name, workspace, running=name in running)
     if name not in running:
         _fail_on_missing_kvm_access()
         _fail_on_occupied_ports(config)
@@ -5529,6 +5660,7 @@ def daemon_start(
     name = target.identity.sandbox_name
     daemon = _require_daemon(config, daemon_name)
     _require_running_sandbox(invoker, name)
+    _ensure_shadow_masks(invoker, config, name, workspace, running=True)
     _run_daemon_script(invoker, name, daemon_name, build_start_script(daemon_name))
     print(f"✓ Started daemon {daemon_name}")
     _print_daemon_ready(invoker, config, name, daemon)
@@ -5594,6 +5726,7 @@ def daemon_restart(
     name = target.identity.sandbox_name
     daemon = _require_daemon(config, daemon_name)
     _require_running_sandbox(invoker, name)
+    _ensure_shadow_masks(invoker, config, name, workspace, running=True)
     _run_daemon_script(invoker, name, daemon_name, build_restart_script(daemon_name))
     print(f"✓ Restarted daemon {daemon_name}")
     _print_daemon_ready(invoker, config, name, daemon)
@@ -5856,11 +5989,21 @@ def proxy(
 
         Uses the proxy's own msb binary (resolved at start), never the
         workspace config's ``binary``: the workspace is writable from
-        the guest.
+        the guest. Raises :class:`ConfigurationError` when the sandbox
+        does not cover the workspace's shadow masks; the shell manager
+        reports that to the browser and opens no shell.
         """
-        return build_shell_argv(
-            invoker.binary, sandbox, shell_launch_for_workspace(workspace)
-        )
+        launch = shell_launch_for_workspace(workspace)
+        if workspace is not None:
+            workspace_path = Path(workspace)
+            _verify_shadow_masks(
+                invoker,
+                load_config(workspace_path),
+                sandbox,
+                workspace_path,
+                running=True,
+            )
+        return build_shell_argv(invoker.binary, sandbox, launch)
 
     shells = ShellManager(
         token=token,
