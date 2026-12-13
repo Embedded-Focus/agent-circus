@@ -316,7 +316,10 @@ harness_app = typer.Typer(
 )
 app.add_typer(harness_app, name="harness")
 
-image_app = typer.Typer(help="Manage the base image.", no_args_is_help=True)
+image_app = typer.Typer(
+    help="Pull the base image and remove unused images and layers.",
+    no_args_is_help=True,
+)
 app.add_typer(image_app, name="image")
 
 logger = logging.getLogger(__name__)
