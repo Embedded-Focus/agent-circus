@@ -1,6 +1,73 @@
 # Operations and Troubleshooting
 
-This page describes the logs of the sandbox, the `doctor` command, known problems and their fixes, and the limitations of agent-circus.
+This page describes the images and disk use of agent-circus, the logs of
+the sandbox, the `doctor` command, known problems and their fixes, and
+the limitations.
+
+## Images and Disk Use
+
+agent-circus stores its image data in caches on your host:
+
+| Data | Path | Content |
+| --- | --- | --- |
+| Base image blobs | `$XDG_CACHE_HOME/agent-circus/oci/blobs` | The layers and manifests of the pulled base image. |
+| Base image state | `$XDG_STATE_HOME/agent-circus/image-state.json` | Which base reference, platform, and image-api version is stored. |
+| Harness layers | `$XDG_CACHE_HOME/agent-circus/layers/<key>.tar` | One tar per installed harness, keyed by definition files, versions, image-api major, and CPU architecture. |
+| Composite index | `$XDG_STATE_HOME/agent-circus/composites.json` | Which composite images exist and which layers and base they use. |
+| Composite images | the msb image cache | Loaded as `localhost/agent-circus:<hash12>`; visible with `msb image list`. |
+
+`agent-circus build` runs the preparation without a sandbox: pull the
+base by the `[image] pull` policy, install missing harness layers in the
+installer sandbox, compose the composite image, and load it into msb.
+`up` and `exec` run the same steps when they need to, so `build` is
+mainly for warming the caches.
+
+`agent-circus image pull` checks the registry for a newer base image and
+stores it, without composing anything. `up` and `build` pull by the
+policy themselves. A new base with a new image-api major version asks
+for confirmation; `--yes` answers it.
+
+`agent-circus image prune` frees disk space. It removes:
+
+- composite images that no sandbox uses (an existing sandbox keeps its
+  image until it is re-created),
+- harness layers that neither a kept composite image nor the current
+  project needs,
+- blobs of base versions that no kept composite image uses, and
+- leftover files in the layer cache.
+
+Files changed in the last hour stay, so a parallel pull or install is
+not disturbed. Everything a running or existing sandbox uses stays.
+`--dry-run` prints what would go. With `--legacy`, prune also removes
+unused agent-circus 2.x images (the local builds from the Dockerfile,
+for example `docker.io/library/msb-agents:26`); run it once no 2.x
+sandbox is left.
+
+``` shell
+agent-circus image prune --dry-run
+agent-circus image prune --legacy
+```
+
+## Updating Versions (Maintainers)
+
+The pins of the base image and the built-in harnesses are updated with
+one script. Run it in an agent-circus sandbox, which has npm:
+
+``` shell
+make update-templates-dryrun   # report: current vs. latest versions
+make update-templates          # write the latest versions and refresh
+                               # the harness lockfiles with npm
+```
+
+The dry run prints every pin in one table: the base image pins (node,
+uv, docker, skills, s6-overlay with its sha256 sums, from
+`images/base/Dockerfile`) and the built-in harness versions, named
+`<harness>: <version key>`. `--apply` updates the base Dockerfile and,
+for each outdated harness, its `harness.toml` `[versions]`,
+`package.json`, and `package-lock.json` (regenerated with
+`npm install --package-lock-only --ignore-scripts --no-audit
+--no-fund`, which runs no package code). Without npm on `PATH`,
+`--apply` stops before any harness change. The base pins need no npm.
 
 ## Logs
 
@@ -130,7 +197,7 @@ count line:
 ``` text
 Agent Circus Doctor
 
-PASS  host.platform     Linux x86_64, Python 3.13.2, agent-circus 2.0.0
+PASS  host.platform     Linux x86_64, Python 3.13.2, agent-circus 3.0.0
 PASS  config.parse      Configuration is valid.
 PASS  msb.binary        msb binary found.
 PASS  msb.version       msb 0.7.12 matches microsandbox 0.7.12.
@@ -193,7 +260,9 @@ scripts can rely on it.
 | `msb.binary` | That an msb binary was found (configured, bundled, or on `PATH`). |
 | `msb.version` | That the msb binary reports a version. Drift from the `microsandbox` package warns. |
 | `msb.storage` | That msb can read its sandbox storage. Known permission problems fail. |
-| `msb.image` | That the current image tag is in the msb image cache. A missing image warns. The summary shows the tag. |
+| `harness.definitions` | That every enabled harness definition loads and every pin is valid. |
+| `image.base` | That a usable base image is stored (right reference, platform, and image-api version). |
+| `image.composite` | That the composite image of the current configuration is in the msb image cache. A missing image warns. The summary shows the tag. |
 | `ports.forwarded` | That configured host ports are free. Ports held by this workspace's own running sandbox do not warn. |
 | `ports.proxy` | That the central proxy port answers like the agent-circus proxy. Another listener or no listener warns. |
 | `sandbox.exists` | That the workspace sandbox exists. A missing sandbox warns. |
@@ -201,7 +270,8 @@ scripts can rely on it.
 | `sandbox.image` | That the sandbox uses the current image. An older image warns. |
 | `sandbox.ports` | That the sandbox's published ports match the configuration. Drift warns. |
 | `sandbox.disks` | That the sandbox's disks match the configuration. Drift warns. |
-| `sandbox.mounts` | That the sandbox has the configured mounts: the git worktree mirror, agent config directories, and skill directories. Missing mounts warn. |
+| `sandbox.mounts` | That the sandbox has the configured mounts: the git worktree mirror, the harness config directories, and the skill directories. Missing mounts warn. |
+| `sandbox.shadow` | That the sandbox shadows the configured files. Drift warns. |
 | `sandbox.host_cas` | That the sandbox was created with the configured `trust_host_cas` setting. Drift warns. |
 | `sandbox.exec` | That a command can run in the sandbox (a running sandbox only). |
 | `sandbox.init` | That s6-overlay is PID 1 in the sandbox, when the sandbox needs a service supervisor. |
@@ -247,29 +317,14 @@ warning and compare their output with the dockerd log
 
 If `docker` commands fail with "Cannot connect to the Docker daemon" and
 the boot log says that the docker data root is on overlayfs, docker is
-not enabled for this sandbox. Add `docker_disk = "10G"` or
-`root_disk = "flat:32G"` under `[msb.sandbox]`, then remove and re-create
-the sandbox. See the Docker and Disks section.
+not enabled for this sandbox. Add `docker_disk = "10G"` under
+`[msb.sandbox]`, then remove and re-create the sandbox. See the Docker
+and Disks section.
 
-If `agent-circus build` reports that your account cannot use the Docker
-daemon, the `docker` command exists but the account has no access to the
-Docker daemon socket. agent-circus never runs `sudo`. Install Podman. It
-builds without root rights and is the recommended fix. Membership in the
-`docker` group also works, but it gives root rights on the host. Build the
-image by hand only if neither is possible, then load the archive with
-`agent-circus import`. Run the commands in your project directory. To find
-the path for `<Dockerfile>`, run `agent-circus build --engine docker` once.
-An explicit engine skips the engine check, so the command prints the path
-in its "Building ..." line. Then it fails, because your account cannot use
-the Docker daemon:
-
-``` shell
-TAG="$(agent-circus build --print-tag)"
-sudo docker build -f <Dockerfile> --target agents -t "$TAG" .
-sudo docker save -o msb-agents.tar "$TAG"
-sudo chown "$USER" msb-agents.tar
-agent-circus import msb-agents.tar
-```
+If a harness install fails, run `agent-circus doctor`: the
+`harness.definitions` check names the broken definition or pin. The
+layer cache keeps no broken layer, so a fixed definition installs again
+on the next `up`.
 
 If a forwarded port answers with `Empty reply from server`, see the
 Port Forwarding section under Networking: the server inside the sandbox is

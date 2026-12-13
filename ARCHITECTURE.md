@@ -7,7 +7,7 @@ User-facing documentation lives in `README.md` and `docs/`. Migration
 help for 1.x users lives in `MIGRATING.md`. Working rules for agents live in
 `AGENTS.md`.
 
-Last updated: 2026-12-04.
+Last updated: 2026-12-13.
 
 ## 1. Purpose
 
@@ -23,9 +23,9 @@ A sandbox is a microVM that msb creates and runs. One word, one
 meaning: this document says sandbox for the microVM and guest for the
 system inside it.
 
-The maintainer script `scripts/update_templates.py` refreshes pinned
-tool versions in the bundled msb-agents Dockerfile. It is not part of
-the wheel.
+The maintainer script `scripts/update_templates.py` refreshes the base
+image pins and the built-in harness versions. It is not part of the
+wheel.
 
 The CLI reads the project config file `.agent-circus/config.toml`, plus
 a user-global layer at `$XDG_CONFIG_HOME/agent-circus/config.toml`. It
@@ -38,7 +38,9 @@ The CLI provides these command groups:
 
 - Project and sandbox lifecycle: `init`, `up`, `stop`, `start`,
   `destroy`, `rm`, `exec`.
-- Image and volumes: `build`, `import`, `volumes`.
+- Images: `build` (prepare the composite image), `image pull`,
+  `image prune`, `volumes`.
+- Harnesses: `harness` (list, install, new).
 - Observation: `version`, `ps`, `doctor`, `logs`.
 - Host services: `proxy` (with the dashboard and browser shell), `urls`,
   `dashboard`.
@@ -50,13 +52,18 @@ The CLI provides these command groups:
 ```
 src/
   agent_circus/          agent-circus CLI (microsandbox based)
-    templates/Dockerfile.msb-agents
-    templates/circus_router.py   standalone guest HTTP router
-  hatch_build.py         build hook: embeds the source commit
+    harnesses/           built-in harness definitions (harness.toml,
+                         install.sh, npm manifests)
+    templates/           guest dependencies: circus_router.py,
+                         dashboard pages, project-config.toml
+  images/base/           base image (Dockerfile, README); published by
+                         .github/workflows/publish-base-image.yml
+hatch_build.py           build hook: embeds the source commit
 tests/                   pytest suite
+scripts/                 maintainer scripts (update_templates.py)
 README.md                user docs: overview and getting started
 docs/                    user docs: guides and reference
-MIGRATING.md             migration guide from agent-circus 1.x
+MIGRATING.md             migration guides (2.x to 3.0, 1.x to 2.x)
 AGENTS.md / CLAUDE.md    agent working rules (CLAUDE.md includes AGENTS.md)
 ```
 
@@ -68,15 +75,16 @@ The Docker/Podman implementation of 1.x lives on the `v1` branch only.
 flowchart LR
     user([Developer / Editor via ACP])
     cfg[(".agent-circus/config.toml<br/>+ user-global config.toml")]
+    registry(["ghcr.io:<br/>agent-circus-base"])
 
     subgraph pkg["Python distribution: agent-circus"]
         ac["agent-circus CLI<br/>(agent_circus)"]
-        tpl_mc["Dockerfile.msb-agents"]
+        harnesses["built-in harness<br/>definitions"]
         msbwheel["microsandbox wheel<br/>(bundled msb binary)"]
     end
 
     subgraph host["Host"]
-        builder["podman / docker build"]
+        cache["layer + blob caches<br/>(XDG_CACHE_HOME)"]
         msb["msb runtime"]
         proxy["agent-circus proxy<br/>127.0.0.1:7700<br/>+ dashboard on localhost"]
         agent[(ssh-agent socket)]
@@ -89,8 +97,9 @@ flowchart LR
 
     user -- "runs CLI commands" --> ac
     cfg -- "provides configuration" --> ac
-    ac -- "ships image recipe" --> tpl_mc
-    ac -- "runs image build" --> builder
+    registry -- "base image pull (own client)" --> cache
+    harnesses -- "install.sh in installer sandbox" --> cache
+    cache -- "msb load (composite image)" --> msb
     ac -- "bundles msb wheel" --> msbwheel
     msbwheel -- "provides msb binary" --> msb
     msb -- "creates and runs sandbox" --> guest
@@ -128,11 +137,32 @@ then `msb` on `PATH`. A version drift warning applies only to
 non-bundled binaries. The expected version is the installed
 `microsandbox` distribution (no hard-coded fallback).
 
-The image recipe is `Dockerfile.msb-agents` (Debian slim Node base, uv,
-static dockerd from the dind image, apt packages including
-`openssh-client` and `socat`, agents pinned by version). The host builds
-it with podman or docker (`engines.py` probes both, podman first),
-exports it as tar, and `msb load` imports it.
+The image pipeline (see `base_image.py`, `harness.py`,
+`harness_installer.py`, `layers.py`, `composite.py`, `oci/`):
+
+1. **Base image release.** `images/base/Dockerfile` is published by
+   `.github/workflows/publish-base-image.yml` to
+   `ghcr.io/embedded-focus/agent-circus-base` and signed with cosign.
+   Its label `io.agent-circus.image-api` is the contract version between
+   agent-circus and the image (see `images/base/README.md`).
+2. **Pull.** agent-circus pulls the base with its own registry client
+   (no podman, no docker) into the blob cache
+   `$XDG_CACHE_HOME/agent-circus/oci/blobs`, by the `[image] pull`
+   policy. A new image-api major asks first (`--yes` answers).
+3. **Harness layers.** Each enabled harness installs with its
+   definition in a short-lived installer sandbox
+   (`circus-harness-installer`); the result is a tar in
+   `$XDG_CACHE_HOME/agent-circus/layers/<key>.tar`. The key hashes the
+   definition files, the effective versions, the image-api major, and
+   the CPU architecture.
+4. **Composition.** `composite.py` writes the base layers plus the
+   harness layers in name order as a docker-archive tar and `msb load`
+   imports it as `localhost/agent-circus:<hash12>`. `up` and `exec`
+   prepare it when they create a sandbox; `build` prepares it without
+   one. An existing sandbox keeps its image; a drift warning explains
+   how to re-create it. `image prune` removes unused composites, layers,
+   and blobs; `is_legacy_agent_image` in `images.py` still recognizes
+   2.x images for `image prune --legacy`.
 
 The boot path is always `msb run --detach --init auto` (never
 `msb create`), so s6-overlay becomes PID 1 and starts the services.
@@ -141,27 +171,36 @@ The boot path is always `msb run --detach --init auto` (never
 
 ```mermaid
 flowchart TB
-    cli["cli.py (Typer app)<br/>version, init, ps, doctor, volumes, rm,<br/>build, import, up, stop, logs, start,<br/>destroy, exec, daemons, urls, dashboard,<br/>hooks, proxy"]
+    cli["cli.py (Typer app)<br/>version, init, ps, doctor, volumes, rm,<br/>build, image (pull/prune), harness<br/>(list/install/new), up, stop, logs, start,<br/>destroy, exec, daemons, urls, dashboard,<br/>hooks, proxy"]
 
     subgraph cfg["Configuration"]
-        config["config.py<br/>layering, parse_*(), AgentCircusConfig,<br/>effective_mounts, constants"]
+        config["config.py<br/>layering, parse_*(), AgentCircusConfig,<br/>effective_mounts, shadow masks, constants"]
         envs["envs.py<br/>env_passthrough, -e parsing, redaction"]
         projectinit["project_init.py<br/>starter config for agent-circus init"]
     end
 
     subgraph builders["Pure argv builders and parsers"]
-        sandbox["sandbox.py<br/>run/start/stop/list/inspect/copy/remove,<br/>inspect parsers (ports, disks, binds)"]
+        sandbox["sandbox.py<br/>run/start/stop/list/inspect/copy/remove,<br/>inspect parsers (ports, disks, binds, masks)"]
         execb["exec_.py<br/>msb exec argv, guest scripts<br/>(trust, codex repair, hosts block,<br/>ssh probe), ACP stream pump"]
-        images["images.py<br/>host build + msb load argv"]
+        images["images.py<br/>msb image argv, list parsers,<br/>legacy 2.x image recognition"]
         ps["ps.py<br/>table / json / quiet output"]
         volumesb["volumes.py<br/>table / json output for msb volumes"]
     end
 
+    subgraph imagep["Image pipeline"]
+        base["base_image.py<br/>pull policy, stored base, image-api check"]
+        oci["oci/<br/>registry client, blob cache, state,<br/>compose, archive readers"]
+        harness["harness.py<br/>definition loading, selection, pins,<br/>mount resolvers, collect_sandbox_mounts"]
+        installer["harness_installer.py<br/>guest install script, layer tar,<br/>exit-code meaning"]
+        layers["layers.py<br/>layer cache, keys, orphan files"]
+        composite["composite.py<br/>compose base + layers, load, index"]
+        prune["prune.py<br/>plan and run of image prune"]
+    end
+
     subgraph lifecycle["Lifecycle, drift, and hooks"]
-        drift["drift.py<br/>shared sandbox-vs-config comparisons<br/>(mounts, ports, disks, host CAs)"]
+        drift["drift.py<br/>shared sandbox-vs-config comparisons<br/>(mounts, ports, disks, host CAs, shadows)"]
         gitworktree["gitworktree.py<br/>detect linked Git worktrees,<br/>mirror helpers"]
         hooks["hooks.py<br/>provision and startup hooks:<br/>script generation, output parsing"]
-        engines["engines.py<br/>podman/docker probe and selection<br/>for image builds"]
     end
 
     subgraph features["Feature helpers"]
@@ -179,6 +218,7 @@ flowchart TB
         routerb["router.py<br/>router install script, base64 transport"]
         tracing["tracing.py<br/>TraceSession: resource samples,<br/>ACP transport events, payloads"]
         skills["skills.py / system_skills.py / skills_installer.py<br/>skill store, mounts, installer sandbox"]
+        scaffold["harness_scaffold.py<br/>harness new: template and built-in copy"]
     end
 
     subgraph diagnostics["Diagnostics"]
@@ -187,11 +227,11 @@ flowchart TB
     end
 
     msb["msb.py<br/>resolve binary, version check,<br/>MsbInvoker, remediation hints"]
-    tpl["templates/Dockerfile.msb-agents"]
 
     cli -- "parses and layers" --> config & envs
     cli -- "builds msb argv" --> sandbox & execb & images & ps & volumesb
-    cli -- "applies lifecycle state" --> drift & gitworktree & hooks & engines
+    cli -- "prepares the image" --> base & harness & installer & layers & composite & prune
+    cli -- "applies lifecycle state" --> drift & gitworktree & hooks
     cli -- "applies feature state" --> ssh & hosts & hostports & tracing & gitc
     cli -- "installs proxy + router" --> proxyb & routerb & publicurl
     cli -- "installs system skills" --> skills
@@ -201,8 +241,8 @@ flowchart TB
     dash -- "serves bundled pages" --> browserproto
     dash -- "opens browser shells" --> webshell
     cli -- "resolves and invokes" --> msb
-    images -- "builds image from" --> tpl
-    engines -- "selects builder for" --> images
+    composite -- "loads the archive with" --> msb
+    harness -- "reads config tables from" --> config
     sandbox -- "validates mounts against" --> config
     ssh -- "reads layered config" --> config
 ```
@@ -230,7 +270,7 @@ sequenceDiagram
     CLI->>Host: repair and warn on worktrees, warn on broken skill links
     CLI->>Host: validate effective_mounts() and additional_dirs
     CLI->>Host: [ssh] refresh_agent_link() (fatal if no SSH_AUTH_SOCK)
-    CLI->>MSB: msb image inspect &lt;tag&gt; (build/import if missing and --build)
+    CLI->>MSB: pull base / install layers / compose + load image (when needed)
     CLI->>MSB: msb list --format json
     alt sandbox running
         Note over CLI,Guest: reuse
@@ -289,9 +329,10 @@ flowchart TB
     msbdir -. "provides ca.pem" .-> ca
 ```
 
-The image defines the base services inline in the Dockerfile (with
-`printf`): CA import as a oneshot, SSH agent bridge and dockerd as
-longruns. s6-overlay is PID 1 (`msb run --init auto`) and supervises
+The image defines the base services inline in the base image
+Dockerfile (`images/base/Dockerfile`, with `printf`): CA import as a
+oneshot, SSH agent bridge and dockerd as longruns. s6-overlay is PID 1
+(`msb run --init auto`) and supervises
 them, and msb's guest agent `/init.krun` keeps running as its child.
 Idle services run `sleep infinity`, because s6 restarts a longrun that
 exits.
@@ -527,15 +568,16 @@ Implemented. See `plan-msb-s6.md`.
 | Branch | Content | Versions | Tags | Published to |
 |---|---|---|---|---|
 | `v1` | Docker/Podman implementation, security updates only | `1.0.x` | `v1.0.x` | PyPI |
-| `develop` | microsandbox implementation, new and not yet battle-tested | `2.Y.ZaN`, `bN`, `rcN` | `v2.1.0rc1`, ... | PyPI, as pre-release |
-| `main` | microsandbox implementation, battle-tested | `2.Y.Z` | `v2.Y.Z` | PyPI |
+| `v2` | Microsandbox implementation with the 2.x local image build, fixes only | `2.Y.Z` | `v2.Y.Z` | PyPI |
+| `develop` | agent-circus 3.x pre-releases, new and not yet battle-tested | `3.Y.ZaN`, `bN`, `rcN` | `v3.0.0rc1`, ... | PyPI, as pre-release |
+| `main` | Battle-tested releases; stays on 2.x until 3.0.0 is out, then carries 3.x | `2.Y.Z`, then `3.Y.Z` | `v2.Y.Z`, then `v3.Y.Z` | PyPI |
 
 A fix raises `PATCH`, a backward-compatible feature raises `MINOR`, a
 breaking change raises `MAJOR`. Pre-releases come from `develop` and
 go to PyPI as pre-releases. Stable releases come from `main`. TestPyPI
-is a manual dry run only. Fixes for both lines are cherry-picked by
-hand, and nothing merges between `v1` and `develop`. `develop` is
-merged into `main` when a release candidate has been in daily use for
-about two weeks without blocking bugs. Base image releases (`base-v*`)
-can come from `develop` or `main`; the base image has its own version
-(see `images/base/README.md`).
+is a manual dry run only. Fixes for the maintenance lines are
+cherry-picked by hand, and nothing merges between `v1` and `develop`.
+`develop` is merged into `main` when a release candidate has been in
+daily use for about two weeks without blocking bugs. Base image
+releases (`base-v*`) can come from `develop` or `main`; the base image
+has its own version (see `images/base/README.md`).

@@ -26,17 +26,17 @@ agent-circus exec -- codex
 mounted at the same absolute path as on the host, so file paths agree
 between your editor and the agent.
 
-These agent harnesses and ACP adapters come preinstalled in the image:
+agent-circus installs the harnesses from definitions; the four built-ins
+and their versions are described in
+[Harnesses](harnesses.md#the-built-in-harnesses). They bring:
 
-- [Pi](https://pi.dev/) (Earendil Works), the default interactive harness
-- [OpenCode](https://opencode.ai/) (SST)
-- [Claude Code](https://github.com/anthropics/claude-code) (Anthropic)
-- [Codex](https://github.com/openai/codex) (OpenAI)
-- [pi-acp](https://github.com/svkozak/pi-acp), the ACP adapter for Pi
-- [claude-agent-acp](https://github.com/agentclientprotocol/claude-agent-acp),
-  the ACP adapter for Claude Code
-- [codex-acp](https://github.com/agentclientprotocol/codex-acp), the ACP
-  adapter for Codex
+- [Pi](https://pi.dev/) (Earendil Works), the default interactive harness,
+  with the `pi-acp` ACP adapter
+- [OpenCode](https://opencode.ai/) (SST), which has ACP support built in
+- [Claude Code](https://github.com/anthropics/claude-code) (Anthropic),
+  with the `claude-agent-acp` ACP adapter
+- [Codex](https://github.com/openai/codex) (OpenAI), with the `codex-acp`
+  ACP adapter
 
 Editors and IDEs connect to the agents through the
 [Agent Client Protocol](https://agentclientprotocol.com/) (ACP). In ACP mode,
@@ -117,8 +117,8 @@ agent-circus skills find <query>
 
 Each command runs the `skills` CLI inside a short-lived sandbox that
 mounts the store read-write, so the host needs no Node.js. You do not
-type `-g`; agent-circus adds it for you. Every command boots a small VM,
-which takes a few seconds. The installer uses the configured network
+type `-g`; agent-circus adds it for you. Every command boots a VM and
+can take up to a minute. The installer uses the configured network
 profile and needs access to npm and the git host. Private repositories
 do not work: the installer has no SSH agent and no git credentials.
 dockerd inside the installer has no disk and fails; that is harmless.

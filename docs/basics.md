@@ -73,9 +73,14 @@ select the harness per command, not per sandbox.
 
 The lifecycle has three steps:
 
-1. Build the agent image on the host and import it into the msb image cache.
-2. Boot the sandbox from that image with `agent-circus up`.
+1. agent-circus pulls the published base image into its local cache
+   and installs the harness layers (only what is missing).
+2. Boot the sandbox from the composed image with `agent-circus up`.
 3. Start a harness with `agent-circus exec` whenever you need one.
+
+The first `up` takes about a minute: it pulls the base image and
+installs the harnesses. Later boots reuse the cached layers and take
+about 2 seconds.
 
 The sandbox boots with `msb run --detach --init auto`. That hands PID 1
 to s6-overlay, the init system in the image. s6 starts and supervises
@@ -117,39 +122,38 @@ vendor-specific integrations:
 
 ## Images
 
-The `build` command builds the agent image on the host and imports it into
-the msb image cache:
+The sandbox image is composed, not built. agent-circus pulls the base
+image `ghcr.io/embedded-focus/agent-circus-base` with its own registry
+client (no Podman, no Docker), stores its blobs under
+`$XDG_CACHE_HOME/agent-circus/oci/blobs`, and records the pull in
+`$XDG_STATE_HOME/agent-circus/image-state.json`. The base image holds
+the Linux system, the agent-circus services, and the tools; it holds no
+agent harness. See [images/base](../images/base/README.md) for its
+contents and its versioning.
+
+agent-circus installs each enabled harness with its definition (see
+[Harnesses](harnesses.md)) in a short-lived installer sandbox, caches
+the result as a layer tar under
+`$XDG_CACHE_HOME/agent-circus/layers/`, and composes the base layers
+plus the harness layers into the sandbox image. `msb load` imports the
+composite image as `localhost/agent-circus:<hash12>`. A changed base
+image, a changed definition, or a changed version pin changes the hash,
+so the next `up` composes the new image. Existing sandboxes keep their
+image until you re-create them; `up` warns about the drift.
+
+The `build` command runs the same preparation without a sandbox. Use it
+to warm the caches before a first `up`:
 
 ``` shell
-agent-circus build --platform linux/amd64
+agent-circus build
 ```
 
-The image comes from a Dockerfile that ships with agent-circus. That
-Dockerfile pins the base image, the uv image, and all agent versions by
-hash, so builds are reproducible. `build` writes the image to a temporary
-tar file, imports it with `msb load`, and deletes the tar file. Use
-`--keep-tar <path>` to write the tar file to a path and keep it.
-
-The build skips itself when the image tag is already in the msb image cache.
-A new agent-circus release with a changed Dockerfile has a new tag, so
-`build` builds again. Use `--force` to rebuild anyway. agent-circus builds
-with Podman when it works, else with Docker. Use `--engine podman` or
-`--engine docker` to choose the
-engine yourself. If your account can use Docker only with `sudo`, see
-[Troubleshooting](operations.md#troubleshooting).
-
-If you use your own Dockerfile instead (see `[image] dockerfile`), it
-needs an init system for the sandbox services, or the setting
-`init = "none"` under `[msb.sandbox]`. Without an init, the image must
-not set `ENTRYPOINT ["/init"]`; msb then keeps its own guest agent as
-PID 1. See "Configuration Reference" and "Lifecycle".
-
-The `import` command loads an existing docker-archive tar file into the msb
-image cache:
-
-``` shell
-agent-circus import msb-agents.tar
-```
+`agent-circus image pull` checks the registry for a newer base image by
+the `[image] pull` policy (see
+[Configuration Reference](configuration.md#configuration-reference))
+without composing anything. `agent-circus image prune` removes images
+and layers that no sandbox uses; see
+[Images and Disk Use](operations.md#images-and-disk-use).
 
 ## Lifecycle
 
@@ -174,9 +178,9 @@ as a conflict instead of being adopted. The commands are:
 
 `up` never replaces an existing sandbox. Guest state survives every `up`.
 Your workspace files come from the host and stay on the host, so `rm` and
-`destroy` do not touch them. After a build, agent-circus removes old
-agent-circus images that no sandbox uses. `msb image prune` removes all
-images that no sandbox uses, also images of other tools.
+`destroy` do not touch them. After it composes a new image, agent-circus
+removes old composite images that no sandbox uses. `msb image prune`
+removes all images that no sandbox uses, also images of other tools.
 
 `ps` prints a `docker compose ps`-style table (`PROJECT`, `CREATED`,
 `STATUS`, `PORTS`) with relative creation ages. The `PROJECT` column

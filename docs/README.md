@@ -6,7 +6,9 @@ and start your first sandbox, read
 
 - [Basics](basics.md): installation options, how agent-circus works,
   the sandbox image, and the lifecycle of a sandbox
-- [Agents and Editors](agents.md): harnesses, skills, ACP sessions,
+- [Harnesses](harnesses.md): harness definitions, version pins, and
+  writing your own
+- [Agents and Editors](agents.md): running agents, skills, ACP sessions,
   the setup of editors, and execution traces
 - [Configuration and Project Setup](configuration.md): configuration
   files and keys, variables, secrets, hooks, and Docker in the sandbox
@@ -14,12 +16,12 @@ and start your first sandbox, read
   the central proxy with its dashboard, host entries, and CA certificates
 - [Git and SSH](git-and-ssh.md): git worktrees, git configuration, and
   SSH agent forwarding
-- [Operations and Troubleshooting](operations.md): logs, `doctor`,
-  known problems, and limitations
+- [Operations and Troubleshooting](operations.md): images and disk use,
+  logs, `doctor`, known problems, and limitations
 - [Known Issues](known-issues.md): open problems of agent-circus and
   msb, with workarounds
-- [Migrating from 1.x](../MIGRATING.md): move a project from agent-circus
-  1.x to 2.x
+- [Migrating](../MIGRATING.md): move a project from agent-circus 1.x
+  or 2.x to 3.0
 - [Future Work](future-work.md): ideas for later releases
 
 ## Features
@@ -31,8 +33,9 @@ below links to the section that explains it.
 
 - Each project runs in [its own sandbox](basics.md#how-it-works), a small virtual
   machine with its own Linux kernel.
-- Podman or Docker on the host only [builds the sandbox image](basics.md#images).
-  Agent code never runs in a container on the host.
+- agent-circus pulls a [published base image](basics.md#images) and
+  installs the harnesses on your machine. No container engine runs on
+  the host, and agent code never runs outside the sandbox.
 - Directories that agent-circus mounts read-only, for example your
   [user and system skills](agents.md#skills), stay read-only. This is also true
   for agents that run as root in the sandbox.
@@ -56,8 +59,9 @@ below links to the section that explains it.
 
 ### Agents and Editors
 
-- Pi, OpenCode, Claude Code, and Codex [come preinstalled](agents.md#running-agents)
-  in the sandbox image.
+- Pi, OpenCode, Claude Code, and Codex are [installed from
+  definitions](agents.md#running-agents); you select them and pin their
+  [versions](harnesses.md#selection-and-version-pins).
 - agent-circus [brings your host login and harness
   configuration](agents.md#running-agents) into the sandbox. It mounts the
   directories of Claude Code and Codex, and it copies the files of Pi and
@@ -74,7 +78,7 @@ below links to the section that explains it.
 ### Project Setup
 
 - [Hooks](configuration.md#hooks) install and set up the tools of your project in the
-  sandbox, so you do not need your own image.
+  sandbox, so you do not need your own base image.
 - You set fixed variables for the sandbox in
   [`[env]`](configuration.md#environment-variables). A value can refer to other variables
   of the sandbox, for example `$PATH`.
@@ -83,7 +87,8 @@ below links to the section that explains it.
   its programs can run.
 - [Docker in the sandbox](configuration.md#docker-and-disks) is optional. Its data can
   [survive the removal of the sandbox](configuration.md#persistent-docker-data).
-- You can [build the image from your own Dockerfile](basics.md#images) and give
+- You can point the sandbox at [your own published base
+  image](harnesses.md) (`[image] base`) and give
   [settings directly to msb](configuration.md#configuration-reference).
 
 ### Services and Network

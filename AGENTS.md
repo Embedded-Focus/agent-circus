@@ -20,8 +20,11 @@ writing, or code review) whenever the task can benefit from them.
 
 - `tests/`: unit tests for the agent-circus tool.
 - `src/`: source code of this repository/agent-circus
-- `src/agent_circus/templates`: Dockerfile.msb-agents and other
-  dependencies/versions for the sandbox image
+- `src/agent_circus/harnesses`: built-in harness definitions
+  (`harness.toml`, `install.sh`, npm manifests)
+- `src/agent_circus/templates`: guest dependencies for the sandbox
+  (router script, dashboard pages, starter config)
+- `images/base`: the published base image (Dockerfile and README)
 - `pyproject.toml`: formal description of the project environment/dependencies
 
 ## Common Commands

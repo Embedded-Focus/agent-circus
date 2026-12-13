@@ -41,22 +41,24 @@ want to share.
 
 The virtual machines come from [Microsandbox](https://microsandbox.dev/)
 (msb), which runs them on your Linux host. Each sandbox boots from an OCI
-image, the same image format that Docker and Podman use. The image contains
-the agent harnesses and a Docker engine. The Docker or Podman installation
-on your host only builds the sandbox image. It never runs agent workloads.
+image, the same image format that Docker and Podman use. agent-circus
+downloads a published base image, installs the agent harnesses on your
+machine, and composes both into the image of the sandbox. No container
+engine runs on your host.
 
-agent-circus 2 builds on Microsandbox. Version 1 ran the agents in
+agent-circus 3 builds on Microsandbox. Version 1 ran the agents in
 Docker or Podman containers. To move a project from version 1, read
-[Migrating from 1.x](MIGRATING.md). Version 1 stays on the
+[Migrating](MIGRATING.md). Version 1 stays on the
 [`v1` branch](https://github.com/Embedded-Focus/agent-circus/tree/v1)
-and gets security updates only.
+and gets security updates only. Version 2 stays on the
+[`v2` branch](https://github.com/Embedded-Focus/agent-circus/tree/v2).
 
 ## Features
 
 - Each project runs in its own sandbox, a small virtual machine with its
   own Linux kernel.
-- Pi, OpenCode, Claude Code, and Codex come preinstalled, with your login
-  and configuration from the host.
+- Pi, OpenCode, Claude Code, and Codex are installed on demand, with
+  your login and configuration from the host.
 - Safe defaults work without a configuration file. One short TOML file
   adds what your project needs.
 - Editors connect to the agents through the Agent Client Protocol (ACP).
@@ -99,8 +101,11 @@ You need these on the host:
 - Linux with KVM, the virtual machine feature of the Linux kernel
 - Read and write access to `/dev/kvm` for your account
 - [uv](https://docs.astral.sh/uv/getting-started/installation/)
-- Podman or Docker to build the sandbox image
-- About 7 GB of free disk space for the first image build
+- About 7 GB of free disk space for the base image and the harness
+  layers
+
+You do not need Podman or Docker. agent-circus pulls the base image
+from the registry itself and talks to msb directly.
 
 On Debian and Ubuntu, `/dev/kvm` belongs to the `kvm` group. A local
 desktop session often has access without the group, but an SSH session
@@ -122,19 +127,19 @@ not need a configuration file.
 
 ``` shell
 cd ~/src/demo
-uvx agent-circus up --build
+uvx agent-circus up
 ```
 
 `uvx` is part of uv. It downloads agent-circus and runs it without a
 permanent installation.
 
-The first `up --build` builds the sandbox image on the host and imports
-it into the msb image cache. This takes a few minutes, for example about
-4 minutes on a host with 2 CPUs. Later boots reuse the image and take
+The first `up` downloads the base image, installs the four harnesses in
+a short-lived installer sandbox, and composes the sandbox image. This
+takes about a minute. Later boots reuse the cached layers and take
 about 2 seconds. When the sandbox runs, `up` ends with this line:
 
 ``` console
-[INFO] Booting sandbox agents-demo from docker.io/library/msb-agents:26-3f9a1c2b7d4e...
+[INFO] Booting sandbox agents-demo from localhost/agent-circus:3f9a1c2b7d4e...
 ✓ Project demo is running. Start an agent with: agent-circus exec
 ```
 
@@ -214,18 +219,20 @@ The full documentation is in the [docs](docs/README.md) folder:
 
 - [Basics](docs/basics.md): installation options, how agent-circus works,
   the sandbox image, and the lifecycle of a sandbox
-- [Agents and Editors](docs/agents.md): harnesses, skills, ACP sessions,
-  the setup of editors, and execution traces
+- [Harnesses](docs/harnesses.md): harness definitions, version pins, and
+  writing your own
+- [Agents and Editors](docs/agents.md): running agents, skills, ACP
+  sessions, the setup of editors, and execution traces
 - [Configuration and Project Setup](docs/configuration.md): configuration
   files and keys, variables, secrets, hooks, and Docker in the sandbox
 - [Networking and Services](docs/networking.md): port forwarding, daemons,
   the central proxy with its dashboard, host entries, and CA certificates
 - [Git and SSH](docs/git-and-ssh.md): git worktrees, git configuration, and
   SSH agent forwarding
-- [Operations and Troubleshooting](docs/operations.md): logs, `doctor`,
-  known problems, and limitations
-- [Migrating from 1.x](MIGRATING.md): move a project from agent-circus
-  1.x to 2.x
+- [Operations and Troubleshooting](docs/operations.md): images and disk
+  use, logs, `doctor`, known problems, and limitations
+- [Migrating](MIGRATING.md): move a project from agent-circus 1.x or
+  2.x to 3.0
 - [Future Work](docs/future-work.md): ideas for later releases
 
 ## Development
