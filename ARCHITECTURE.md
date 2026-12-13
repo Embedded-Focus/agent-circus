@@ -527,15 +527,20 @@ Implemented. See `plan-msb-s6.md`.
 | Branch | Content | Versions | Tags | Published to |
 |---|---|---|---|---|
 | `v1` | Docker/Podman implementation, security updates only | `1.0.x` | `v1.0.x` | PyPI |
+| `v2` | microsandbox implementation, 2.x fixes only (starts from `main` at `v2.1.0`) | `2.Y.Z`, `2.Y.ZrcN` | `v2.1.1`, ... | PyPI |
 | `develop` | microsandbox implementation, new and not yet battle-tested | `2.Y.ZaN`, `bN`, `rcN` | `v2.1.0rc1`, ... | PyPI, as pre-release |
 | `main` | microsandbox implementation, battle-tested | `2.Y.Z` | `v2.Y.Z` | PyPI |
 
 A fix raises `PATCH`, a backward-compatible feature raises `MINOR`, a
 breaking change raises `MAJOR`. Pre-releases come from `develop` and
-go to PyPI as pre-releases. Stable releases come from `main`. TestPyPI
-is a manual dry run only. Fixes for both lines are cherry-picked by
-hand, and nothing merges between `v1` and `develop`. `develop` is
-merged into `main` when a release candidate has been in daily use for
+go to PyPI as pre-releases. Stable releases come from `main`. A
+maintenance branch `vN` (`v1`, `v2`) releases only `N.Y.Z` versions.
+From `v2` on, the publish workflow accepts a tag from a maintenance
+branch only if the branch number matches the major version of the tag.
+TestPyPI is a manual dry run only. Fixes for the lines are
+cherry-picked by hand, and nothing merges from `develop` or `main` into
+a maintenance branch after it starts. `develop` is merged into `main`
+when a release candidate has been in daily use for
 about two weeks without blocking bugs. Base image releases (`base-v*`)
 can come from `develop` or `main`; the base image has its own version
 (see `images/base/README.md`).
