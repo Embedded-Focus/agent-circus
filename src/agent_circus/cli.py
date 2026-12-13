@@ -3512,20 +3512,15 @@ def _ensure_sandbox_running(
     except ConfigurationError as e:
         image_tag_error = e
     try:
-        # Built once and used for both the mask validation and the boot
-        # argv, so the validation sees exactly the shares the sandbox
-        # will get, including the harness config and skill mounts.
-        sandbox_mounts = collect_sandbox_mounts(config, workspace, create=True)
+        # Config-only validation, no host state is created. The full
+        # prospective mount list (with create=True) is built in the
+        # fresh-sandbox branch only: an existing sandbox must be judged
+        # against its own mounts, not against shares a new boot would
+        # add.
+        effective_mounts(config, workspace)
     except ConfigurationError as e:
         typer.echo(f"Error: {e}", err=True)
         raise typer.Exit(code=1) from e
-    try:
-        shadow_masks = resolve_shadow_masks(config, workspace, shares=sandbox_mounts)
-    except ConfigurationError as e:
-        typer.echo(f"Error: {e}", err=True)
-        raise typer.Exit(code=1) from e
-    if shadow_masks:
-        ensure_shadow_source_file()
 
     link = _prepare_ssh_agent(config)
 
@@ -3644,6 +3639,21 @@ def _ensure_sandbox_running(
             )
         _log_unused_host_agent_skills()
         logger.info("Booting sandbox %s from %s...", name, image_tag)
+        # Built once and used for both the mask validation and the boot
+        # argv, so the validation sees exactly the shares this boot will
+        # send, including the harness config and skill mounts. An
+        # existing sandbox is verified against its own mounts instead:
+        # a share the boot would add newly must not reject it.
+        try:
+            sandbox_mounts = collect_sandbox_mounts(config, workspace, create=True)
+            shadow_masks = resolve_shadow_masks(
+                config, workspace, shares=sandbox_mounts
+            )
+        except ConfigurationError as e:
+            typer.echo(f"Error: {e}", err=True)
+            raise typer.Exit(code=1) from e
+        if shadow_masks:
+            ensure_shadow_source_file()
         docker_volume = (
             docker_volume_name_for_workspace(workspace)
             if config.sandbox.docker_disk_persist
@@ -4122,17 +4132,6 @@ def start(
     _warn_on_missing_worktrees(workspace)
     _warn_on_broken_skill_links(config, workspace)
     _prepare_sandbox_worktrees(config, workspace)
-    try:
-        shadow_masks = resolve_shadow_masks(
-            config,
-            workspace,
-            shares=collect_sandbox_mounts(config, workspace, create=True),
-        )
-    except ConfigurationError as e:
-        typer.echo(f"Error: {e}", err=True)
-        raise typer.Exit(code=1) from e
-    if shadow_masks:
-        ensure_shadow_source_file()
     # A running sandbox holds its own forwarded ports; only probe before a
     # real start. If the status probe fails, still run the check.
     try:
