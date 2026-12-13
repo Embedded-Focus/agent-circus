@@ -2586,11 +2586,9 @@ def test_up_reuse_verifies_masks_against_sandbox_not_prospective_mounts(
     home = tmp_path_factory.mktemp("reuse-home")
     monkeypatch.setenv("HOME", str(home))
     monkeypatch.setenv("XDG_STATE_HOME", str(home / ".codex" / "state"))
-    monkeypatch.setattr(
-        cli_module,
-        "resolve_agent_config_mounts",
-        lambda **_kwargs: [(str(home / ".codex"), "/root/.codex")],
-    )
+    # The collector reads the real resolver in config.py, so the harness
+    # directory must actually exist for the mount to be proposed.
+    (home / ".codex").mkdir()
     name = sandbox_name_for_workspace(tmp_path)
     workspace_mount = {"type": "Bind", "host": str(tmp_path), "guest": "/workspace"}
     mask = {
