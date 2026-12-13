@@ -163,6 +163,12 @@ lockfiles in step with the pinned versions.
 | `agent-circus harness new <name> --from <built-in>` | Copy a built-in definition as the starting point. |
 | `agent-circus harness new <name> --project` | Create the definition in the project folder instead of the user folder. |
 
+A `--from` copy keeps the `[commands]` links, `config_copies`, and
+`skill_mounts` of the source. Command links and guest paths must be
+unique over all enabled harnesses, so rename the link and the
+`[check]` command in the copy, and remove the config copies and skill
+mounts, when the source harness stays enabled.
+
 `up`, `exec`, and `build` install missing layers by themselves, so
 `harness install` is mainly for preparing, for refreshing `latest`, or
 for retrying a failed install.
