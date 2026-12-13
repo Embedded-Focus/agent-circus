@@ -1,0 +1,102 @@
+name: Harness smoke tests
+
+# Installs each built-in harness with its install.sh in the published base
+# image and then runs the [check] command of its harness.toml, so a broken
+# definition, pin, or lockfile fails the pull request. The base image
+# itself is smoke-tested by publish-base-image.yml.
+
+on:
+  pull_request:
+    branches:
+      - develop
+      - main
+      - "v[0-9]*"
+    paths:
+      - src/agent_circus/harnesses/**
+      - .github/workflows/harness-smoke.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  BASE_IMAGE: ghcr.io/embedded-focus/agent-circus-base:1
+
+jobs:
+  install:
+    name: Install and check (${{ matrix.harness }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        harness: [claude-code, codex, opencode, pi]
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      # Renders the guest script from harness.toml: the same environment
+      # that agent-circus gives install.sh in the installer sandbox
+      # (HARNESS_NAME, HARNESS_PREFIX, HARNESS_ARCH, one
+      # HARNESS_VERSION_<KEY> per [versions] key, key mangling as in
+      # SelectedHarness.version_env), then the command links on PATH and
+      # the [check] command with the [env] variables.
+      - name: Render the install-and-check script
+        env:
+          HARNESS: ${{ matrix.harness }}
+        run: |
+          python3 - "$HARNESS" > "$RUNNER_TEMP/smoke-script.sh" <<'PY'
+          import shlex
+          import sys
+          import tomllib
+          from pathlib import Path
+
+          name = sys.argv[1]
+          folder = Path("src/agent_circus/harnesses") / name
+          toml = tomllib.loads((folder / "harness.toml").read_text())
+          prefix = f"/opt/harnesses/{name}"
+          lines = [
+              "set -eu",
+              f"name={shlex.quote(name)}",
+              f"prefix={shlex.quote(prefix)}",
+              'rm -rf "$prefix" /tmp/def-src',
+              "mkdir -p /tmp/def-src",
+              "cp -R /def/. /tmp/def-src/",
+              'cd /tmp/def-src',
+          ]
+          env_parts = [
+              'HARNESS_NAME="$name"',
+              'HARNESS_PREFIX="$prefix"',
+              "HARNESS_ARCH=amd64",
+          ]
+          for key, value in sorted(toml.get("versions", {}).items()):
+              var = f"HARNESS_VERSION_{key.upper().replace('-', '_')}"
+              env_parts.append(f"{var}={shlex.quote(str(value))}")
+          install_file = toml["install"]["file"]
+          lines.append(f"env {' '.join(env_parts)} sh {shlex.quote(install_file)}")
+          lines.append('test -f "$prefix/.harness/versions.json"')
+          for link, target in sorted(toml.get("commands", {}).items()):
+              lines.append(
+                  f"ln -sf {shlex.quote(f'{prefix}/{target}')} "
+                  f"{shlex.quote(f'/usr/local/bin/{link}')}"
+              )
+          check = toml.get("check", {}).get("command")
+          if check:
+              check_parts = [
+                  f"{key}={shlex.quote(value)}"
+                  for key, value in sorted(toml.get("env", {}).items())
+              ]
+              check_parts += [shlex.quote(str(word)) for word in check]
+              lines.append(f"env {' '.join(check_parts)}")
+          print("\n".join(lines))
+          PY
+
+      - name: Install the harness in the base image and run its check
+        run: |
+          docker run --rm \
+            -v "$PWD/src/agent_circus/harnesses/${{ matrix.harness }}:/def:ro" \
+            -v "$RUNNER_TEMP:/runner-temp:ro" \
+            "$BASE_IMAGE" \
+            sh /runner-temp/smoke-script.sh
