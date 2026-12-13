@@ -55,7 +55,7 @@ def installer(tmp_path, monkeypatch: pytest.MonkeyPatch):
     store = tmp_path / "xdg-data" / "agent-circus" / "system-skills"
     monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "xdg-data"))
     config = AgentCircusConfig(
-        image=ImageConfig(tag="img:1"), skills=SkillsConfig(store=str(store))
+        image=ImageConfig(), skills=SkillsConfig(store=str(store))
     )
     behavior = FakeInvoker.behavior
     behavior["calls"] = []

@@ -231,30 +231,40 @@ SHADOW_SOURCE_DIR_NAME = "shadow-masks"
 SHADOW_SOURCE_FILE_NAME = "empty"
 
 
+#: Error for each 2.x ``[image]`` key that agent-circus 3.0 removed.
+#: The keys stay known only so the error can name the 3.0 replacement
+#: instead of "unknown key"; a set key always fails, whatever its value.
+_REMOVED_IMAGE_KEY_ERRORS: dict[str, str] = {
+    "tag": (
+        "image.tag was removed in agent-circus 3.0: up now pulls a base "
+        "image and adds the harnesses itself. Remove the key. See "
+        "MIGRATING.md."
+    ),
+    "dockerfile": (
+        "image.dockerfile was removed in agent-circus 3.0: agent-circus no "
+        "longer builds images. For extra system packages, use a provision "
+        "hook, a harness definition, or your own base image in image.base. "
+        "See MIGRATING.md."
+    ),
+    "platform": (
+        "image.platform was removed in agent-circus 3.0: the platform now "
+        "comes from the host CPU. Remove the key. See MIGRATING.md."
+    ),
+}
+
+
 @dataclass(frozen=True)
 class ImageConfig:
-    """Image build/import settings (``[image]``).
+    """Image settings (``[image]``).
 
     :ivar base: Reference of the base image that harness layers are
         installed on and added to.
     :ivar pull: Pull policy of the base image: missing, always, or
         never; up and build can override it with --pull.
-    :ivar tag: Full image reference to build and import. ``None`` (the
-        default, and no ``tag`` key in the config) means "derive the tag
-        from the Dockerfile": the tag then contains a short hash of the
-        Dockerfile, so a changed Dockerfile gets a new tag. A set tag is
-        used verbatim and never changed or removed.
-    :ivar dockerfile: Dockerfile path relative to the workspace; ``None``
-        selects the bundled template.
-    :ivar platform: Target platform (e.g. ``linux/amd64``); ``None`` lets
-        the host builder pick the native architecture.
     """
 
     base: str = DEFAULT_BASE_IMAGE
     pull: str = DEFAULT_PULL_POLICY
-    tag: str | None = None
-    dockerfile: str | None = None
-    platform: str | None = None
 
 
 @dataclass(frozen=True)
@@ -1455,15 +1465,18 @@ def _parse_image(raw: Any) -> ImageConfig:
 
     :param raw: Raw table value or ``None``.
     :returns: Parsed image config.
-    :raises ConfigurationError: If the table is malformed.
+    :raises ConfigurationError: If the table is malformed, or it sets a
+        2.x key that agent-circus 3.0 removed (see
+        :data:`_REMOVED_IMAGE_KEY_ERRORS`).
     """
     if raw is None:
         return ImageConfig()
     if not isinstance(raw, dict):
         raise ConfigurationError("image must be a table")
-    _reject_unknown_keys(
-        raw, "image", ("base", "pull", "tag", "dockerfile", "platform")
-    )
+    for key in raw:
+        if key in _REMOVED_IMAGE_KEY_ERRORS:
+            raise ConfigurationError(_REMOVED_IMAGE_KEY_ERRORS[key])
+    _reject_unknown_keys(raw, "image", ("base", "pull"))
     base = raw.get("base", DEFAULT_BASE_IMAGE)
     if not isinstance(base, str) or not base:
         raise ConfigurationError("image.base must be a non-empty string")
@@ -1474,18 +1487,7 @@ def _parse_image(raw: Any) -> ImageConfig:
     pull = raw.get("pull", DEFAULT_PULL_POLICY)
     if pull not in PULL_POLICIES:
         raise ConfigurationError("image.pull must be one of missing, always, never")
-    tag = raw.get("tag")
-    if tag is not None and (not isinstance(tag, str) or not tag):
-        raise ConfigurationError("image.tag must be a non-empty string")
-    dockerfile = raw.get("dockerfile")
-    if dockerfile is not None and not isinstance(dockerfile, str):
-        raise ConfigurationError("image.dockerfile must be a string")
-    platform = raw.get("platform")
-    if platform is not None and not isinstance(platform, str):
-        raise ConfigurationError("image.platform must be a string")
-    return ImageConfig(
-        base=base, pull=pull, tag=tag, dockerfile=dockerfile, platform=platform
-    )
+    return ImageConfig(base=base, pull=pull)
 
 
 def _parse_sandbox(raw: Any) -> SandboxConfig:
