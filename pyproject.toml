@@ -37,7 +37,7 @@ dependencies = [
     "docker>=7.0.0",
     "importlib-resources>=5.10; python_version < '3.12'",
     "packaging>=24.0",
-    "pygithub>=2.9.1",
+    "pygithub>=2.11.0",
     "tomli-w>=1.2.0",
     "typer>=0.21.1",
 ]
@@ -74,7 +74,7 @@ dev = [
     "pre-commit>=4.5.1",
     "pytest>=9.0",
     "ruff>=0.14.14",
-    "ty>=0.0.114",
+    "ty>=1.2.0",
 ]
 
 [tool.pytest.ini_options]
