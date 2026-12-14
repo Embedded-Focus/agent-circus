@@ -20,9 +20,9 @@ COPY --from=ghcr.io/astral-sh/uv:0.13.15@sha256:9e1afff0fa28872489c48436636abdb8
 # dockerd 27.x embeds containerd, so the containerd binary itself is not
 # needed (upstream excludes it from dind too). The dind helper script and the
 # alpine-oriented entrypoint are removed again right below.
-COPY --from=docker.io/library/docker:29.10.2-dind@sha256:ea4198646b458d9ba65d6d44df09d10552b16f0daf72d19444efbaa0f1c5728e \
+COPY --from=docker.io/library/docker:29.10.2-dind@sha256:ff6bd2b68a433ad63bb88db1db2087d0e6d1a5a913b3ca42dfe3cb3bd6475881 \
     /usr/local/bin/ /usr/local/bin/
-COPY --from=docker.io/library/docker:29.10.2-dind@sha256:ea4198646b458d9ba65d6d44df09d10552b16f0daf72d19444efbaa0f1c5728e \
+COPY --from=docker.io/library/docker:29.10.2-dind@sha256:ff6bd2b68a433ad63bb88db1db2087d0e6d1a5a913b3ca42dfe3cb3bd6475881 \
     /usr/local/libexec/docker/cli-plugins/ /usr/local/libexec/docker/cli-plugins/
 
 # Runtime dependencies for dockerd (mirrors the upstream dind image's dep
@@ -213,7 +213,7 @@ ENV S6_CMD_WAIT_FOR_SERVICES_MAXTIME=0
 # The npm download cache (/root/.npm) lives in a build cache mount, so it
 # never ends up in the image.
 RUN --mount=type=cache,target=/root/.npm \
-    npm install --global skills@1.10.1 \
+    npm install --global skills@1.11.0 \
     && skills --version >/dev/null
 
 # Empty mount point for the harness layers that agent-circus adds below
