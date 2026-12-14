@@ -7,7 +7,7 @@ requires-python = "==3.14.*"
 dependencies = [
     "gitpython >= 3.1.59",
     # https://github.com/mistralai/mistral-vibe
-    "mistral-vibe>=3.1.5",
+    "mistral-vibe>=3.2.1",
 ]
 
 [tool.uv]
@@ -38,4 +38,5 @@ override-dependencies = [
     # GHSA-2qm8-x737-gmw5 (CVE-2026-119194..119197); mistral-vibe pins
     # pyasn1==0.6.4
     "pyasn1>=0.6.5",
+    "filelock>=4.3.0",
 ]
