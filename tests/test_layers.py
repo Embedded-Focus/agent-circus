@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from harness_helpers import builtin_selection
 
 from agent_circus.exceptions import HarnessError, HarnessInstallError
 from agent_circus.layers import (
@@ -311,7 +312,9 @@ def test_harness_statuses_lists_all_with_layer_state(tmp_path: Path) -> None:
     pi = next(status for status in statuses if status.name == "pi")
     assert pi.source is not None
     assert pi.enabled is True
-    assert pi.versions == {"pi": "1.9.0", "pi-acp": "0.0.36"}
+    builtin_pi = builtin_selection(tmp_path).get("pi")
+    assert builtin_pi is not None
+    assert pi.versions == builtin_pi.versions
     assert pi.key is None
     assert pi.record is None
     assert pi.error is None
