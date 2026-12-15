@@ -199,6 +199,13 @@ def test_dashboard_js_has_no_foreign_vm_filter_or_label():
     assert ".managed" not in js
 
 
+def test_index_brand_links_to_overview():
+    index = _index()
+    # The brand (logo and label) must open the overview, like the
+    # "Sandboxes" crumb in the detail view.
+    assert '<a class="brand-link" href="#/">' in index
+
+
 def test_dashboard_js_routes_by_hash():
     js = _js()
     for needle in (
