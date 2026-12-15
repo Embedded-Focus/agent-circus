@@ -265,10 +265,10 @@ RUN --mount=type=cache,target=/root/.npm \
     npm install --global \
         --allow-scripts=@opencode/cli,@anthropic-ai/claude-code \
         @opencode/cli@2.5.1 \
-        @anthropic-ai/claude-code@2.1.346 \
-        @agentclientprotocol/claude-agent-acp@0.117.1 \
-        @openai/codex@0.177.4 \
-        @agentclientprotocol/codex-acp@2.14.1 \
+        @anthropic-ai/claude-code@2.1.348 \
+        @agentclientprotocol/claude-agent-acp@0.118.0 \
+        @openai/codex@0.178.0 \
+        @agentclientprotocol/codex-acp@2.16.0 \
         @earendil-works/pi-coding-agent@1.10.0 pi-acp@0.0.36 \
         skills@1.11.0 \
     && g=/usr/local/lib/node_modules \
