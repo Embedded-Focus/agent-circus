@@ -378,7 +378,7 @@ def test_harness_list_shows_sources_and_layer_state(
     assert "sample" in result.output
     assert "project" in result.output
     assert "built-in" in result.output
-    assert "pi=1.9.0" in result.output
+    assert f"pi={selected.versions['pi']}" in result.output
     assert f"cached {key[:12]}" in result.output
     assert "missing" in result.output
     assert "user" in result.output

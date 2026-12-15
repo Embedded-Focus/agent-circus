@@ -36,13 +36,14 @@ def test_install_script_passes_sh_syntax_check(builtins, name: str) -> None:
 def test_install_script_sets_all_version_variables(builtins) -> None:
     selected = builtins.get("claude-code")
     assert selected is not None
+    acp_version = selected.versions["claude-agent-acp"]
     selected = type(selected)(
         definition=selected.definition,
         versions={**selected.versions, "claude-code": "2.2.0"},
     )
     script = build_install_script(selected, "b" * 64, "amd64")
     assert "HARNESS_VERSION_CLAUDE_CODE=2.2.0" in script
-    assert "HARNESS_VERSION_CLAUDE_AGENT_ACP=0.116.0" in script
+    assert f"HARNESS_VERSION_CLAUDE_AGENT_ACP={acp_version}" in script
 
 
 def test_install_script_quotes_values(
