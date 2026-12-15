@@ -952,24 +952,27 @@ def inspect_document(*, ports=(), binds=(), root_disk=None, owned=()):
     spec: dict = {"mounts": mount_entries}
     if root_disk is not None:
         spec["root_disk"] = root_disk
-    return _json.dumps(
-        {
-            "config": {
-                "spec": spec,
-                "network": {
-                    "ports": [
-                        {
-                            "host_bind": host_bind,
-                            "host_port": host_port,
-                            "guest_port": guest_port,
-                            "protocol": protocol,
-                        }
-                        for host_bind, host_port, guest_port, protocol in ports
-                    ]
-                },
-            }
+    document = {
+        "config": {
+            "spec": spec,
+            "network": {
+                "ports": [
+                    {
+                        "host_bind": host_bind,
+                        "host_port": host_port,
+                        "guest_port": guest_port,
+                        "protocol": protocol,
+                    }
+                    for host_bind, host_port, guest_port, protocol in ports
+                ]
+            },
         }
-    )
+    }
+    # msb inspect emits the live settings of a running sandbox as a
+    # second document; tests that read mounts for a running sandbox
+    # (the shadow check) need it present.
+    document["active_config"] = _json.loads(_json.dumps(document["config"]))
+    return _json.dumps(document)
 
 
 class ScriptedMsb:
@@ -1080,17 +1083,23 @@ def _with_workspace_mount(result, tmp_path):
     """
     try:
         document = _json.loads(result.stdout)
-        config = document["config"]
-    except (ValueError, KeyError, AttributeError, TypeError):
+        if not isinstance(document.get("config"), dict):
+            return result
+    except (ValueError, AttributeError, TypeError):
         return result
-    spec = config.setdefault("spec", {})
-    mounts = spec.setdefault("mounts", [])
-    if not any(
-        m.get("guest") == "/workspace" and m.get("type") == "Bind"
-        for m in mounts
-        if isinstance(m, dict)
-    ):
-        mounts.insert(0, {"type": "Bind", "host": str(tmp_path), "guest": "/workspace"})
+    for key in ("config", "active_config"):
+        if not isinstance(document.get(key), dict):
+            continue
+        spec = document[key].setdefault("spec", {})
+        mounts = spec.setdefault("mounts", [])
+        if not any(
+            m.get("guest") == "/workspace" and m.get("type") == "Bind"
+            for m in mounts
+            if isinstance(m, dict)
+        ):
+            mounts.insert(
+                0, {"type": "Bind", "host": str(tmp_path), "guest": "/workspace"}
+            )
     return SimpleNamespace(
         returncode=result.returncode,
         stdout=_json.dumps(document),
@@ -1619,3 +1628,29 @@ def test_missing_sandbox_never_exempts_occupied_ports(tmp_path, monkeypatch):
         assert by_id["ports.forwarded"].status is WARN
     finally:
         blocker.close()
+
+
+def test_shadow_check_does_not_create_system_skill_store(
+    tmp_path, monkeypatch, tmp_path_factory
+):
+    """Doctor is read-only: an absent system skill store stays absent.
+
+    XDG_STATE_HOME must stay outside the workspace share, because the
+    fixture mounts tmp_path itself at /workspace and the mask source
+    must live outside every share.
+    """
+    state_home = tmp_path_factory.mktemp("shadow-state")
+    monkeypatch.setenv("XDG_STATE_HOME", str(state_home))
+    invoker = ScriptedMsb(
+        inspect_json=RUNNING_INSPECT,
+        exec_handlers={"/proc/1/comm": (0, "s6-svscan\n")},
+    )
+    context = make_sandbox_context(
+        tmp_path, monkeypatch, invoker, config_text=MIRROR_OFF_CONFIG
+    )
+    store = tmp_path / "xdg-data" / "agent-circus" / "system-skills"
+    assert not store.exists()
+    results = doctor_module._collect_sandbox_results(context)
+    by_id = {r.check_id: r for r in results}
+    assert by_id["sandbox.shadow"].status is PASS
+    assert not store.exists()

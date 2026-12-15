@@ -8,10 +8,10 @@
 # Per-arch digests if you prefer a single-platform pin:
 #   amd64: sha256:18f03e4b532a63baf09809fe8349c2171807f1818cb6c5230fb12aecd5beda65
 #   arm64: sha256:3591f3d5d65d087d01271d05ee93b6ee693c05a27b7cf80b4de363a1a9c13954
-FROM docker.io/library/node:26-slim@sha256:0266f6c9d930c7e62881a56f737231ea23fc02b0e96703da0784a09032f71389
+FROM docker.io/library/node:26-slim@sha256:d1bc497dd8ceb2b022365a924f667bca16d1cfe64079911ede70f426a8346818
 
 # uv, pinned to the 0.13.6 multi-arch image digest
-COPY --from=ghcr.io/astral-sh/uv:0.13.13@sha256:b22461f453ec935bce4a4c3f81f6a0b108868936a28d19ba268187a561bb27af \
+COPY --from=ghcr.io/astral-sh/uv:0.13.15@sha256:9e1afff0fa28872489c48436636abdb8b81f1a7cb4ad2052e73cb28b834f0027 \
     /uv /uvx /usr/local/bin/
 
 # Docker runtime (dockerd + docker CLI + docker-init/docker-proxy +
@@ -20,9 +20,9 @@ COPY --from=ghcr.io/astral-sh/uv:0.13.13@sha256:b22461f453ec935bce4a4c3f81f6a0b1
 # dockerd 27.x embeds containerd, so the containerd binary itself is not
 # needed (upstream excludes it from dind too). The dind helper script and the
 # alpine-oriented entrypoint are removed again right below.
-COPY --from=docker.io/library/docker:29.10.1-dind@sha256:788c403e819858c41171119a6fa32ac79431d3ea5b50596a9712a5a7db5a1679 \
+COPY --from=docker.io/library/docker:29.10.2-dind@sha256:ff6bd2b68a433ad63bb88db1db2087d0e6d1a5a913b3ca42dfe3cb3bd6475881 \
     /usr/local/bin/ /usr/local/bin/
-COPY --from=docker.io/library/docker:29.10.1-dind@sha256:788c403e819858c41171119a6fa32ac79431d3ea5b50596a9712a5a7db5a1679 \
+COPY --from=docker.io/library/docker:29.10.2-dind@sha256:ff6bd2b68a433ad63bb88db1db2087d0e6d1a5a913b3ca42dfe3cb3bd6475881 \
     /usr/local/libexec/docker/cli-plugins/ /usr/local/libexec/docker/cli-plugins/
 
 # Runtime dependencies for dockerd (mirrors the upstream dind image's dep
@@ -42,6 +42,7 @@ RUN apt-get update \
         bubblewrap \
         busybox-static \
         ca-certificates \
+        curl \
         fd-find \
         git \
         htop \
@@ -212,7 +213,7 @@ ENV S6_CMD_WAIT_FOR_SERVICES_MAXTIME=0
 # The npm download cache (/root/.npm) lives in a build cache mount, so it
 # never ends up in the image.
 RUN --mount=type=cache,target=/root/.npm \
-    npm install --global skills@1.10.1 \
+    npm install --global skills@1.11.0 \
     && skills --version >/dev/null
 
 # Empty mount point for the harness layers that agent-circus adds below

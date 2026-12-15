@@ -23,7 +23,7 @@ jobs:
           persist-credentials: false
 
       - name: Set up uv
-        uses: astral-sh/setup-uv@v10.4.0
+        uses: astral-sh/setup-uv@v10.4.2
         with:
           enable-cache: false
           version: latest-known
@@ -41,20 +41,30 @@ jobs:
               echo "A GitHub pre-release needs a v2 or later pre-release tag such as v2.1.0rc1: $RELEASE_TAG" >&2
               exit 1
             fi
-            if ! git merge-base --is-ancestor "$RELEASE_TAG" origin/develop \
-              && ! git merge-base --is-ancestor "$RELEASE_TAG" origin/main; then
-              echo "Pre-release tag $RELEASE_TAG is not on develop or main" >&2
-              exit 1
-            fi
+            allowed_branches=(develop main)
           else
             if [[ ! "$RELEASE_TAG" =~ ^v([2-9]|[1-9][0-9]+)\.[0-9]+\.[0-9]+$ ]]; then
               echo "A stable release needs a stable v2 or later tag such as v2.0.0: $RELEASE_TAG" >&2
               exit 1
             fi
-            if ! git merge-base --is-ancestor "$RELEASE_TAG" origin/main; then
-              echo "Release tag $RELEASE_TAG is not on the main branch" >&2
-              exit 1
+            allowed_branches=(main)
+          fi
+          # A maintenance branch vN (for example v2) may release only
+          # versions with major version N. BASH_REMATCH[1] is the major
+          # version from the tag check above.
+          allowed_branches+=("v${BASH_REMATCH[1]}")
+
+          on_allowed_branch=false
+          for branch in "${allowed_branches[@]}"; do
+            # A missing branch, such as origin/v3 before it exists, counts as "not on it".
+            if git merge-base --is-ancestor "$RELEASE_TAG" "origin/$branch" 2>/dev/null; then
+              on_allowed_branch=true
+              break
             fi
+          done
+          if [[ "$on_allowed_branch" != true ]]; then
+            echo "Release tag $RELEASE_TAG is not on any of these branches: ${allowed_branches[*]}" >&2
+            exit 1
           fi
 
           uv run --no-project --python 3.14 python - <<'PY'
@@ -110,7 +120,7 @@ jobs:
       # The publish job needs no repository files, so it skips checkout.
       # Tell setup-uv that the empty workdir is intentional.
       - name: Set up uv
-        uses: astral-sh/setup-uv@v10.4.0
+        uses: astral-sh/setup-uv@v10.4.2
         with:
           enable-cache: false
           ignore-empty-workdir: true

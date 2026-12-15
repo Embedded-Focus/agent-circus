@@ -259,7 +259,20 @@ def test_doctor_json_with_running_sandbox(doctor_env):
                     ],
                 },
                 "network": {"ports": []},
-            }
+            },
+            "active_config": {
+                "spec": {
+                    "root_disk": {"kind": "managed", "size_mib": 4096},
+                    "mounts": [
+                        {
+                            "type": "Bind",
+                            "host": str(doctor_env),
+                            "guest": "/workspace",
+                        }
+                    ],
+                },
+                "network": {"ports": []},
+            },
         }
     )
     FakeInvoker.behavior["exec_handlers"] = {"/proc/1/comm": (0, "s6-svscan\n")}

@@ -2561,3 +2561,49 @@ def test_up_accepts_extra_mounts_next_to_workspace_mount(tmp_path, fake_msb):
     ]
     assert f"{tmp_path}:/workspace" in volume_flags
     assert "/data:/data:ro" in volume_flags
+
+
+def test_up_reuse_verifies_masks_against_sandbox_not_prospective_mounts(
+    tmp_path, fake_msb, monkeypatch, tmp_path_factory
+):
+    """An existing sandbox is judged by its own mounts, not a new boot's.
+
+    The harness config mount (~/.codex) contains XDG_STATE_HOME, so a
+    fresh sandbox would be rejected: the mask source would sit inside a
+    share. The running sandbox's saved masks match its actual mounts, so
+    reuse must pass instead of failing on the prospective list.
+    """
+    from agent_circus.config import shadow_source_file
+
+    (tmp_path / ".env").write_text("SECRET=1", encoding="utf-8")
+    config_dir = tmp_path / ".agent-circus"
+    config_dir.mkdir(exist_ok=True)
+    (config_dir / "config.toml").write_text(
+        'shadow = [".env"]\n[git]\nworktree_mirror = false\n'
+    )
+    # HOME stays outside the workspace share: the source must only be
+    # inside the harness mount for this test, not inside the workspace.
+    home = tmp_path_factory.mktemp("reuse-home")
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("XDG_STATE_HOME", str(home / ".codex" / "state"))
+    # The collector reads the real resolver in config.py, so the harness
+    # directory must actually exist for the mount to be proposed.
+    (home / ".codex").mkdir()
+    name = sandbox_name_for_workspace(tmp_path)
+    workspace_mount = {"type": "Bind", "host": str(tmp_path), "guest": "/workspace"}
+    mask = {
+        "type": "Bind",
+        "host": str(shadow_source_file()),
+        "guest": "/workspace/.env",
+        "options": {"readonly": True},
+    }
+    fake_msb["list_output"] = json.dumps([{"name": name, "status": "Running"}])
+    fake_msb["inspect_json"] = json.dumps(
+        {
+            "config": {"spec": {"mounts": [workspace_mount]}},
+            "active_config": {"spec": {"mounts": [workspace_mount, mask]}},
+        }
+    )
+    result = runner.invoke(app, ["up", "--workspace", str(tmp_path)])
+    assert result.exit_code == 0, result.output
+    assert not [c for c in fake_msb["calls"] if c and c[0] == "run"]
