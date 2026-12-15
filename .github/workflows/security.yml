@@ -5,10 +5,12 @@ on:
     branches:
       - develop
       - main
+      - "v[0-9]*"
   pull_request:
     branches:
       - develop
       - main
+      - "v[0-9]*"
   schedule:
     - cron: "27 5 * * 1"
   workflow_dispatch:
@@ -45,7 +47,7 @@ jobs:
         uses: actions/checkout@v7
 
       - name: Set up uv
-        uses: astral-sh/setup-uv@v10.4.0
+        uses: astral-sh/setup-uv@v10.4.2
         with:
           enable-cache: true
           version: latest-known
@@ -56,19 +58,23 @@ jobs:
       - name: Audit locked dependencies
         run: make audit
 
-  uv-audit-v1:
-    name: uv audit (v1)
+  uv-audit-maintenance:
+    name: uv audit (${{ matrix.branch }})
     runs-on: ubuntu-latest
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    strategy:
+      fail-fast: false
+      matrix:
+        branch: [v1, v2]
 
     steps:
-      - name: Check out v1
+      - name: Check out ${{ matrix.branch }}
         uses: actions/checkout@v7
         with:
-          ref: v1
+          ref: ${{ matrix.branch }}
 
       - name: Set up uv
-        uses: astral-sh/setup-uv@v10.4.0
+        uses: astral-sh/setup-uv@v10.4.2
         with:
           enable-cache: true
           version: latest-known

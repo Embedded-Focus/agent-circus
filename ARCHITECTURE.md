@@ -568,16 +568,20 @@ Implemented. See `plan-msb-s6.md`.
 | Branch | Content | Versions | Tags | Published to |
 |---|---|---|---|---|
 | `v1` | Docker/Podman implementation, security updates only | `1.0.x` | `v1.0.x` | PyPI |
-| `v2` | Microsandbox implementation with the 2.x local image build, fixes only | `2.Y.Z` | `v2.Y.Z` | PyPI |
+| `v2` | Microsandbox implementation with the 2.x local image build, fixes only (starts from `main` at `v2.1.0`) | `2.Y.Z`, `2.Y.ZrcN` | `v2.1.1`, ... | PyPI |
 | `develop` | agent-circus 3.x pre-releases, new and not yet battle-tested | `3.Y.ZaN`, `bN`, `rcN` | `v3.0.0rc1`, ... | PyPI, as pre-release |
 | `main` | Battle-tested releases; stays on 2.x until 3.0.0 is out, then carries 3.x | `2.Y.Z`, then `3.Y.Z` | `v2.Y.Z`, then `v3.Y.Z` | PyPI |
 
 A fix raises `PATCH`, a backward-compatible feature raises `MINOR`, a
 breaking change raises `MAJOR`. Pre-releases come from `develop` and
-go to PyPI as pre-releases. Stable releases come from `main`. TestPyPI
-is a manual dry run only. Fixes for the maintenance lines are
-cherry-picked by hand, and nothing merges between `v1` and `develop`.
-`develop` is merged into `main` when a release candidate has been in
-daily use for about two weeks without blocking bugs. Base image
-releases (`base-v*`) can come from `develop` or `main`; the base image
-has its own version (see `images/base/README.md`).
+go to PyPI as pre-releases. Stable releases come from `main`. A
+maintenance branch `vN` (`v1`, `v2`) releases only `N.Y.Z` versions.
+From `v2` on, the publish workflow accepts a tag from a maintenance
+branch only if the branch number matches the major version of the tag.
+TestPyPI is a manual dry run only. Fixes for the maintenance lines are
+cherry-picked by hand, and nothing merges from `develop` or `main` into
+a maintenance branch after it starts. `develop` is merged into `main`
+when a release candidate has been in daily use for about two weeks
+without blocking bugs. Base image releases (`base-v*`) can come from
+`develop` or `main`; the base image has its own version (see
+`images/base/README.md`).
