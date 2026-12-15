@@ -2,7 +2,7 @@
   "name": "agent-circus-harness-codex",
   "private": true,
   "dependencies": {
-    "@agentclientprotocol/codex-acp": "2.13.0",
-    "@openai/codex": "0.175.0"
+    "@agentclientprotocol/codex-acp": "2.16.0",
+    "@openai/codex": "0.178.0"
   }
 }

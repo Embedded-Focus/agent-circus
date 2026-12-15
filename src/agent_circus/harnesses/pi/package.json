@@ -2,7 +2,7 @@
   "name": "agent-circus-harness-pi",
   "private": true,
   "dependencies": {
-    "@earendil-works/pi-coding-agent": "1.9.0",
+    "@earendil-works/pi-coding-agent": "1.10.0",
     "pi-acp": "0.0.36"
   }
 }
