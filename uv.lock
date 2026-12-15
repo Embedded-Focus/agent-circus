@@ -505,25 +505,25 @@ wheels = [
 
 [[package]]
 name = "microsandbox"
-version = "0.8.4"
+version = "0.8.5"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "microsandbox-core" },
 ]
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/71/62/8d1185541d24660868cf49c68adb252a18ce8ee600db8a584663d63f2ff3/microsandbox-0.8.4-cp310-abi3-macosx_14_0_arm64.whl", hash = "sha256:3f77510afecbd2098650d9937795592c1f14131bbc62f3e4f94b7521f8a6101c", size = 52169127, upload-time = "2026-11-30T14:17:27.134Z" },
-    { url = "https://files.pythonhosted.org/packages/4f/2f/1919dcb68b433ac8a439fdfc8d01206fea34127ecdbb4c12ad6523200a1f/microsandbox-0.8.4-cp310-abi3-manylinux_2_28_aarch64.whl", hash = "sha256:c57641b249a98b98481cf89428ff2f9456e77b63862ef2ff31a6253ab27ea855", size = 55802310, upload-time = "2026-11-30T14:17:33.045Z" },
-    { url = "https://files.pythonhosted.org/packages/15/aa/b0c6208982c2ec0c9f34449eed9884dc969330d3e1d4eb2310a204062575/microsandbox-0.8.4-cp310-abi3-manylinux_2_28_x86_64.whl", hash = "sha256:d957c30de4758dc71a9ac1f0bc38a9f4cd22b1da4a95ae700f2173466b26f00d", size = 54750339, upload-time = "2026-11-30T14:17:38.705Z" },
-    { url = "https://files.pythonhosted.org/packages/61/a3/06474e5023f84500ae587094cd7fc2c8a8cd8999a59b7139fd8dfc1f2151/microsandbox-0.8.4-cp310-abi3-win_amd64.whl", hash = "sha256:10c2bee2a3e55afa35975aeb42caaea12882efa5134c6cf02c361b0a492e5de1", size = 51130965, upload-time = "2026-11-30T14:17:44.457Z" },
-    { url = "https://files.pythonhosted.org/packages/2f/6f/2450a5ee1ca206fea37d886f8e06213cf82475842363bca89565cd44fa03/microsandbox-0.8.4-cp310-abi3-win_arm64.whl", hash = "sha256:c0e5ebb06216db7d4f27fdfb0504bdbbc46c7bd246f58624bdbf2bdea4064e1e", size = 52392765, upload-time = "2026-11-30T14:17:50.511Z" },
+    { url = "https://files.pythonhosted.org/packages/02/1a/76e75a33b4feb01aa50d6c21a39a543195e1f751a535746c394fb4cb61e8/microsandbox-0.8.5-cp310-abi3-macosx_14_0_arm64.whl", hash = "sha256:10eac360700088d9da58afdf2336ed7d16d7bbb92ad750262bbb13bbac02da4a", size = 53093472, upload-time = "2026-12-11T08:56:32.848Z" },
+    { url = "https://files.pythonhosted.org/packages/79/0c/9b2cf60e8c06b468640e87135ce0d9df7a0cac95860d842552bdc56fd5d9/microsandbox-0.8.5-cp310-abi3-manylinux_2_28_aarch64.whl", hash = "sha256:558a5974faf9619ac6d0385a292c5f0ac32e9494a08b6ec4310318bba83b0dff", size = 56743867, upload-time = "2026-12-11T08:56:38.991Z" },
+    { url = "https://files.pythonhosted.org/packages/d3/6d/85229870bd05899575624fbe017853aa8f939a34841ed0fcf425089f90c9/microsandbox-0.8.5-cp310-abi3-manylinux_2_28_x86_64.whl", hash = "sha256:e640ece1906f3ef286eb38fa973b767ae899d26910d106dd76c4dc8e9dbc7205", size = 55790935, upload-time = "2026-12-14T20:07:23.155Z" },
+    { url = "https://files.pythonhosted.org/packages/89/5b/d68baaed4a2eaa72aac92aff77e24b271ce6694d49dc67074937fc56098f/microsandbox-0.8.5-cp310-abi3-win_amd64.whl", hash = "sha256:d37ffcd7329e237c4b1a2f8db187e1ac685232c86d5c12cf1325271ec29d3f05", size = 52079103, upload-time = "2026-12-14T20:07:26.436Z" },
+    { url = "https://files.pythonhosted.org/packages/d4/ab/5748fec7e40d14654ae6332f34e43983336663314718d8853b3251d702e2/microsandbox-0.8.5-cp310-abi3-win_arm64.whl", hash = "sha256:406ee91ef94d7b4f963ec58a5f85a883452179a39ea5a3e1ca4192ca23464463", size = 53247021, upload-time = "2026-12-14T20:07:29.628Z" },
 ]
 
 [[package]]
 name = "microsandbox-core"
-version = "0.8.4"
+version = "0.8.5"
 source = { registry = "https://pypi.org/simple" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/55/51/985d40ce23978698f92b8862115d1322d14386ce5914d861f8c8436b40a2/microsandbox_core-0.8.4-py3-none-any.whl", hash = "sha256:15f569f23fba2ea20b4693d0b07bcd4a80122055926966289ea450927d88ba0f", size = 43630, upload-time = "2026-11-30T14:17:52.967Z" },
+    { url = "https://files.pythonhosted.org/packages/5a/2f/e617a566095151d0f986dd1001b603843f78a258c69c2fcefd78118175b1/microsandbox_core-0.8.5-py3-none-any.whl", hash = "sha256:35c27933ec1af7b3cced0690c1803a175e70f661ba40fbcdab4f3f31c1041434", size = 44008, upload-time = "2026-12-11T08:56:05.867Z" },
 ]
 
 [[package]]
