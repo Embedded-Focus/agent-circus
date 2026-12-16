@@ -3,7 +3,7 @@ name: Harness smoke tests
 # Installs each built-in harness with its install.sh in the published base
 # image and then runs the [check] command of its harness.toml, so a broken
 # definition, pin, or lockfile fails the pull request. The base image
-# itself is smoke-tested by publish-base-image.yml.
+# itself is smoke-tested by publish-base-image.yml separately.
 
 on:
   pull_request:
