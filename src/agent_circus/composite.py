@@ -349,7 +349,9 @@ def prepare_composite_image(
         _record_composite_entry(environ, now, tag, base, records)
         return PreparedImage(tag=tag, base_tag=None, loaded=False, installed=installed)
     hex12 = tag.split(":", 1)[1]
-    archive = image_tar_dir(tar_dir) / f"agent-circus-{hex12}.tar"
+    archive_dir = image_tar_dir(tar_dir, environ)
+    archive_dir.mkdir(parents=True, exist_ok=True)
+    archive = archive_dir / f"agent-circus-{hex12}.tar"
     try:
         write_composite_archive(
             archive,

@@ -522,7 +522,9 @@ def install_layers(
                 continue
         jobs.append(LayerJob(harness=selected, key=key))
     if jobs:
-        base_tag = ensure_base_loaded(invoker, base, blob_cache, image_tar_dir(tar_dir))
+        base_tag = ensure_base_loaded(
+            invoker, base, blob_cache, image_tar_dir(tar_dir, environ)
+        )
         installed = run_harness_installer(
             invoker,
             config,
