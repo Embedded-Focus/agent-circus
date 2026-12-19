@@ -14,7 +14,7 @@ from fake_gateway import FakeGateway, sandbox_entry
 from typer.testing import CliRunner
 
 import agent_circus.cli as cli_module
-from agent_circus.cli import app
+from agent_circus.cli import _boot_settings_sdk, app
 from agent_circus.config import (
     GUEST_HOME,
     ROUTER_GUEST_PORT,
@@ -559,6 +559,41 @@ def test_up_keeps_env_table_uv_project_environment(tmp_path, fake_msb):
     assert not any(
         e == f"UV_PROJECT_ENVIRONMENT={UV_PROJECT_ENVIRONMENT_DEFAULT}" for e in envs
     )
+
+
+def test_boot_settings_sdk_maps_shadow_masks_read_only(tmp_path):
+    """Shadow masks are always read-only; shares keep their options.
+
+    All masks share one host shadow source file, so a writable mask
+    would leak guest writes into every other sandbox's masks.
+    """
+    config = parse_config({})
+    mask_host = tmp_path / "shadow-source"
+    settings = _boot_settings_sdk(
+        config,
+        tmp_path,
+        None,
+        image="localhost/ac:1",
+        sandbox_mounts=[
+            (str(tmp_path), "/workspace"),
+            ("/srv/ro-share", "/srv/ro:ro"),
+            ("/srv/rw-share", "/srv/rw:rw"),
+        ],
+        shadow_masks=[(str(mask_host), "/workspace/.env")],
+        port_forwards=(),
+        docker_volume=None,
+        uv_environment=None,
+    )
+
+    mounts = settings["mounts"]
+    # The workspace share stays read-write.
+    assert (str(tmp_path), "/workspace", False) in mounts
+    # A share's ":ro" option maps to read-only.
+    assert ("/srv/ro-share", "/srv/ro", True) in mounts
+    assert ("/srv/rw-share", "/srv/rw", False) in mounts
+    # The mask is read-only even though its guest spec carries no
+    # option (resolve_shadow_masks returns bare guest paths).
+    assert (str(mask_host), "/workspace/.env", True) in mounts
 
 
 def _enable_docker(tmp_path: Path, size: str = "10G") -> None:

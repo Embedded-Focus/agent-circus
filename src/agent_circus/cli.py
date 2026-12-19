@@ -940,7 +940,7 @@ def _boot_settings_sdk(
     :param link: Host agent link path for the vsock route, or ``None``.
     :param image: Image reference to boot.
     :param sandbox_mounts: ``(host, guest spec)`` directory shares.
-    :param shadow_masks: ``(host file, guest spec)`` single-file binds.
+    :param shadow_masks: ``(host file, guest path)`` single-file binds.
     :param port_forwards: Port forwards to publish.
     :param docker_volume: Persistent docker volume name, or ``None``.
     :param uv_environment: ``UV_PROJECT_ENVIRONMENT`` value, or ``None``.
@@ -948,7 +948,7 @@ def _boot_settings_sdk(
     :raises ConfigurationError: If a setting cannot be parsed.
     """
     mounts: list[tuple[str, str, bool]] = []
-    for host, guest_spec in [*sandbox_mounts, *shadow_masks]:
+    for host, guest_spec in sandbox_mounts:
         guest, _, options = guest_spec.partition(":")
         if options not in ("", "ro", "rw"):
             raise ConfigurationError(
@@ -956,6 +956,11 @@ def _boot_settings_sdk(
                 "SDK backend knows ro and rw"
             )
         mounts.append((host, guest, options == "ro"))
+    # Shadow masks are always read-only, like the binary path's ":ro"
+    # suffix. Every mask shares one host file (shadow_source_file), so
+    # a guest write would leak into every other sandbox's masks.
+    for host, guest in shadow_masks:
+        mounts.append((host, guest, True))
     memory_mib = parse_size_mib(config.sandbox.memory)
     if memory_mib is None:
         raise ConfigurationError(
