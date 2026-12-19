@@ -1,0 +1,278 @@
+"""Gateway to the microsandbox Python SDK.
+
+One module owns all SDK access. Callers ask the gateway for logical
+operations; the gateway talks to the async SDK and converts its
+results into the agent-circus dataclasses (:class:`agent_circus.sandbox.
+SandboxInfo` and friends), so parsers and formatters stay unchanged.
+
+Exception mapping: every SDK failure surfaces as
+:class:`agent_circus.exceptions.MsbCommandError` carrying the SDK
+message text. Finer-grained mapping (not-found, image-in-use) lands
+with the call sites that consume it, in later phases.
+
+The SDK runs the ``msb`` binary as its runtime. The gateway pins the
+binary that :func:`agent_circus.msb.resolve_msb_binary` resolved (the
+configured ``[msb] binary``, the wheel-bundled binary, or ``PATH``)
+into the SDK with ``set_runtime_msb_path``, so both paths use the same
+runtime home and see the same sandboxes.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import os
+from collections.abc import Coroutine
+from pathlib import Path
+from typing import Any, Literal, Protocol, TypeVar
+
+import microsandbox
+from microsandbox_core._native import set_runtime_msb_path
+from microsandbox_core.errors import MicrosandboxError
+
+from .exceptions import ConfigurationError, MsbCommandError
+from .images import ImageEntry
+from .msb import resolve_msb_binary
+from .sandbox import SandboxInfo, VolumeInfo
+
+#: Values the backend switch accepts during the migration.
+BackendName = Literal["sdk", "cli"]
+
+#: Environment variable that selects the backend during the migration.
+#: Default ``cli`` until Phase 6; removed together with the switch.
+BACKEND_ENV_VAR = "AGENT_CIRCUS_MSB_BACKEND"
+
+T = TypeVar("T")
+
+
+def _sdk() -> Any:
+    """Return the SDK module.
+
+    The native classes in ``microsandbox_core._native`` are built at
+    runtime from a schema, so a type checker cannot see their
+    attributes. All SDK attribute access goes through this accessor,
+    whose ``Any`` return type keeps the dynamic surface in one place.
+    """
+    return microsandbox
+
+
+def resolve_backend(
+    environ: dict[str, str] | os._Environ[str] | None = None,
+) -> BackendName:
+    """Read the backend switch from the environment.
+
+    :param environ: Mapping to read; defaults to :data:`os.environ`.
+    :returns: ``"sdk"`` or ``"cli"``.
+    :raises ConfigurationError: If the variable holds another value.
+    """
+    source = os.environ if environ is None else environ
+    value = source.get(BACKEND_ENV_VAR, "cli")
+    if value not in ("sdk", "cli"):
+        raise ConfigurationError(
+            f"{BACKEND_ENV_VAR} must be 'sdk' or 'cli', got {value!r}"
+        )
+    return value  # type: ignore[return-value]
+
+
+def run_async(awaitable: Coroutine[Any, Any, T]) -> T:
+    """Run one gateway operation to completion for a sync caller.
+
+    Each Typer command calls this at most once, at the top, and runs
+    all of its gateway operations inside that one event loop. The
+    awaitable must come from an agent-circus async function (a gateway
+    method); a bare native SDK call such as
+    ``microsandbox.Sandbox.list()`` raises ``RuntimeError: no running
+    event loop`` when it is created outside a loop (spike G10), which
+    is why the native calls stay inside the gateway method bodies.
+
+    :param awaitable: The coroutine to run.
+    :returns: The coroutine's result.
+    """
+    return asyncio.run(awaitable)
+
+
+def _map_error(exc: MicrosandboxError) -> MsbCommandError:
+    """Convert an SDK error into the agent-circus error type.
+
+    :param exc: The SDK exception.
+    :returns: A :class:`MsbCommandError` carrying the SDK message text.
+    """
+    return MsbCommandError(str(exc), returncode=1, stderr=str(exc))
+
+
+class MsbGateway(Protocol):
+    """Async operations the CLI needs, as the migration test seam.
+
+    Fakes implement this protocol and record calls; the SDK
+    implementation below is the production backend. Methods return the
+    agent-circus dataclasses, not SDK types.
+    """
+
+    async def list_sandboxes(
+        self, *, running_only: bool = False
+    ) -> list[SandboxInfo]: ...
+
+    async def start(self, name: str) -> None: ...
+
+    async def stop(
+        self, name: str, *, force: bool = False, timeout: float | None = None
+    ) -> None: ...
+
+    async def remove(self, name: str, *, force: bool = False) -> None: ...
+
+    async def list_volumes(self) -> list[VolumeInfo]: ...
+
+    async def list_images(self) -> list[ImageEntry]: ...
+
+
+class MsbSdkGateway:
+    """SDK-backed gateway; the production :class:`MsbGateway`.
+
+    Construct one per command (or per long-running process) and call
+    its methods inside one event loop. The constructor pins the
+    resolved msb binary into the SDK; this is a process-wide setting,
+    so construct the gateway before any other SDK use in the process.
+    """
+
+    def __init__(self, binary: Path) -> None:
+        """Pin the runtime binary and store the gateway's SDK handle.
+
+        :param binary: Path of the resolved ``msb`` binary.
+        """
+        self.binary = binary
+        set_runtime_msb_path(str(binary))
+
+    async def list_sandboxes(self, *, running_only: bool = False) -> list[SandboxInfo]:
+        """List sandboxes, following the ``SandboxPage`` cursor.
+
+        :param running_only: Keep only sandboxes whose status is
+            ``running``.
+        :returns: Entries in page order.
+        :raises MsbCommandError: If an SDK call fails.
+        """
+        entries: list[SandboxInfo] = []
+        try:
+            page: Any = await _sdk().Sandbox.list()
+            while True:
+                for handle in page.sandboxes:
+                    info = await handle.info()
+                    status_value: str = info["status"].value
+                    if running_only and status_value != "running":
+                        continue
+                    created = info.get("created_at")
+                    updated = info.get("updated_at")
+                    entries.append(
+                        SandboxInfo(
+                            name=info["name"],
+                            status=status_value.capitalize(),
+                            id=info.get("id"),
+                            created_at=created.timestamp() if created else None,
+                            updated_at=updated.timestamp() if updated else None,
+                        )
+                    )
+                cursor = page.next_cursor
+                if cursor is None:
+                    return entries
+                page = await _sdk().Sandbox.list_with(cursor=cursor)
+        except MicrosandboxError as e:
+            raise _map_error(e) from e
+
+    async def start(self, name: str) -> None:
+        """Start a stopped sandbox, detached so it outlives the command.
+
+        :param name: Sandbox name.
+        :raises MsbCommandError: If an SDK call fails.
+        """
+        try:
+            await _sdk().Sandbox.start(name, detached=True)
+        except MicrosandboxError as e:
+            raise _map_error(e) from e
+
+    async def stop(
+        self, name: str, *, force: bool = False, timeout: float | None = None
+    ) -> None:
+        """Stop a sandbox gracefully, or kill it.
+
+        :param name: Sandbox name.
+        :param force: Kill instead of a graceful shutdown (the
+            ``--force`` mapping).
+        :param timeout: Grace period in seconds for the graceful stop.
+        :raises MsbCommandError: If an SDK call fails.
+        """
+        try:
+            sb: Any = await _sdk().Sandbox.get(name)
+            if force:
+                await sb.kill()
+            else:
+                await sb.stop(timeout)
+        except MicrosandboxError as e:
+            raise _map_error(e) from e
+
+    async def remove(self, name: str, *, force: bool = False) -> None:
+        """Remove a sandbox and its state.
+
+        The SDK refuses to remove a running sandbox, so ``force`` stops
+        the sandbox first and falls back to a kill when the graceful
+        stop fails (the ``remove --force`` mapping).
+
+        :param name: Sandbox name.
+        :param force: Stop or kill a running sandbox before removal.
+        :raises MsbCommandError: If an SDK call fails.
+        """
+        try:
+            if force:
+                sb: Any = await _sdk().Sandbox.get(name)
+                try:
+                    await sb.stop(30.0)
+                except MicrosandboxError:
+                    await sb.kill()
+            await _sdk().Sandbox.remove(name)
+        except MicrosandboxError as e:
+            raise _map_error(e) from e
+
+    async def list_volumes(self) -> list[VolumeInfo]:
+        """List the host-level msb volumes.
+
+        :returns: Entries in SDK order.
+        :raises MsbCommandError: If an SDK call fails.
+        """
+        try:
+            handles: Any = await _sdk().Volume.list()
+            volumes: list[VolumeInfo] = []
+            for handle in handles:
+                info = await handle.info()
+                volumes.append(
+                    VolumeInfo(
+                        name=info["name"],
+                        kind=str(info["kind"].value),
+                        capacity_bytes=info.get("capacity_bytes"),
+                    )
+                )
+            return volumes
+        except MicrosandboxError as e:
+            raise _map_error(e) from e
+
+    async def list_images(self) -> list[ImageEntry]:
+        """List the locally cached images.
+
+        :returns: Entries in SDK order.
+        :raises MsbCommandError: If an SDK call fails.
+        """
+        try:
+            handles: Any = await _sdk().Image.list()
+            return [
+                ImageEntry(reference=handle.reference, size_bytes=handle.size_bytes)
+                for handle in handles
+            ]
+        except MicrosandboxError as e:
+            raise _map_error(e) from e
+
+
+def create_gateway(config_binary: str | None = None) -> MsbSdkGateway:
+    """Resolve the msb binary and build the SDK gateway.
+
+    :param config_binary: Explicit binary path from configuration
+        (``[msb] binary``).
+    :returns: The gateway, pinned to the resolved binary.
+    :raises MsbNotFoundError: If no usable binary can be found.
+    """
+    return MsbSdkGateway(resolve_msb_binary(config_binary))
