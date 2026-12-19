@@ -8,6 +8,7 @@ follow the host output in ``tasks/msb-sdk-spike/RESULTS.md``.
 
 from __future__ import annotations
 
+import asyncio
 import json
 from pathlib import Path
 from typing import Any
@@ -167,3 +168,80 @@ def test_image_prune_dry_run_lists_through_the_gateway(
 
     assert result.exit_code == 0
     assert f"Would remove image localhost/agent-circus:{'a' * 12}" in result.output
+
+
+def test_dashboard_refresh_reads_through_the_gateway() -> None:
+    """One refresh round lists, inspects, and fetches metrics via the gateway."""
+    from agent_circus.dashboard import DashboardCollector
+    from agent_circus.sandbox import SandboxMetrics
+
+    gateway = FakeGateway()
+    gateway.sandboxes = [sandbox_entry("agents-demo")]
+    gateway.saved_config_results["agents-demo"] = saved_config_spec(
+        workspace="/home/user/project",
+        ports=[("127.0.0.1", 7779, 7777, "tcp"), ("0.0.0.0", 7780, 7780, "tcp")],
+    )
+    gateway.metrics_result = {
+        "agents-demo": SandboxMetrics(
+            name="agents-demo",
+            state="running",
+            cpu_percent=12.5,
+            memory_used_bytes=1000,
+        )
+    }
+
+    class FakeInvoker:
+        def __init__(self, binary: Path) -> None:
+            pass
+
+        def run(self, args: list[str], **kwargs: Any) -> Any:
+            raise AssertionError("the invoker must not run list/inspect/metrics")
+
+    async def no_router(forward: object) -> None:
+        return None
+
+    collector = DashboardCollector(
+        FakeInvoker(Path("/fake")),
+        8080,
+        router_fetch=no_router,
+        backend=gateway,
+    )
+
+    async def collect() -> Any:
+        views, _generated_at, refresh_error, metrics_error = await collector.sandboxes()
+        return views, refresh_error, metrics_error
+
+    views, refresh_error, metrics_error = asyncio.run(collect())
+
+    assert refresh_error is None
+    assert metrics_error is None
+    assert len(views) == 1
+    view = views[0]
+    assert view["managed"] is True
+    assert view["project"] == "demo"
+    assert view["ports"] == [
+        {"host": "127.0.0.1", "host_port": 7779, "guest_port": 7777, "protocol": "tcp"}
+    ]
+    assert view["resources"]["cpu_percent"] == pytest.approx(12.5)
+
+
+def test_router_resolver_reads_through_the_gateway() -> None:
+    """The resolver answers from the gateway's saved config."""
+    from agent_circus.proxy import RouterResolver
+
+    gateway = FakeGateway()
+    gateway.saved_config_results["agents-demo"] = saved_config_spec(
+        ports=[("0.0.0.0", 7780, 7780, "tcp")],
+    )
+
+    class FakeInvoker:
+        def __init__(self, binary: Path) -> None:
+            pass
+
+        def run(self, args: list[str], **kwargs: Any) -> Any:
+            raise AssertionError("the invoker must not run inspect")
+
+    resolver = RouterResolver(FakeInvoker(Path("/fake")), backend=gateway)
+    lookup = asyncio.run(resolver.resolve("agents-demo"))
+    assert lookup.status == "ok"
+    assert lookup.address == ("127.0.0.1", 7780)

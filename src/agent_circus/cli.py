@@ -1041,6 +1041,24 @@ def _resolve_invoker(workspace: Path) -> tuple[AgentCircusConfig, MsbInvoker]:
     return config, MsbInvoker(binary)
 
 
+def _dashboard_backend(config: AgentCircusConfig | None) -> Any:
+    """Return the dashboard/proxy read backend for the selected mode.
+
+    The sdk backend shares one gateway between the dashboard collector
+    and the proxy resolver, so both read through the pinned binary in
+    the running loop. The cli backend returns ``None``, which keeps the
+    worker-thread invoker calls.
+
+    :param config: Loaded configuration, or ``None`` when unreadable.
+    :returns: The SDK gateway, or ``None`` on the cli backend.
+    :raises AgentCircusError: If the binary cannot be resolved on the
+        sdk backend.
+    """
+    if not sdk_backend_selected():
+        return None
+    return create_gateway(config.binary if config else None)
+
+
 def _docker_volumes(invoker: MsbInvoker) -> dict[str, VolumeInfo] | None:
     """Return existing msb volumes by name.
 
@@ -6160,14 +6178,15 @@ def proxy(
         typer.echo("Shell: off (start with --shell to enable)")
     try:
         tracker = ConnectionTracker()
-        collector = DashboardCollector(invoker, resolved_port)
+        backend = _dashboard_backend(_config)
+        collector = DashboardCollector(invoker, resolved_port, backend=backend)
         dashboard = DashboardApp(
             collector, tracker, resolved_port, shells=shells, public_url=public
         )
         asyncio.run(
             serve(
                 resolved_port,
-                RouterResolver(invoker),
+                RouterResolver(invoker, backend=backend),
                 tracker=tracker,
                 dashboard=dashboard,
                 public_url=public,

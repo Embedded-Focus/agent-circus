@@ -19,7 +19,7 @@ import shlex
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any, Literal, Protocol
 
 from .config import (
     ROUTER_GUEST_PORT,
@@ -54,6 +54,99 @@ REFRESH_INTERVAL_S = 3.0
 
 #: Seconds to wait for one bulk ``msb metrics`` command.
 METRICS_TIMEOUT_S = 10.0
+
+
+class DashboardBackend(Protocol):
+    """Async reads the dashboard collector needs from msb.
+
+    The SDK gateway implements this directly; the cli backend uses
+    :class:`InvokerDashboardBackend`, which runs the binary calls in
+    worker threads. Methods raise :class:`MsbCommandError` (or
+    :class:`ConfigurationError` for unusable output) on failure.
+    """
+
+    async def list_sandboxes(self) -> list[SandboxInfo]: ...
+
+    async def saved_config(self, name: str) -> str: ...
+
+    async def metrics(self) -> dict[str, SandboxMetrics]: ...
+
+
+class InvokerDashboardBackend:
+    """CLI-backend adapter: run the msb calls in worker threads.
+
+    The collector's event loop must not block on the binary, so the
+    adapter keeps the ``asyncio.to_thread`` wrappers the collector used
+    before the backend seam existed.
+
+    :param invoker: Invoker bound to the resolved msb binary.
+    """
+
+    def __init__(self, invoker: _MsbRunner) -> None:
+        """Store the invoker to run the msb calls with.
+
+        :param invoker: Invoker bound to the resolved msb binary.
+        """
+        self._invoker = invoker
+
+    async def list_sandboxes(self) -> list[SandboxInfo]:
+        """Run ``msb list --format json`` and parse the entries.
+
+        :returns: All sandbox entries.
+        :raises MsbCommandError: If the command fails.
+        :raises ConfigurationError: If the output cannot be parsed.
+        """
+        result = await asyncio.to_thread(
+            self._invoker.run, build_list_args(running_only=False), check=False
+        )
+        if result.returncode != 0:
+            raise MsbCommandError(
+                "msb list failed",
+                returncode=result.returncode,
+                stderr=result.stderr or "",
+            )
+        return parse_sandbox_list_output(result.stdout)
+
+    async def saved_config(self, name: str) -> str:
+        """Run ``msb inspect`` and return the raw output.
+
+        :param name: Sandbox name.
+        :returns: The inspect output document.
+        :raises MsbCommandError: If the command fails.
+        """
+        result = await asyncio.to_thread(
+            self._invoker.run, build_inspect_args(name), check=False
+        )
+        if result.returncode != 0:
+            raise MsbCommandError(
+                "msb inspect failed",
+                returncode=result.returncode,
+                stderr=result.stderr or "",
+            )
+        return result.stdout
+
+    async def metrics(self) -> dict[str, SandboxMetrics]:
+        """Run one bulk ``msb metrics`` command and parse the records.
+
+        :returns: Valid samples by sandbox name.
+        :raises MsbCommandError: If the command fails or times out.
+        :raises ConfigurationError: If the output is not a usable
+            document.
+        """
+        result = await asyncio.to_thread(
+            self._invoker.run,
+            build_metrics_args(),
+            check=False,
+            timeout=METRICS_TIMEOUT_S,
+        )
+        if result.returncode != 0:
+            raise MsbCommandError(
+                "msb metrics failed",
+                returncode=result.returncode,
+                stderr=result.stderr or "",
+            )
+        return parse_metrics_output(result.stdout)
+
 
 #: Router state as shown per sandbox.
 RouterState = Literal["ok", "stopped", "no-router", "unreachable", "outdated"]
@@ -562,8 +655,14 @@ class DashboardCollector:
         router_fetch=fetch_router_status,
         history: ResourceHistory | None = None,
         sleep: Callable[[float], Any] = asyncio.sleep,
+        backend: DashboardBackend | None = None,
     ) -> None:
-        """Store the invoker and settings.
+        """Store the invoker, the backend, and the settings.
+
+        The invoker stays for the guest exec calls (daemon logs), which
+        are not part of the backend seam. *backend* serves the list,
+        saved-config, and metrics reads; ``None`` uses the cli backend
+        adapter around *invoker*.
 
         :param invoker: Invoker bound to the resolved msb binary.
         :param proxy_port: Host port of the central proxy.
@@ -574,8 +673,14 @@ class DashboardCollector:
             ``None`` creates one bound to *clock*.
         :param sleep: Awaitable delay used between collection rounds
             (injected for tests; production uses :func:`asyncio.sleep`).
+        :param backend: Read backend (the SDK gateway on the sdk
+            backend); ``None`` runs the msb binary calls in worker
+            threads.
         """
         self._invoker = invoker
+        self._backend = (
+            backend if backend is not None else InvokerDashboardBackend(invoker)
+        )
         self._proxy_port = proxy_port
         self._clock = clock
         self._router_fetch = router_fetch
@@ -589,48 +694,29 @@ class DashboardCollector:
         self._history = history if history is not None else ResourceHistory(clock=clock)
 
     async def _collect_metrics(self) -> dict[str, SandboxMetrics]:
-        """Run one bulk ``msb metrics`` command for all sandboxes.
+        """Fetch one bulk metrics sample for all sandboxes.
 
-        :returns: Valid samples by sandbox name; empty when the command
-            fails or the output is not a valid document. Sets
+        :returns: Valid samples by sandbox name; empty when the fetch
+            fails or the report is not a usable document. Sets
             :attr:`_metrics_error` to a short safe message on failure
             (never raw stderr or exception details).
         """
         self._metrics_error = None
         try:
-            result = await asyncio.to_thread(
-                self._invoker.run,
-                build_metrics_args(),
-                check=False,
-                timeout=METRICS_TIMEOUT_S,
-            )
+            return await self._backend.metrics()
         except (MsbCommandError, OSError, TimeoutError) as e:
             self._metrics_error = "msb metrics failed"
             logger.debug("msb metrics command failed: %s", e)
             return {}
-        if result.returncode != 0:
-            self._metrics_error = "msb metrics failed"
-            return {}
-        try:
-            return parse_metrics_output(result.stdout)
         except ConfigurationError as e:
             self._metrics_error = "msb metrics returned unusable output"
             logger.debug("msb metrics parse failed: %s", e)
             return {}
 
     async def _refresh(self) -> None:
-        """Run one ``msb list``, inspect, router-status and metrics round."""
+        """Run one list, inspect, router-status and metrics round."""
         try:
-            result = await asyncio.to_thread(
-                self._invoker.run, build_list_args(running_only=False), check=False
-            )
-            if result.returncode != 0:
-                raise MsbCommandError(
-                    "msb list failed",
-                    returncode=result.returncode,
-                    stderr=result.stderr or "",
-                )
-            infos = parse_sandbox_list_output(result.stdout)
+            infos = await self._backend.list_sandboxes()
         except (MsbCommandError, ConfigurationError) as e:
             stderr_line = str(getattr(e, "stderr", "") or "").strip().splitlines()
             detail = stderr_line[0] if stderr_line else str(e)
@@ -640,7 +726,7 @@ class DashboardCollector:
         self._generated_at = self._clock()
 
         async def facts_for(info: SandboxInfo) -> tuple[str, InspectFacts | None]:
-            """Inspect one sandbox, reusing the cache for the same creation."""
+            """Read one sandbox's saved config, reusing cached facts."""
             cached = self._facts_cache.get(info.name)
             if (
                 cached is not None
@@ -649,13 +735,7 @@ class DashboardCollector:
             ):
                 return info.name, cached[1]
             try:
-                result = await asyncio.to_thread(
-                    self._invoker.run, build_inspect_args(info.name), check=False
-                )
-                if result.returncode != 0:
-                    facts = None
-                else:
-                    facts = inspect_facts(result.stdout)
+                facts = inspect_facts(await self._backend.saved_config(info.name))
             except (MsbCommandError, ConfigurationError):
                 facts = None
             if info.created_at is not None and facts is not None:
