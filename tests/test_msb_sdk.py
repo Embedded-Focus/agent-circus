@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from microsandbox_core.errors import MicrosandboxError
+from microsandbox_core.errors import MicrosandboxError, SandboxNotFoundError
 
 from agent_circus import msb_sdk
 from agent_circus.exceptions import ConfigurationError, MsbCommandError
@@ -18,7 +18,7 @@ from agent_circus.msb_sdk import (
     resolve_backend,
     run_async,
 )
-from agent_circus.sandbox import SandboxInfo, VolumeInfo
+from agent_circus.sandbox import SandboxInfo, VolumeInfo, sandbox_image
 
 
 class FakeEnum:
@@ -36,16 +36,35 @@ class FakeNamespace:
 
 
 class FakeSandboxHandle:
-    """A fake SDK ``Sandbox`` handle: info(), stop(), kill()."""
+    """A fake SDK ``Sandbox`` handle: info(), config(), stop(), kill()."""
 
-    def __init__(self, info: dict[str, Any], *, stop_fails: bool = False) -> None:
+    def __init__(
+        self,
+        info: dict[str, Any],
+        *,
+        config: dict[str, Any] | None = None,
+        stop_fails: bool = False,
+        info_error: Exception | None = None,
+        config_error: Exception | None = None,
+    ) -> None:
         self.info_result = info
+        self.config_result = config if config is not None else {"spec": {"image": None}}
         self.stop_fails = stop_fails
+        self.info_error = info_error
+        self.config_error = config_error
         self.calls: list[tuple[str, tuple[Any, ...]]] = []
 
     async def info(self) -> dict[str, Any]:
         self.calls.append(("info", ()))
+        if self.info_error is not None:
+            raise self.info_error
         return self.info_result
+
+    async def config(self) -> dict[str, Any]:
+        self.calls.append(("config", ()))
+        if self.config_error is not None:
+            raise self.config_error
+        return self.config_result
 
     async def stop(self, timeout: float | None = None) -> None:
         self.calls.append(("stop", (timeout,)))
@@ -239,8 +258,65 @@ class TestListSandboxes:
                 id="x:1",
                 created_at=created.timestamp(),
                 updated_at=created.timestamp(),
+                raw={"image": None},
             )
         ]
+
+    def test_list_entry_image_reaches_sandbox_image(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        handle = FakeSandboxHandle(
+            sandbox_info("a", "running"),
+            config={"spec": {"image": "ghcr.io/example/base:1"}},
+        )
+        local_source = FakeSandboxHandle(
+            sandbox_info("b", "running"),
+            config={"spec": {"image": {"kind": "Bind", "path": "/srv/rootfs"}}},
+        )
+        sdk = make_fake_sdk(pages=[FakePage([handle, local_source])])
+        gateway = make_gateway(monkeypatch, sdk)
+
+        entries = run_async(gateway.list_sandboxes())
+
+        assert sandbox_image(entries[0]) == "ghcr.io/example/base:1"
+        # A local source mapping has no single reference string; the
+        # parser reports "unknown", like the binary backend does.
+        assert entries[0].raw["image"] == "ghcr.io/example/base:1"
+        assert isinstance(entries[1].raw["image"], dict)
+        assert sandbox_image(entries[1]) is None
+
+    def test_list_skips_a_sandbox_removed_during_listing(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        removed_before_info = FakeSandboxHandle(
+            sandbox_info("gone", "running"),
+            info_error=SandboxNotFoundError("sandbox gone not found"),
+        )
+        removed_before_config = FakeSandboxHandle(
+            sandbox_info("also-gone", "running"),
+            config_error=SandboxNotFoundError("sandbox also-gone not found"),
+        )
+        staying = FakeSandboxHandle(sandbox_info("a", "running"))
+        sdk = make_fake_sdk(
+            pages=[FakePage([removed_before_info, removed_before_config, staying])]
+        )
+        gateway = make_gateway(monkeypatch, sdk)
+
+        entries = run_async(gateway.list_sandboxes())
+
+        assert [e.name for e in entries] == ["a"]
+
+    def test_list_fails_when_an_info_call_fails(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        broken = FakeSandboxHandle(
+            sandbox_info("a", "running"), info_error=FakeError("info failed")
+        )
+        sdk = make_fake_sdk(pages=[FakePage([broken])])
+        gateway = make_gateway(monkeypatch, sdk)
+
+        with pytest.raises(MsbCommandError, match="msb list failed: info failed"):
+            run_async(gateway.list_sandboxes())
 
     def test_list_running_only_drops_stopped_entries(
         self, monkeypatch: pytest.MonkeyPatch
@@ -269,8 +345,28 @@ class TestListSandboxes:
         sdk.Sandbox.__dict__["list"] = failing_list
         gateway = make_gateway(monkeypatch, sdk)
 
-        with pytest.raises(MsbCommandError, match="runtime unreachable"):
+        with pytest.raises(MsbCommandError, match="msb list failed") as excinfo:
             run_async(gateway.list_sandboxes())
+        assert "runtime unreachable" in str(excinfo.value)
+
+    def test_error_message_carries_the_remediation_hint(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        sdk = make_fake_sdk()
+
+        async def failing_list() -> FakePage:
+            raise FakeError("storage directory is not private to the user")
+
+        sdk.Sandbox.__dict__["list"] = failing_list
+        gateway = make_gateway(monkeypatch, sdk)
+
+        with pytest.raises(MsbCommandError) as excinfo:
+            run_async(gateway.list_sandboxes())
+
+        message = str(excinfo.value)
+        assert message.startswith("msb list failed: ")
+        assert "storage directory is not private to the user" in message
+        assert "Hint: A msb storage directory" in message
 
 
 class TestLifecycle:

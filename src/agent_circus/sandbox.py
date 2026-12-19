@@ -841,7 +841,8 @@ class SandboxInfo:
     :ivar ports: Published port mappings as ``(host, host_port,
         guest_port, protocol)`` tuples in msb's order; only populated
         by commands that inspect the sandbox (e.g. ``ps``).
-    :ivar raw: The original JSON entry.
+    :ivar raw: The original JSON entry; the SDK gateway preserves only
+        the fields it fills itself (currently ``image``).
     """
 
     name: str

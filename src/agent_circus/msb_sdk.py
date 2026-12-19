@@ -6,9 +6,11 @@ results into the agent-circus dataclasses (:class:`agent_circus.sandbox.
 SandboxInfo` and friends), so parsers and formatters stay unchanged.
 
 Exception mapping: every SDK failure surfaces as
-:class:`agent_circus.exceptions.MsbCommandError` carrying the SDK
-message text. Finer-grained mapping (not-found, image-in-use) lands
-with the call sites that consume it, in later phases.
+:class:`agent_circus.exceptions.MsbCommandError` whose message names
+the failed operation and carries the same remediation hint that a
+failed binary call would show. Finer-grained mapping (not-found,
+image-in-use) lands with the call sites that consume it, in later
+phases.
 
 The SDK runs the ``msb`` binary as its runtime. The gateway pins the
 binary that :func:`agent_circus.msb.resolve_msb_binary` resolved (the
@@ -27,11 +29,11 @@ from typing import Any, Literal, Protocol, TypeVar
 
 import microsandbox
 from microsandbox_core._native import set_runtime_msb_path
-from microsandbox_core.errors import MicrosandboxError
+from microsandbox_core.errors import MicrosandboxError, SandboxNotFoundError
 
 from .exceptions import ConfigurationError, MsbCommandError
 from .images import ImageEntry
-from .msb import resolve_msb_binary
+from .msb import remediation_hint, resolve_msb_binary
 from .sandbox import SandboxInfo, VolumeInfo
 
 #: Values the backend switch accepts during the migration.
@@ -90,13 +92,20 @@ def run_async(awaitable: Coroutine[Any, Any, T]) -> T:
     return asyncio.run(awaitable)
 
 
-def _map_error(exc: MicrosandboxError) -> MsbCommandError:
+def _map_error(operation: str, exc: MicrosandboxError) -> MsbCommandError:
     """Convert an SDK error into the agent-circus error type.
 
+    The message names the failed operation and appends the same
+    remediation hint that :meth:`MsbInvoker.run` would show for a
+    matching binary failure, so SDK errors stay actionable.
+
+    :param operation: Name of the failed operation, as in
+        ``"stop --force"``.
     :param exc: The SDK exception.
     :returns: A :class:`MsbCommandError` carrying the SDK message text.
     """
-    return MsbCommandError(str(exc), returncode=1, stderr=str(exc))
+    message = f"msb {operation} failed: {exc}{remediation_hint(str(exc))}"
+    return MsbCommandError(message, returncode=1, stderr=str(exc))
 
 
 class MsbGateway(Protocol):
@@ -144,6 +153,19 @@ class MsbSdkGateway:
     async def list_sandboxes(self, *, running_only: bool = False) -> list[SandboxInfo]:
         """List sandboxes, following the ``SandboxPage`` cursor.
 
+        Each entry carries the sandbox's image from the saved config
+        (``config()["spec"]["image"]``) in :attr:`SandboxInfo.raw`, so
+        :func:`agent_circus.sandbox.sandbox_image` works for both
+        backends. The SDK reports that image as an OCI reference
+        string, as a local source mapping (a bind or disk source), or
+        as ``None`` when it cannot report one. The gateway stores the
+        value as-is; ``sandbox_image()`` returns the string form and
+        ``None`` for the other shapes, which reads as "unknown".
+
+        A sandbox that is removed between ``Sandbox.list()`` and its
+        ``info()`` or ``config()`` call is skipped instead of failing
+        the whole listing.
+
         :param running_only: Keep only sandboxes whose status is
             ``running``.
         :returns: Entries in page order.
@@ -154,7 +176,13 @@ class MsbSdkGateway:
             page: Any = await _sdk().Sandbox.list()
             while True:
                 for handle in page.sandboxes:
-                    info = await handle.info()
+                    try:
+                        info = await handle.info()
+                        image = (await handle.config())["spec"]["image"]
+                    except SandboxNotFoundError:
+                        # The sandbox was removed after Sandbox.list()
+                        # saw it; list the rest, not the stale entry.
+                        continue
                     status_value: str = info["status"].value
                     if running_only and status_value != "running":
                         continue
@@ -167,6 +195,7 @@ class MsbSdkGateway:
                             id=info.get("id"),
                             created_at=created.timestamp() if created else None,
                             updated_at=updated.timestamp() if updated else None,
+                            raw={"image": image},
                         )
                     )
                 cursor = page.next_cursor
@@ -174,7 +203,7 @@ class MsbSdkGateway:
                     return entries
                 page = await _sdk().Sandbox.list_with(cursor=cursor)
         except MicrosandboxError as e:
-            raise _map_error(e) from e
+            raise _map_error("list", e) from e
 
     async def start(self, name: str) -> None:
         """Start a stopped sandbox, detached so it outlives the command.
@@ -185,7 +214,7 @@ class MsbSdkGateway:
         try:
             await _sdk().Sandbox.start(name, detached=True)
         except MicrosandboxError as e:
-            raise _map_error(e) from e
+            raise _map_error("start", e) from e
 
     async def stop(
         self, name: str, *, force: bool = False, timeout: float | None = None
@@ -205,7 +234,7 @@ class MsbSdkGateway:
             else:
                 await sb.stop(timeout)
         except MicrosandboxError as e:
-            raise _map_error(e) from e
+            raise _map_error("stop --force" if force else "stop", e) from e
 
     async def remove(self, name: str, *, force: bool = False) -> None:
         """Remove a sandbox and its state.
@@ -227,7 +256,7 @@ class MsbSdkGateway:
                     await sb.kill()
             await _sdk().Sandbox.remove(name)
         except MicrosandboxError as e:
-            raise _map_error(e) from e
+            raise _map_error("remove --force" if force else "remove", e) from e
 
     async def list_volumes(self) -> list[VolumeInfo]:
         """List the host-level msb volumes.
@@ -249,7 +278,7 @@ class MsbSdkGateway:
                 )
             return volumes
         except MicrosandboxError as e:
-            raise _map_error(e) from e
+            raise _map_error("volume list", e) from e
 
     async def list_images(self) -> list[ImageEntry]:
         """List the locally cached images.
@@ -264,7 +293,7 @@ class MsbSdkGateway:
                 for handle in handles
             ]
         except MicrosandboxError as e:
-            raise _map_error(e) from e
+            raise _map_error("image list", e) from e
 
 
 def create_gateway(config_binary: str | None = None) -> MsbSdkGateway:
