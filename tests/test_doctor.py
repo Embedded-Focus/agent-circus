@@ -50,7 +50,7 @@ from agent_circus.exceptions import (
     MsbNotFoundError,
 )
 from agent_circus.hostports import pick_free_port
-from agent_circus.msb import KvmProblem, MsbCommandError, MsbInvoker
+from agent_circus.msb import KvmProblem, MsbBinary, MsbCommandError, MsbInvoker
 from agent_circus.oci.reference import parse_reference
 from agent_circus.oci.registry import PulledImage
 from agent_circus.oci.state import BaseImageState, parse_image_api
@@ -372,6 +372,14 @@ def test_check_msb_binary_passes_with_verbose_path():
     assert result.detail == "Resolved msb binary: /usr/bin/msb"
 
 
+def test_check_msb_binary_shows_the_resolution_source():
+    result = check_msb_binary(
+        Path("/usr/bin/msb"), None, verbose=True, binary_source="MSB_PATH"
+    )
+    assert result.status is PASS
+    assert result.detail == "Resolved msb binary: /usr/bin/msb (from MSB_PATH)"
+
+
 def test_check_msb_binary_hides_path_without_verbose():
     result = check_msb_binary(Path("/usr/bin/msb"), None, verbose=False)
     assert result.detail is None
@@ -585,7 +593,11 @@ def test_image_composite_skips_when_harness_selection_fails(tmp_path, monkeypatc
     broken = tmp_path / ".agent-circus" / "harnesses" / "pi"
     broken.mkdir(parents=True)
     (broken / "harness.toml").write_bytes(b"name = ")
-    monkeypatch.setattr(doctor_module, "resolve_msb_binary", lambda _b: Path("/fake"))
+    monkeypatch.setattr(
+        doctor_module,
+        "resolve_msb_binary_details",
+        lambda _b: MsbBinary(Path("/fake"), "[msb] binary"),
+    )
     monkeypatch.setattr(doctor_module, "MsbInvoker", FailingInvoker)
     context = doctor_module.build_context(tmp_path)
     results = collect_results(context)
@@ -681,7 +693,7 @@ def isolated_doctor(monkeypatch, tmp_path):
 def test_collect_results_runs_host_checks_without_msb(isolated_doctor, monkeypatch):
     monkeypatch.setattr(
         doctor_module,
-        "resolve_msb_binary",
+        "resolve_msb_binary_details",
         lambda _binary: (_ for _ in ()).throw(MsbNotFoundError("No msb binary found")),
     )
     context = doctor_module.build_context(isolated_doctor)
@@ -706,7 +718,7 @@ def test_collect_results_survives_config_failure(
     (bad / ".agent-circus" / "config.toml").write_text("not [ valid toml")
     monkeypatch.setattr(
         doctor_module,
-        "resolve_msb_binary",
+        "resolve_msb_binary_details",
         lambda _binary: (_ for _ in ()).throw(MsbNotFoundError("No msb binary found")),
     )
     context = doctor_module.build_context(bad)
@@ -719,7 +731,9 @@ def test_collect_results_survives_config_failure(
 
 def test_collect_results_skips_storage_when_list_fails(isolated_doctor, monkeypatch):
     monkeypatch.setattr(
-        doctor_module, "resolve_msb_binary", lambda _binary: Path("/fake")
+        doctor_module,
+        "resolve_msb_binary_details",
+        lambda _binary: MsbBinary(Path("/fake"), "[msb] binary"),
     )
     monkeypatch.setattr(
         doctor_module,
@@ -1023,7 +1037,7 @@ def test_doctor_reports_invalid_harness_selection(tmp_path, monkeypatch):
     (broken / "harness.toml").write_bytes(b"name = ")
     monkeypatch.setattr(
         doctor_module,
-        "resolve_msb_binary",
+        "resolve_msb_binary_details",
         lambda _binary: (_ for _ in ()).throw(MsbNotFoundError("No msb binary found")),
     )
     context = doctor_module.build_context(tmp_path)
@@ -1042,7 +1056,7 @@ def test_collect_results_full_order_with_config_and_no_msb(tmp_path, monkeypatch
     (tmp_path / ".git").mkdir()
     monkeypatch.setattr(
         doctor_module,
-        "resolve_msb_binary",
+        "resolve_msb_binary_details",
         lambda _binary: (_ for _ in ()).throw(MsbNotFoundError("No msb binary found")),
     )
     context = doctor_module.build_context(tmp_path)
@@ -1070,7 +1084,7 @@ def test_collect_results_skips_proxy_for_unexposed_daemon(tmp_path, monkeypatch)
     )
     monkeypatch.setattr(
         doctor_module,
-        "resolve_msb_binary",
+        "resolve_msb_binary_details",
         lambda _binary: (_ for _ in ()).throw(MsbNotFoundError("No msb binary found")),
     )
     context = doctor_module.build_context(tmp_path)
@@ -1091,7 +1105,7 @@ def test_collect_results_warns_proxy_for_exposed_daemon(tmp_path, monkeypatch):
     )
     monkeypatch.setattr(
         doctor_module,
-        "resolve_msb_binary",
+        "resolve_msb_binary_details",
         lambda _binary: (_ for _ in ()).throw(MsbNotFoundError("No msb binary found")),
     )
     context = doctor_module.build_context(tmp_path)
@@ -1108,7 +1122,7 @@ def test_collect_results_skips_config_dependent_checks_on_bad_config(
     (tmp_path / ".agent-circus" / "config.toml").write_text("not [ valid toml")
     monkeypatch.setattr(
         doctor_module,
-        "resolve_msb_binary",
+        "resolve_msb_binary_details",
         lambda _binary: (_ for _ in ()).throw(MsbNotFoundError("No msb binary found")),
     )
     context = doctor_module.build_context(tmp_path)
@@ -1266,7 +1280,11 @@ def make_sandbox_context(
                 result = _with_workspace_mount(result, tmp_path)
             return result
 
-    monkeypatch.setattr(doctor_module, "resolve_msb_binary", lambda _b: Path("/fake"))
+    monkeypatch.setattr(
+        doctor_module,
+        "resolve_msb_binary_details",
+        lambda _b: MsbBinary(Path("/fake"), "[msb] binary"),
+    )
     monkeypatch.setattr(
         doctor_module, "MsbInvoker", lambda _b: WorkspaceInvoker(invoker)
     )
@@ -1330,7 +1348,7 @@ MIRROR_OFF_CONFIG = MATCHING_CONFIG + "[git]\nworktree_mirror = false\n"
 def test_sandbox_group_skips_all_without_config(tmp_path, monkeypatch):
     monkeypatch.setattr(
         doctor_module,
-        "resolve_msb_binary",
+        "resolve_msb_binary_details",
         lambda _b: (_ for _ in ()).throw(MsbNotFoundError("No msb binary found")),
     )
     context = doctor_module.build_context(tmp_path)

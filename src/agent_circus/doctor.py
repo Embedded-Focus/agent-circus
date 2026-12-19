@@ -93,7 +93,7 @@ from .msb import (
     kvm_access_problem,
     probe_version,
     remediation_hint,
-    resolve_msb_binary,
+    resolve_msb_binary_details,
 )
 from .oci.state import BaseImageState, default_state_path, load_base_state
 from .projects import (
@@ -468,13 +468,19 @@ def check_harness_definitions(
 
 
 def check_msb_binary(
-    binary: Path | None, binary_error: str | None, *, verbose: bool
+    binary: Path | None,
+    binary_error: str | None,
+    *,
+    verbose: bool,
+    binary_source: str | None = None,
 ) -> DoctorResult:
     """Report whether an ``msb`` binary could be resolved.
 
     :param binary: The resolved binary path, or ``None`` on failure.
     :param binary_error: Sanitized error text when resolution failed.
     :param verbose: Add the resolved path as detail.
+    :param binary_source: Name of the resolution source (for example
+        ``"MSB_PATH"`` or ``"[msb] binary"``), or ``None`` when unknown.
     :returns: The ``msb.binary`` result.
     """
     if binary is None:
@@ -488,11 +494,16 @@ def check_msb_binary(
                 "put msb on PATH, or set [msb] binary in the config file."
             ),
         )
+    detail = None
+    if verbose:
+        detail = f"Resolved msb binary: {binary}"
+        if binary_source is not None:
+            detail = f"{detail} (from {binary_source})"
     return DoctorResult(
         "msb.binary",
         DoctorStatus.PASS,
         "msb binary found.",
-        detail=f"Resolved msb binary: {binary}" if verbose else None,
+        detail=detail,
     )
 
 
@@ -685,6 +696,8 @@ class DoctorContext:
     :ivar config: Loaded configuration, or ``None`` when invalid.
     :ivar config_error: Sanitized configuration error, if any.
     :ivar binary: Resolved msb binary, or ``None``.
+    :ivar binary_source: Name of the source that selected the binary,
+        or ``None`` when the resolution failed.
     :ivar binary_error: Sanitized binary resolution error, if any.
     :ivar invoker: Invoker bound to *binary*, or ``None``.
     :ivar sandboxes: All sandboxes from ``msb list``, or ``None`` when
@@ -725,6 +738,7 @@ class DoctorContext:
     harnesses: SelectedHarnesses | None = None
     harness_error: str | None = None
     binary: Path | None = None
+    binary_source: str | None = None
     binary_error: str | None = None
     invoker: MsbInvoker | None = None
     sandboxes: list[SandboxInfo] | None = None
@@ -773,11 +787,14 @@ def build_context(workspace: Path, *, verbose: bool = False) -> DoctorContext:
         context.composite = composite_status(context.config, context.harnesses)
         context.image_tag = context.composite.tag
     try:
-        context.binary = resolve_msb_binary(
+        details = resolve_msb_binary_details(
             context.config.binary if context.config else None
         )
     except AgentCircusError as e:
         context.binary_error = safe_error_detail(e)
+    else:
+        context.binary = details.path
+        context.binary_source = details.source
     if context.binary is not None:
         context.invoker = MsbInvoker(context.binary)
         try:
@@ -931,7 +948,10 @@ def collect_results(context: DoctorContext) -> tuple[DoctorResult, ...]:
             check_workspace_worktree(context.workspace),
             check_workspace_worktrees(context.workspace),
             check_msb_binary(
-                context.binary, context.binary_error, verbose=context.verbose
+                context.binary,
+                context.binary_error,
+                verbose=context.verbose,
+                binary_source=context.binary_source,
             ),
         )
     )

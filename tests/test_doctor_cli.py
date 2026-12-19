@@ -11,7 +11,7 @@ import agent_circus.doctor as doctor_module
 from agent_circus.cli import app
 from agent_circus.exceptions import AgentCircusError
 from agent_circus.hostports import pick_free_port
-from agent_circus.msb import MsbCommandError
+from agent_circus.msb import MsbBinary, MsbCommandError
 
 runner = CliRunner()
 
@@ -74,7 +74,9 @@ def doctor_env(tmp_path, monkeypatch):
     fake_binary.write_text("#!/bin/sh\necho 'msb 0.7.12'\n")
     fake_binary.chmod(0o755)
     monkeypatch.setattr(
-        doctor_module, "resolve_msb_binary", lambda _binary: fake_binary
+        doctor_module,
+        "resolve_msb_binary_details",
+        lambda _binary: MsbBinary(fake_binary, "[msb] binary"),
     )
     monkeypatch.setattr(doctor_module, "expected_msb_version", lambda: "0.7.12")
     monkeypatch.setattr(doctor_module, "MsbInvoker", FakeInvoker)

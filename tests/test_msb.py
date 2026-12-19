@@ -6,44 +6,111 @@ from pathlib import Path
 import pytest
 
 import agent_circus.msb as msb_module
-from agent_circus.exceptions import MsbCommandError, MsbNotFoundError
+from agent_circus.exceptions import (
+    ConfigurationError,
+    MsbCommandError,
+    MsbNotFoundError,
+)
 from agent_circus.msb import (
     MsbInvoker,
     check_version,
     probe_version,
     resolve_msb_binary,
+    resolve_msb_binary_details,
 )
 
 
 def test_resolve_msb_binary_prefers_config_path(tmp_path):
     binary = tmp_path / "msb"
     binary.touch()
-    assert resolve_msb_binary(str(binary)) == binary
+    assert resolve_msb_binary(str(binary), environ={}) == binary
 
 
 def test_resolve_msb_binary_rejects_missing_config_path(tmp_path):
     with pytest.raises(MsbNotFoundError, match="does not exist"):
-        resolve_msb_binary(str(tmp_path / "absent"))
+        resolve_msb_binary(str(tmp_path / "absent"), environ={})
 
 
 def test_resolve_msb_binary_falls_back_to_bundled(monkeypatch):
     bundled = Path("/bundled/msb")
     monkeypatch.setattr(msb_module, "_bundled_msb_path", lambda: bundled)
     monkeypatch.setattr(msb_module.shutil, "which", lambda name: None)
-    assert resolve_msb_binary(None) == bundled
+    assert resolve_msb_binary(None, environ={}) == bundled
 
 
 def test_resolve_msb_binary_falls_back_to_path(monkeypatch):
     monkeypatch.setattr(msb_module, "_bundled_msb_path", lambda: None)
     monkeypatch.setattr(msb_module.shutil, "which", lambda name: "/usr/bin/msb")
-    assert resolve_msb_binary(None) == Path("/usr/bin/msb")
+    assert resolve_msb_binary(None, environ={}) == Path("/usr/bin/msb")
 
 
 def test_resolve_msb_binary_raises_when_nothing_found(monkeypatch):
     monkeypatch.setattr(msb_module, "_bundled_msb_path", lambda: None)
     monkeypatch.setattr(msb_module.shutil, "which", lambda name: None)
     with pytest.raises(MsbNotFoundError, match="No msb binary found"):
-        resolve_msb_binary(None)
+        resolve_msb_binary(None, environ={})
+
+
+def test_resolve_msb_binary_honours_msb_path_first(tmp_path, monkeypatch):
+    binary = tmp_path / "msb"
+    binary.touch()
+    monkeypatch.setattr(msb_module, "_bundled_msb_path", lambda: Path("/bundled/msb"))
+    monkeypatch.setattr(msb_module.shutil, "which", lambda name: "/usr/bin/msb")
+    resolved = resolve_msb_binary_details(None, environ={"MSB_PATH": str(binary)})
+    assert resolved.path == binary
+    assert resolved.source == "MSB_PATH"
+
+
+def test_resolve_msb_binary_config_beats_bundled(tmp_path, monkeypatch):
+    config_binary = tmp_path / "msb"
+    config_binary.touch()
+    monkeypatch.setattr(msb_module, "_bundled_msb_path", lambda: Path("/bundled/msb"))
+    monkeypatch.setattr(msb_module.shutil, "which", lambda name: "/usr/bin/msb")
+    resolved = resolve_msb_binary_details(str(config_binary), environ={})
+    assert resolved.path == config_binary
+    assert resolved.source == "[msb] binary"
+
+
+def test_resolve_msb_binary_bundled_beats_path(tmp_path, monkeypatch):
+    monkeypatch.setattr(msb_module, "_bundled_msb_path", lambda: Path("/bundled/msb"))
+    monkeypatch.setattr(msb_module.shutil, "which", lambda name: "/usr/bin/msb")
+    resolved = resolve_msb_binary_details(None, environ={})
+    assert resolved.path == Path("/bundled/msb")
+    assert resolved.source == "bundled in the microsandbox package"
+
+
+def test_resolve_msb_binary_rejects_msb_path_that_does_not_exist(tmp_path):
+    with pytest.raises(MsbNotFoundError, match="MSB_PATH"):
+        resolve_msb_binary(None, environ={"MSB_PATH": str(tmp_path / "absent")})
+
+
+def test_resolve_msb_binary_rejects_msb_path_conflicting_with_config(tmp_path):
+    env_binary = tmp_path / "env-msb"
+    env_binary.touch()
+    config_binary = tmp_path / "config-msb"
+    config_binary.touch()
+    with pytest.raises(ConfigurationError) as excinfo:
+        resolve_msb_binary(str(config_binary), environ={"MSB_PATH": str(env_binary)})
+    message = str(excinfo.value)
+    assert str(env_binary) in message
+    assert str(config_binary) in message
+    assert "Unset MSB_PATH" in message
+
+
+def test_resolve_msb_binary_accepts_msb_path_matching_config_via_symlink(
+    tmp_path,
+):
+    target = tmp_path / "real-msb"
+    target.touch()
+    env_link = tmp_path / "env-link"
+    env_link.symlink_to(target)
+    config_link = tmp_path / "config-link"
+    config_link.symlink_to(target)
+    resolved = resolve_msb_binary_details(
+        str(config_link), environ={"MSB_PATH": str(env_link)}
+    )
+    assert resolved.path == env_link
+    assert resolved.source == "MSB_PATH"
 
 
 def test_probe_version_parses_semver(tmp_path):

@@ -496,7 +496,7 @@ def version(
     try:
         binary = resolve_msb_binary(config.binary)
     except AgentCircusError as e:
-        print(f"msb binary: not found ({e})")
+        print(f"msb binary: not usable ({e})")
         raise typer.Exit(code=1) from e
     if msb_path:
         print(binary)
@@ -537,12 +537,13 @@ def msb_(
 
     Everything after 'msb' goes to msb unchanged, including --help; msb
     commands use the internal sandbox name agents-<project>. The binary
-    is the same one all other commands use: [msb] binary from the
-    configuration, then the bundled binary. The command replaces its
-    own process with msb, so msb gets the signals and the terminal and
-    sets the exit code. An invalid configuration does not block the
-    command; the default binary search (bundled binary, then ``msb`` on
-    ``PATH``) applies then.
+    is the same one all other commands use: MSB_PATH, then [msb]
+    binary from the configuration, then the bundled binary. MSB_PATH
+    and [msb] binary together must name the same file. The command
+    replaces its own process with msb, so msb gets the signals and the
+    terminal and sets the exit code. An invalid configuration does not
+    block the command; the default binary search (bundled binary, then
+    ``msb`` on ``PATH``) applies then.
     """
     try:
         config = load_config(workspace)
