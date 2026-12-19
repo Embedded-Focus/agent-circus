@@ -23,7 +23,7 @@ from __future__ import annotations
 
 import asyncio
 import os
-from collections.abc import Coroutine
+from collections.abc import Coroutine, Mapping
 from pathlib import Path
 from typing import Any, Literal, Protocol, TypeVar
 
@@ -57,9 +57,7 @@ def _sdk() -> Any:
     return microsandbox
 
 
-def resolve_backend(
-    environ: dict[str, str] | os._Environ[str] | None = None,
-) -> BackendName:
+def resolve_backend(environ: Mapping[str, str] | None = None) -> BackendName:
     """Read the backend switch from the environment.
 
     :param environ: Mapping to read; defaults to :data:`os.environ`.
@@ -68,11 +66,13 @@ def resolve_backend(
     """
     source = os.environ if environ is None else environ
     value = source.get(BACKEND_ENV_VAR, "cli")
-    if value not in ("sdk", "cli"):
+    if value == "sdk":
+        return "sdk"
+    if value != "cli":
         raise ConfigurationError(
             f"{BACKEND_ENV_VAR} must be 'sdk' or 'cli', got {value!r}"
         )
-    return value  # type: ignore[return-value]
+    return "cli"
 
 
 def run_async(awaitable: Coroutine[Any, Any, T]) -> T:
@@ -143,11 +143,13 @@ class MsbSdkGateway:
     """
 
     def __init__(self, binary: Path) -> None:
-        """Pin the runtime binary and store the gateway's SDK handle.
+        """Pin the runtime binary into the SDK for this process.
+
+        The pin is a process-wide setting, so construct the gateway
+        before any other SDK use in the process.
 
         :param binary: Path of the resolved ``msb`` binary.
         """
-        self.binary = binary
         set_runtime_msb_path(str(binary))
 
     async def list_sandboxes(self, *, running_only: bool = False) -> list[SandboxInfo]:

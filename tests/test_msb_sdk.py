@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import pytest
 from microsandbox_core.errors import MicrosandboxError, SandboxNotFoundError
@@ -15,10 +15,18 @@ from agent_circus.images import ImageEntry
 from agent_circus.msb_sdk import (
     BACKEND_ENV_VAR,
     MsbSdkGateway,
+    create_gateway,
     resolve_backend,
     run_async,
 )
 from agent_circus.sandbox import SandboxInfo, VolumeInfo, sandbox_image
+
+if TYPE_CHECKING:
+    from agent_circus.msb_sdk import MsbGateway
+
+    # Static check: the SDK gateway must satisfy the protocol that
+    # fakes and later call sites implement against.
+    _protocol_conformance: MsbGateway = MsbSdkGateway(Path("/fake/msb"))
 
 
 class FakeEnum:
@@ -44,12 +52,14 @@ class FakeSandboxHandle:
         *,
         config: dict[str, Any] | None = None,
         stop_fails: bool = False,
+        kill_fails: bool = False,
         info_error: Exception | None = None,
         config_error: Exception | None = None,
     ) -> None:
         self.info_result = info
         self.config_result = config if config is not None else {"spec": {"image": None}}
         self.stop_fails = stop_fails
+        self.kill_fails = kill_fails
         self.info_error = info_error
         self.config_error = config_error
         self.calls: list[tuple[str, tuple[Any, ...]]] = []
@@ -73,6 +83,8 @@ class FakeSandboxHandle:
 
     async def kill(self) -> None:
         self.calls.append(("kill", ()))
+        if self.kill_fails:
+            raise FakeError("kill failed")
 
 
 def sandbox_info(
@@ -95,13 +107,22 @@ def sandbox_info(
 
 
 class FakePage:
-    """A fake SDK ``SandboxPage``."""
+    """A fake SDK ``SandboxPage``.
+
+    :param cursor: The cursor that fetches this page; ``None`` for the
+        first page, which ``Sandbox.list()`` returns.
+    """
 
     def __init__(
-        self, sandboxes: list[FakeSandboxHandle], next_cursor: str | None = None
+        self,
+        sandboxes: list[FakeSandboxHandle],
+        next_cursor: str | None = None,
+        *,
+        cursor: str | None = None,
     ) -> None:
         self.sandboxes = sandboxes
         self.next_cursor = next_cursor
+        self.cursor = cursor
 
 
 class FakeError(MicrosandboxError):
@@ -127,7 +148,10 @@ class FakeSdkModule:
     def _page_for(self, cursor: str | None) -> FakePage:
         if cursor is None:
             return self.pages[0]
-        return self.pages[1]
+        for page in self.pages:
+            if page.cursor == cursor:
+                return page
+        raise KeyError(f"no fake page for cursor {cursor!r}")
 
     def install(self) -> None:
         """Bind the fake operations onto the class surfaces."""
@@ -227,7 +251,9 @@ class TestListSandboxes:
             [FakeSandboxHandle(sandbox_info("a", "running"))], next_cursor="c2"
         )
         page2 = FakePage(
-            [FakeSandboxHandle(sandbox_info("b", "stopped"))], next_cursor=None
+            [FakeSandboxHandle(sandbox_info("b", "stopped"))],
+            next_cursor=None,
+            cursor="c2",
         )
         sdk = make_fake_sdk(pages=[page1, page2])
         gateway = make_gateway(monkeypatch, sdk)
@@ -236,6 +262,29 @@ class TestListSandboxes:
 
         assert sdk.list_with_cursor == "c2"
         assert [e.name for e in entries] == ["a", "b"]
+
+    def test_list_follows_three_pages_in_order(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        page1 = FakePage(
+            [FakeSandboxHandle(sandbox_info("a", "running"))], next_cursor="c2"
+        )
+        page2 = FakePage(
+            [FakeSandboxHandle(sandbox_info("b", "running"))],
+            next_cursor="c3",
+            cursor="c2",
+        )
+        page3 = FakePage(
+            [FakeSandboxHandle(sandbox_info("c", "running"))],
+            next_cursor=None,
+            cursor="c3",
+        )
+        sdk = make_fake_sdk(pages=[page1, page2, page3])
+        gateway = make_gateway(monkeypatch, sdk)
+
+        entries = run_async(gateway.list_sandboxes())
+
+        assert [e.name for e in entries] == ["a", "b", "c"]
 
     def test_list_converts_sdk_fields_to_agent_circus_shape(
         self, monkeypatch: pytest.MonkeyPatch
@@ -390,6 +439,16 @@ class TestLifecycle:
 
         assert [("stop", (45.0,))] == [c for c in handle.calls if c[0] == "stop"]
 
+    def test_stop_unknown_sandbox_raises_msb_command_error(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        sdk = make_fake_sdk()
+        gateway = make_gateway(monkeypatch, sdk)
+
+        with pytest.raises(MsbCommandError, match="msb stop failed") as excinfo:
+            run_async(gateway.stop("ghost"))
+        assert "sandbox ghost not found" in str(excinfo.value)
+
     def test_stop_force_kills(self, monkeypatch: pytest.MonkeyPatch) -> None:
         sdk = make_fake_sdk()
         handle = FakeSandboxHandle(sandbox_info("a", "running"))
@@ -425,6 +484,22 @@ class TestLifecycle:
 
         assert any(c[0] == "kill" for c in handle.calls)
         assert sdk.remove_calls == ["a"]
+
+    def test_remove_force_raises_when_stop_and_kill_fail(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        sdk = make_fake_sdk()
+        handle = FakeSandboxHandle(
+            sandbox_info("a", "running"), stop_fails=True, kill_fails=True
+        )
+        sdk.sandboxes["a"] = handle
+        gateway = make_gateway(monkeypatch, sdk)
+
+        with pytest.raises(MsbCommandError, match="msb remove --force failed"):
+            run_async(gateway.remove("a", force=True))
+
+        assert any(c[0] == "kill" for c in handle.calls)
+        assert sdk.remove_calls == []
 
     def test_remove_without_force_does_not_touch_the_sandbox(
         self, monkeypatch: pytest.MonkeyPatch
@@ -484,3 +559,25 @@ class TestVolumesAndImages:
             ImageEntry(reference="ghcr.io/example/base:1", size_bytes=299823103),
             ImageEntry(reference="alpine", size_bytes=None),
         ]
+
+
+class TestCreateGateway:
+    def test_create_gateway_resolves_the_configured_binary(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        resolved: list[str | None] = []
+        pinned: list[str] = []
+
+        def fake_resolve(config_binary: str | None) -> Path:
+            resolved.append(config_binary)
+            return Path("/resolved/msb")
+
+        monkeypatch.setattr(msb_sdk, "resolve_msb_binary", fake_resolve, raising=True)
+        monkeypatch.setattr(msb_sdk, "set_runtime_msb_path", pinned.append)
+        monkeypatch.setattr(msb_sdk, "microsandbox", make_fake_sdk(), raising=True)
+
+        gateway = create_gateway("/custom/msb")
+
+        assert isinstance(gateway, MsbSdkGateway)
+        assert resolved == ["/custom/msb"]
+        assert pinned == ["/resolved/msb"]
