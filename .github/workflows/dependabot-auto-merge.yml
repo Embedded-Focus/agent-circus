@@ -1,7 +1,11 @@
 name: Dependabot security auto-merge
 
+# pull_request, not pull_request_target: GitHub blocks pull_request_target
+# in public repositories by default. A run that Dependabot starts gets the
+# write permissions below; a run from a fork stays read-only. The job never
+# checks out the pull request code.
 on:
-  pull_request_target:
+  pull_request:
     types:
       - opened
       - reopened
