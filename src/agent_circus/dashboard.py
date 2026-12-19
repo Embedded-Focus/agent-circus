@@ -36,10 +36,10 @@ from .sandbox import (
     DOCKER_DATA_GUEST_PATH,
     SandboxInfo,
     SandboxMetrics,
-    _load_inspect_config,
     build_inspect_args,
     build_list_args,
     build_metrics_args,
+    inspect_resources_cpus,
     parse_inspect_bind_mounts,
     parse_inspect_ports_ordered,
     parse_metrics_output,
@@ -344,31 +344,8 @@ def inspect_facts(output: str) -> InspectFacts:
         ports=tuple(ports),
         workspace=workspace,
         binds=tuple(binds),
-        cpus=_inspect_cpus(output),
+        cpus=inspect_resources_cpus(output),
     )
-
-
-def _inspect_cpus(output: str) -> int | None:
-    """Return the allocated CPU count from the saved config.
-
-    :param output: Raw stdout of ``msb inspect --format json``, or the
-        SDK gateway's saved-config document.
-    :returns: ``spec.resources.cpus`` as a positive integer, or ``None``
-        when the config omits it or the shape is unexpected.
-    """
-    try:
-        config = _load_inspect_config(output)
-        resources = config.get("resources")
-    except ConfigurationError:
-        # The CPU count is optional enrichment; the other readers
-        # report the unusable document.
-        return None
-    if not isinstance(resources, dict):
-        return None
-    cpus = resources.get("cpus")
-    if isinstance(cpus, bool) or not isinstance(cpus, int) or cpus <= 0:
-        return None
-    return cpus
 
 
 def build_daemon_views(

@@ -28,6 +28,7 @@ from agent_circus.sandbox import (
     SandboxInfo,
     SandboxMetrics,
     build_metrics_args,
+    inspect_resources_cpus,
     parse_metrics_output,
 )
 
@@ -237,6 +238,56 @@ def test_inspect_facts_finds_workspace_mount():
 def test_inspect_facts_raises_on_bad_output():
     with pytest.raises(ConfigurationError):
         inspect_facts("not json")
+
+
+def test_inspect_resources_cpus_reads_the_host_shape():
+    """The count comes from spec.resources.cpus (RESULTS.md, gap G1)."""
+    output = json.dumps(
+        {"config": {"resources": {"cpus": 2, "max_cpus": 2, "memory_mib": 2048}}}
+    )
+    assert inspect_resources_cpus(output) == 2
+
+
+def test_inspect_facts_carries_the_cpu_count():
+    output = json.dumps(
+        {
+            "config": {
+                "network": {"ports": []},
+                "resources": {"cpus": 4},
+            }
+        }
+    )
+    assert inspect_facts(output).cpus == 4
+
+
+@pytest.mark.parametrize(
+    "resources",
+    [
+        None,
+        "2",
+        {},
+        {"cpus": 0},
+        {"cpus": -2},
+        {"cpus": True},
+        {"cpus": 2.5},
+        {"cpus": "2"},
+        {"memory_mib": 2048},
+    ],
+)
+def test_inspect_resources_cpus_returns_none_for_odd_values(resources):
+    config = {} if resources is None else {"resources": resources}
+    output = json.dumps({"config": config})
+    assert inspect_resources_cpus(output) is None
+
+
+def test_inspect_resources_cpus_returns_none_on_bad_output():
+    assert inspect_resources_cpus("not json") is None
+
+
+def test_inspect_resources_cpus_returns_none_without_config():
+    # An inspect document without a config object (and the SDK
+    # gateway's spec-only shape is wrapped before it reaches here).
+    assert inspect_resources_cpus(json.dumps({})) is None
 
 
 def _router_status(**overrides) -> RouterStatus:
