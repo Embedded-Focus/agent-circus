@@ -22,6 +22,7 @@ runtime home and see the same sandboxes.
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 from collections.abc import Coroutine, Mapping
 from pathlib import Path
@@ -34,7 +35,7 @@ from microsandbox_core.errors import MicrosandboxError, SandboxNotFoundError
 from .exceptions import ConfigurationError, MsbCommandError
 from .images import ImageEntry
 from .msb import remediation_hint, resolve_msb_binary
-from .sandbox import SandboxInfo, VolumeInfo
+from .sandbox import SandboxInfo, SandboxMetrics, VolumeInfo
 
 #: Values the backend switch accepts during the migration.
 BackendName = Literal["sdk", "cli"]
@@ -80,6 +81,32 @@ def _sdk() -> Any:
     whose ``Any`` return type keeps the dynamic surface in one place.
     """
     return microsandbox
+
+
+def _metrics_from_sdk(name: str, sample: Any) -> SandboxMetrics:
+    """Convert one native metrics sample into the agent-circus dataclass.
+
+    The native field names come from the installed stub
+    (``microsandbox_core/_native.pyi``): ``memory_bytes`` is the guest
+    memory in use, and the ``upper_*`` fields describe the writable
+    root filesystem. ``cpu_count`` stays ``None``: the bulk SDK report
+    carries no CPU count (gap G11), and the dashboard divides by it
+    only when reported.
+
+    :param name: Sandbox name the sample belongs to.
+    :param sample: Native ``SandboxMetrics`` object.
+    :returns: The agent-circus metrics sample, state ``"running"``.
+    """
+    return SandboxMetrics(
+        name=name,
+        state="running",
+        cpu_percent=sample.cpu_percent,
+        cpu_count=None,
+        memory_used_bytes=sample.memory_bytes,
+        memory_limit_bytes=sample.memory_limit_bytes,
+        root_used_bytes=sample.upper_used_bytes,
+        root_free_bytes=sample.upper_free_bytes,
+    )
 
 
 def resolve_backend(environ: Mapping[str, str] | None = None) -> BackendName:
@@ -144,6 +171,12 @@ class MsbGateway(Protocol):
     async def list_sandboxes(
         self, *, running_only: bool = False
     ) -> list[SandboxInfo]: ...
+
+    async def saved_config(self, name: str) -> str: ...
+
+    async def metrics(
+        self, *, timeout: float | None = None
+    ) -> dict[str, SandboxMetrics]: ...
 
     async def start(self, name: str) -> None: ...
 
@@ -238,6 +271,59 @@ class MsbSdkGateway:
                 page = await _sdk().Sandbox.list_with(cursor=cursor)
         except MicrosandboxError as e:
             raise _map_error("list", e) from e
+
+    async def saved_config(self, name: str) -> str:
+        """Return the saved config of a sandbox as an inspect-shaped JSON.
+
+        The SDK's ``config()`` returns the persisted observation with
+        the settings under ``spec``. The existing parsers
+        (``parse_inspect_bind_mounts``, ``parse_inspect_ports_ordered``,
+        and the helpers built on them) read an ``msb inspect`` document
+        and take the saved config from its ``config`` key, so this
+        method returns ``{"config": <spec>}``. The shapes inside match
+        the parsers (host-verified, see
+        ``tasks/msb-sdk-spike/RESULTS.md``, gap G1): a mount is
+        ``{type: "Bind", host, guest, options, ...}``, a port is
+        ``{host_bind, host_port, guest_port, protocol}``. The document
+        carries no ``active_config``: the live-config readers stay on
+        the binary call (G1 decision).
+
+        :param name: Sandbox name.
+        :returns: The JSON document, one line.
+        :raises MsbCommandError: If an SDK call fails.
+        """
+        try:
+            sb: Any = await _sdk().Sandbox.get(name)
+            config = await sb.config()
+        except MicrosandboxError as e:
+            raise _map_error("inspect", e) from e
+        spec = config.get("spec") if isinstance(config, dict) else None
+        return json.dumps({"config": spec})
+
+    async def metrics(
+        self, *, timeout: float | None = None
+    ) -> dict[str, SandboxMetrics]:
+        """Return one metrics sample per reported sandbox.
+
+        The bulk call reports running sandboxes only: a stopped sandbox
+        is absent from the mapping, and the dashboard marks a running
+        sandbox without a record as stalled through its
+        ``metrics_missing`` hint (gap G11). A sandbox that does not
+        answer, a fetch timeout, or a failed call raises instead, so
+        the caller can show its metrics failure state.
+
+        :param timeout: Seconds to wait for the bulk report; ``None``
+            waits without a limit.
+        :returns: Samples by sandbox name.
+        :raises MsbCommandError: If the fetch fails or times out.
+        """
+        try:
+            bulk: Any = await asyncio.wait_for(_sdk().all_sandbox_metrics(), timeout)
+        except TimeoutError as e:
+            raise MsbCommandError("msb metrics timed out", returncode=-1) from e
+        except MicrosandboxError as e:
+            raise _map_error("metrics", e) from e
+        return {name: _metrics_from_sdk(name, sample) for name, sample in bulk.items()}
 
     async def start(self, name: str) -> None:
         """Start a stopped sandbox, detached so it outlives the command.

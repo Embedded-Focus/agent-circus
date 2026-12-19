@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import json
 from datetime import UTC, datetime
 from pathlib import Path
+from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 
 import pytest
@@ -19,7 +21,15 @@ from agent_circus.msb_sdk import (
     resolve_backend,
     run_async,
 )
-from agent_circus.sandbox import SandboxInfo, VolumeInfo, sandbox_image
+from agent_circus.projects import project_root_mount_sources
+from agent_circus.sandbox import (
+    SandboxInfo,
+    SandboxMetrics,
+    VolumeInfo,
+    parse_inspect_bind_mounts,
+    parse_inspect_ports_ordered,
+    sandbox_image,
+)
 
 if TYPE_CHECKING:
     from agent_circus.msb_sdk import MsbGateway
@@ -140,6 +150,9 @@ class FakeSdkModule:
         self.list_with_cursor: str | None = None
         self.start_calls: list[tuple[tuple[Any, ...], dict[str, Any]]] = []
         self.remove_calls: list[str] = []
+        #: Bulk metrics result: name -> native-shaped sample object.
+        self.metrics_bulk: dict[str, Any] = {}
+        self.metrics_error: Exception | None = None
         #: Class surfaces; make_gateway() fills them.
         self.Sandbox = FakeNamespace()
         self.Volume = FakeNamespace()
@@ -199,6 +212,13 @@ class FakeSdkModule:
 
         self.Image.__dict__.update(list=image_list_static)
 
+        async def all_sandbox_metrics_static() -> dict[str, Any]:
+            if self.metrics_error is not None:
+                raise self.metrics_error
+            return self.metrics_bulk
+
+        self.__dict__["all_sandbox_metrics"] = all_sandbox_metrics_static
+
 
 def make_fake_sdk(*, pages: list[FakePage] | None = None) -> FakeSdkModule:
     """Build a fake SDK module with its fake operations bound."""
@@ -206,6 +226,66 @@ def make_fake_sdk(*, pages: list[FakePage] | None = None) -> FakeSdkModule:
     sdk.pages = pages or []
     sdk.install()
     return sdk
+
+
+def saved_config_document() -> dict[str, Any]:
+    """Return a saved config spec shaped like the host output (G1).
+
+    One project-root bind at the canonical guest root and one
+    published port, exactly as RESULTS.md records them.
+    """
+    return {
+        "image": {
+            "Oci": {
+                "reference": "ghcr.io/embedded-focus/agent-circus-base:1",
+                "root_disk": {"kind": "managed", "size_mib": 4096},
+            }
+        },
+        "mounts": [
+            {
+                "follow_root_symlinks": False,
+                "guest": "/workspace",
+                "host": "/home/user/project",
+                "host_permissions": "private",
+                "options": {"nodev": False, "noexec": False, "nosuid": False},
+                "quota_mib": None,
+                "stat_virtualization": "strict",
+                "type": "Bind",
+            }
+        ],
+        "network": {
+            "enabled": True,
+            "ports": [
+                {
+                    "guest_port": 7777,
+                    "host_bind": "127.0.0.1",
+                    "host_port": 7777,
+                    "protocol": "tcp",
+                }
+            ],
+        },
+    }
+
+
+def native_metrics_sample() -> SimpleNamespace:
+    """Return a metrics object with the fields of the native stub."""
+    return SimpleNamespace(
+        cpu_percent=12.5,
+        vcpu_time_ns=1,
+        memory_bytes=1000,
+        memory_available_bytes=None,
+        memory_host_resident_bytes=None,
+        memory_limit_bytes=2000,
+        disk_read_bytes=0,
+        disk_write_bytes=0,
+        net_rx_bytes=0,
+        net_tx_bytes=0,
+        upper_used_bytes=300,
+        upper_free_bytes=400,
+        upper_host_allocated_bytes=None,
+        uptime_ms=5,
+        timestamp_ms=1.0,
+    )
 
 
 def make_gateway(monkeypatch: pytest.MonkeyPatch, sdk: FakeSdkModule) -> MsbSdkGateway:
@@ -452,6 +532,105 @@ class TestListSandboxes:
         assert message.startswith("msb list failed: ")
         assert "storage directory is not private to the user" in message
         assert "Hint: A msb storage directory" in message
+
+
+class TestSavedConfig:
+    def test_saved_config_feeds_the_inspect_parsers(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        handle = FakeSandboxHandle(
+            sandbox_info("a", "running"),
+            config={"spec": saved_config_document()},
+        )
+        sdk = make_fake_sdk()
+        sdk.sandboxes["a"] = handle
+        gateway = make_gateway(monkeypatch, sdk)
+
+        document = run_async(gateway.saved_config("a"))
+
+        # The document must carry the host-verified spec shapes under
+        # the "config" key the msb inspect readers expect.
+        assert parse_inspect_bind_mounts(document) == [
+            ("/home/user/project", "/workspace")
+        ]
+        assert parse_inspect_ports_ordered(document) == [
+            ("127.0.0.1", 7777, 7777, "tcp")
+        ]
+        sources = project_root_mount_sources(parse_inspect_bind_mounts(document))
+        assert sources == ["/home/user/project"]
+
+    def test_saved_config_omits_active_config(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        handle = FakeSandboxHandle(sandbox_info("a", "running"), config={"spec": {}})
+        sdk = make_fake_sdk()
+        sdk.sandboxes["a"] = handle
+        gateway = make_gateway(monkeypatch, sdk)
+
+        document = run_async(gateway.saved_config("a"))
+
+        assert "active_config" not in json.loads(document)
+
+    def test_saved_config_maps_sdk_errors(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        sdk = make_fake_sdk()
+
+        async def failing_get(name: str) -> FakeSandboxHandle:
+            raise FakeError("get failed")
+
+        sdk.Sandbox.__dict__["get"] = failing_get
+        gateway = make_gateway(monkeypatch, sdk)
+
+        with pytest.raises(MsbCommandError, match="msb inspect failed"):
+            run_async(gateway.saved_config("a"))
+
+
+class TestMetrics:
+    def test_metrics_converts_the_native_fields(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        sdk = make_fake_sdk()
+        sdk.metrics_bulk = {"a": native_metrics_sample()}
+        gateway = make_gateway(monkeypatch, sdk)
+
+        metrics = run_async(gateway.metrics())
+
+        assert metrics == {
+            "a": SandboxMetrics(
+                name="a",
+                state="running",
+                cpu_percent=12.5,
+                cpu_count=None,
+                memory_used_bytes=1000,
+                memory_limit_bytes=2000,
+                root_used_bytes=300,
+                root_free_bytes=400,
+            )
+        }
+
+    def test_metrics_maps_sdk_errors(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        sdk = make_fake_sdk()
+        sdk.metrics_error = FakeError("metrics failed")
+        gateway = make_gateway(monkeypatch, sdk)
+
+        with pytest.raises(MsbCommandError, match="msb metrics failed"):
+            run_async(gateway.metrics())
+
+    def test_metrics_times_out(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        sdk = make_fake_sdk()
+
+        async def slow_bulk() -> dict[str, Any]:
+            import asyncio as asyncio_module
+
+            await asyncio_module.Event().wait()
+            return {}
+
+        sdk.__dict__["all_sandbox_metrics"] = slow_bulk
+        gateway = make_gateway(monkeypatch, sdk)
+
+        with pytest.raises(MsbCommandError, match="msb metrics timed out"):
+            run_async(gateway.metrics(timeout=0.01))
 
 
 class TestLifecycle:
