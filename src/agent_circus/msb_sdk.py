@@ -425,3 +425,12 @@ def create_gateway(config_binary: str | None = None) -> MsbSdkGateway:
     :raises MsbNotFoundError: If no usable binary can be found.
     """
     return MsbSdkGateway(resolve_msb_binary(config_binary))
+
+
+def sdk_backend_selected(environ: Mapping[str, str] | None = None) -> bool:
+    """Return whether the backend switch selects the SDK gateway.
+
+    :param environ: Mapping to read; defaults to :data:`os.environ`.
+    :returns: True when ``AGENT_CIRCUS_MSB_BACKEND`` is ``sdk``.
+    """
+    return resolve_backend(environ) == "sdk"

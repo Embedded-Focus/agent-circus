@@ -1,0 +1,161 @@
+"""A fake :class:`agent_circus.msb_sdk.MsbGateway` for call-site tests.
+
+The fakes return the shapes the host runtime really reports (see
+``tasks/msb-sdk-spike/RESULTS.md``), converted into the agent-circus
+dataclasses the way the real gateway converts them. Tests configure
+results and read the recorded calls.
+"""
+
+from __future__ import annotations
+
+import json
+from typing import TYPE_CHECKING, Any
+
+from agent_circus.images import ImageEntry
+from agent_circus.sandbox import SandboxInfo, SandboxMetrics, VolumeInfo
+
+if TYPE_CHECKING:
+    from agent_circus.msb_sdk import MsbGateway
+
+
+def saved_config_spec(
+    *,
+    workspace: str | None = "/home/user/project",
+    ports: list[tuple[str, int, int, str]] | None = None,
+) -> dict[str, Any]:
+    """Return a saved-config spec shaped like the host output (G1).
+
+    :param workspace: Host path of the project-root bind at the
+        canonical guest root; ``None`` for no such mount.
+    :param ports: Published ports as ``(host, host_port, guest_port,
+        protocol)`` tuples; the default publishes one port.
+    """
+    if ports is None:
+        ports = [("127.0.0.1", 7777, 7777, "tcp")]
+    mounts = []
+    if workspace is not None:
+        mounts.append(
+            {
+                "follow_root_symlinks": False,
+                "guest": "/workspace",
+                "host": workspace,
+                "host_permissions": "private",
+                "options": {"nodev": False, "noexec": False, "nosuid": False},
+                "quota_mib": None,
+                "stat_virtualization": "strict",
+                "type": "Bind",
+            }
+        )
+    return {
+        "image": {
+            "Oci": {
+                "reference": "ghcr.io/embedded-focus/agent-circus-base:1",
+                "root_disk": {"kind": "managed", "size_mib": 4096},
+            }
+        },
+        "mounts": mounts,
+        "network": {
+            "enabled": True,
+            "ports": [
+                {
+                    "guest_port": guest_port,
+                    "host_bind": host,
+                    "host_port": host_port,
+                    "protocol": protocol,
+                }
+                for host, host_port, guest_port, protocol in ports
+            ],
+        },
+    }
+
+
+class FakeGateway:
+    """In-memory :class:`MsbGateway` that records lifecycle calls.
+
+    Results are plain attributes; a test sets what its call site reads.
+    A ``saved_config`` name without a configured spec raises
+    :class:`agent_circus.exceptions.MsbCommandError`, like the real
+    gateway does for a sandbox it cannot inspect.
+    """
+
+    def __init__(self) -> None:
+        """Start with empty results and no recorded calls."""
+        self.sandboxes: list[SandboxInfo] = []
+        self.saved_config_results: dict[str, dict[str, Any]] = {}
+        self.saved_config_errors: dict[str, Exception] = {}
+        self.metrics_result: dict[str, SandboxMetrics] = {}
+        self.metrics_error: Exception | None = None
+        self.volumes: list[VolumeInfo] = []
+        self.images: list[ImageEntry] = []
+        self.start_calls: list[str] = []
+        self.stop_calls: list[tuple[str, bool, float | None]] = []
+        self.remove_calls: list[str] = []
+
+    async def list_sandboxes(self, *, running_only: bool = False) -> list[SandboxInfo]:
+        """Return the configured entries, filtered when asked."""
+        if running_only:
+            return [s for s in self.sandboxes if (s.status or "").lower() == "running"]
+        return list(self.sandboxes)
+
+    async def saved_config(self, name: str) -> str:
+        """Return the configured spec as an inspect-shaped document."""
+        if name in self.saved_config_errors:
+            raise self.saved_config_errors[name]
+        if name not in self.saved_config_results:
+            from agent_circus.exceptions import MsbCommandError
+
+            raise MsbCommandError(
+                f"msb inspect failed: sandbox {name} not found", returncode=1
+            )
+        return json.dumps({"config": self.saved_config_results[name]})
+
+    async def metrics(
+        self, *, timeout: float | None = None
+    ) -> dict[str, SandboxMetrics]:
+        """Return the configured samples, or raise the configured error."""
+        if self.metrics_error is not None:
+            raise self.metrics_error
+        return dict(self.metrics_result)
+
+    async def start(self, name: str) -> None:
+        """Record a start call."""
+        self.start_calls.append(name)
+
+    async def stop(
+        self, name: str, *, force: bool = False, timeout: float | None = None
+    ) -> None:
+        """Record a stop call."""
+        self.stop_calls.append((name, force, timeout))
+
+    async def remove(self, name: str, *, force: bool = False) -> None:
+        """Record a remove call."""
+        self.remove_calls.append(name)
+
+    async def list_volumes(self) -> list[VolumeInfo]:
+        """Return the configured volumes."""
+        return list(self.volumes)
+
+    async def list_images(self) -> list[ImageEntry]:
+        """Return the configured images."""
+        return list(self.images)
+
+
+if TYPE_CHECKING:
+    # Static check: the fake must satisfy the protocol, so a test that
+    # passes it where a gateway is expected type-checks.
+    _protocol_conformance: MsbGateway = FakeGateway()
+
+
+def sandbox_entry(
+    name: str,
+    status: str = "Running",
+) -> SandboxInfo:
+    """Build a gateway list entry with the image the host reports."""
+    return SandboxInfo(
+        name=name,
+        status=status,
+        id=f"local:{name}",
+        created_at=1700000000.0,
+        updated_at=1700000000.0,
+        raw={"image": "ghcr.io/embedded-focus/agent-circus-base:1"},
+    )

@@ -184,6 +184,7 @@ from .hosts import (
     validate_host_lines,
 )
 from .images import (
+    ImageEntry,
     build_image_list_args,
     build_image_remove_args,
     parse_image_entries,
@@ -210,6 +211,7 @@ from .msb import (
     probe_version,
     resolve_msb_binary,
 )
+from .msb_sdk import create_gateway, run_async, sdk_backend_selected
 from .oci.blobs import BlobCache, default_blob_cache_dir
 from .oci.platform import host_platform
 from .oci.state import default_state_path, load_base_state
@@ -714,21 +716,27 @@ def ps(
     config, invoker = _resolve_invoker(workspace)
     identity = resolve_project_identity(config, workspace)
     try:
-        sandboxes = _list_sandboxes(invoker, running_only=running_only)
+        if sdk_backend_selected():
+            selected = run_async(
+                _ps_via_sdk(
+                    config.binary,
+                    identity,
+                    workspace,
+                    show_all=show_all,
+                    running_only=running_only,
+                )
+            )
+        else:
+            sandboxes = _list_sandboxes(invoker, running_only=running_only)
+            if show_all:
+                selected = _collect_all_project_statuses(invoker, sandboxes)
+            else:
+                selected = _collect_workspace_project_status(
+                    invoker, identity, workspace, sandboxes
+                )
     except AgentCircusError as e:
         print(f"Error: {e}")
         raise typer.Exit(code=1) from e
-
-    if show_all:
-        selected = _collect_all_project_statuses(invoker, sandboxes)
-    else:
-        try:
-            selected = _collect_workspace_project_status(
-                invoker, identity, workspace, sandboxes
-            )
-        except AgentCircusError as e:
-            print(f"Error: {e}")
-            raise typer.Exit(code=1) from e
 
     # Machine-readable formats stay parseable: no prose on stdout.
     if quiet:
@@ -809,6 +817,36 @@ def _collect_all_project_statuses(
     return statuses
 
 
+async def _collect_all_project_statuses_sdk(
+    gateway: Any, sandboxes: list[SandboxInfo]
+) -> list[ProjectStatus]:
+    """Classify every listed sandbox into project statuses via the SDK.
+
+    Same rules as :func:`_collect_all_project_statuses`; the saved
+    config comes from the gateway instead of ``msb inspect``.
+
+    :param gateway: The SDK gateway.
+    :param sandboxes: Gateway list entries.
+    :returns: Statuses of valid agent-circus projects, in list order.
+    """
+    statuses: list[ProjectStatus] = []
+    for entry in sandboxes:
+        if project_name_from_sandbox_name(entry.name) is None:
+            continue
+        try:
+            inspect_output = await gateway.saved_config(entry.name)
+            status = _project_status_from_inspect(entry, inspect_output)
+        except AgentCircusError as e:
+            typer.echo(
+                f"Warning: excluding sandbox {entry.name}: {e}",
+                err=True,
+            )
+            continue
+        if status is not None:
+            statuses.append(status)
+    return statuses
+
+
 def _collect_workspace_project_status(
     invoker: MsbInvoker,
     identity: ProjectIdentity,
@@ -838,6 +876,67 @@ def _collect_workspace_project_status(
     )
     status = _project_status_from_inspect(entry, result.stdout)
     return [status] if status is not None else []
+
+
+async def _collect_workspace_project_status_sdk(
+    gateway: Any,
+    identity: ProjectIdentity,
+    workspace: Path,
+    sandboxes: list[SandboxInfo],
+) -> list[ProjectStatus]:
+    """Build the current workspace's project status via the SDK.
+
+    Same rules as :func:`_collect_workspace_project_status`; the saved
+    config comes from the gateway instead of ``msb inspect``.
+
+    :param gateway: The SDK gateway.
+    :param identity: Project identity of the current workspace.
+    :param workspace: Workspace the command runs for.
+    :param sandboxes: Gateway list entries.
+    :returns: Zero or one status.
+    :raises AgentCircusError: If the sandbox exists but its inspection,
+        classification, or workspace ownership fails.
+    """
+    entry = next((s for s in sandboxes if s.name == identity.sandbox_name), None)
+    if entry is None:
+        return []
+    inspect_output = await gateway.saved_config(identity.sandbox_name)
+    target = require_valid_project_sandbox(identity, inspect_output, workspace)
+    verify_workspace_ownership(
+        identity, target.current_workspace, target.recorded_workspace
+    )
+    status = _project_status_from_inspect(entry, inspect_output)
+    return [status] if status is not None else []
+
+
+async def _ps_via_sdk(
+    config_binary: str | None,
+    identity: ProjectIdentity,
+    workspace: Path,
+    *,
+    show_all: bool,
+    running_only: bool,
+) -> list[ProjectStatus]:
+    """Collect the ``ps`` statuses through the SDK gateway.
+
+    The whole command runs in this one coroutine, so the command keeps
+    the one-``run_async`` rule (see the plan's "Async rules").
+
+    :param config_binary: Configured ``[msb] binary`` setting.
+    :param identity: Project identity of the current workspace.
+    :param workspace: Workspace the command runs for.
+    :param show_all: List every project on the host.
+    :param running_only: Restrict the listing to running sandboxes.
+    :returns: The project statuses.
+    :raises AgentCircusError: If a gateway call fails.
+    """
+    gateway = create_gateway(config_binary)
+    sandboxes = await gateway.list_sandboxes(running_only=running_only)
+    if show_all:
+        return await _collect_all_project_statuses_sdk(gateway, sandboxes)
+    return await _collect_workspace_project_status_sdk(
+        gateway, identity, workspace, sandboxes
+    )
 
 
 @app.command()
@@ -896,8 +995,11 @@ def volumes(
     check_version(binary)
     invoker = MsbInvoker(binary)
     try:
-        result = invoker.run(build_volume_list_args())
-        volumes = parse_volume_list_output(result.stdout)
+        if sdk_backend_selected():
+            volumes = run_async(create_gateway(config.binary).list_volumes())
+        else:
+            result = invoker.run(build_volume_list_args())
+            volumes = parse_volume_list_output(result.stdout)
     except (MsbCommandError, ConfigurationError) as e:
         print(f"Error: {e}")
         raise typer.Exit(code=1) from e
@@ -1509,7 +1611,7 @@ def image_prune(
     if dry_run:
         # The dry run only reads, so it needs no lock.
         try:
-            inputs = _prune_inputs(invoker, current_tag, current_keys, legacy)
+            inputs = _collect_prune_inputs(config, current_tag, current_keys, legacy)
         except AgentCircusError as e:
             typer.echo(f"Error: {e}", err=True)
             raise typer.Exit(code=1) from e
@@ -1522,7 +1624,7 @@ def image_prune(
         with installer_lock(
             harness_installer_lock_path(), description="agent-circus image prune"
         ):
-            inputs = _prune_inputs(invoker, current_tag, current_keys, legacy)
+            inputs = _collect_prune_inputs(config, current_tag, current_keys, legacy)
             plan = plan_prune(inputs)
             result = run_prune(
                 invoker,
@@ -1563,6 +1665,106 @@ def _prune_inputs(
     image_result = invoker.run(build_image_list_args())
     images = parse_image_entries(image_result.stdout)
     sandboxes = _list_sandboxes(invoker, running_only=False)
+    return _prune_inputs_from(
+        sandboxes,
+        images,
+        current_tag=current_tag,
+        current_keys=current_keys,
+        legacy=legacy,
+    )
+
+
+def _collect_prune_inputs(
+    config: AgentCircusConfig | None,
+    current_tag: str | None,
+    current_keys: frozenset[str] | None,
+    legacy: bool,
+) -> PruneInputs:
+    """Collect the prune plan inputs on the selected backend.
+
+    The sdk backend lists the sandboxes and images through the gateway
+    in one event loop; the cli backend runs the ``msb list`` and
+    ``msb image list`` calls.
+
+    :param config: Loaded configuration, or ``None`` when unreadable.
+    :param current_tag: Composite tag of the current workspace, or
+        ``None`` when the project configuration is unreadable.
+    :param current_keys: Layer keys of the current workspace, or
+        ``None`` when the project configuration is unreadable.
+    :param legacy: Also remove unused 2.x images.
+    :returns: The inputs for :func:`plan_prune`.
+    :raises AgentCircusError: When a list call fails.
+    """
+    if sdk_backend_selected():
+        return run_async(
+            _prune_inputs_sdk(
+                config.binary if config else None,
+                current_tag,
+                current_keys,
+                legacy,
+            )
+        )
+    binary = resolve_msb_binary(config.binary if config else None)
+    return _prune_inputs(MsbInvoker(binary), current_tag, current_keys, legacy)
+
+
+async def _prune_inputs_sdk(
+    config_binary: str | None,
+    current_tag: str | None,
+    current_keys: frozenset[str] | None,
+    legacy: bool,
+) -> PruneInputs:
+    """Collect the prune plan inputs through the SDK gateway.
+
+    Same result as :func:`_prune_inputs`; the sandbox and image lists
+    come from the gateway. Image removal during the prune stays on the
+    binary invoker (see the Phase 2 task list in the plan).
+
+    :param config_binary: Configured ``[msb] binary`` setting.
+    :param current_tag: Composite tag of the current workspace, or
+        ``None`` when the project configuration is unreadable.
+    :param current_keys: Layer keys of the current workspace, or
+        ``None`` when the project configuration is unreadable.
+    :param legacy: Also remove unused 2.x images.
+    :returns: The inputs for :func:`plan_prune`.
+    :raises AgentCircusError: When a gateway call fails.
+    """
+    gateway = create_gateway(config_binary)
+    sandboxes = await gateway.list_sandboxes(running_only=False)
+    images = await gateway.list_images()
+    return _prune_inputs_from(
+        sandboxes,
+        images,
+        current_tag=current_tag,
+        current_keys=current_keys,
+        legacy=legacy,
+    )
+
+
+def _prune_inputs_from(
+    sandboxes: list[SandboxInfo],
+    images: list[ImageEntry],
+    *,
+    current_tag: str | None,
+    current_keys: frozenset[str] | None,
+    legacy: bool,
+) -> PruneInputs:
+    """Build the prune inputs from listed sandboxes and images.
+
+    Reads the base image state file and snapshots the caches; one
+    state file holds the stored base for all projects, so the stored
+    base comes from the state file, not from the project
+    configuration.
+
+    :param sandboxes: All sandbox entries.
+    :param images: All cached images.
+    :param current_tag: Composite tag of the current workspace, or
+        ``None`` when the project configuration is unreadable.
+    :param current_keys: Layer keys of the current workspace, or
+        ``None`` when the project configuration is unreadable.
+    :param legacy: Also remove unused 2.x images.
+    :returns: The inputs for :func:`plan_prune`.
+    """
     images_in_use = frozenset(
         reference
         for sandbox in sandboxes
