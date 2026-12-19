@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Any
 
 from agent_circus.images import ImageEntry
@@ -103,6 +104,8 @@ class FakeGateway:
         self.volumes: list[VolumeInfo] = []
         self.images: list[ImageEntry] = []
         self.start_calls: list[str] = []
+        #: Recorded boot calls, one dict per ``boot()``.
+        self.boot_calls: list[dict[str, Any]] = []
         self.stop_calls: list[tuple[str, bool, float | None]] = []
         self.remove_calls: list[str] = []
 
@@ -146,6 +149,48 @@ class FakeGateway:
     async def start(self, name: str) -> None:
         """Record a start call."""
         self.start_calls.append(name)
+
+    async def boot(
+        self,
+        name: str,
+        *,
+        image: str,
+        memory_mib: int | None = None,
+        cpus: int | None = None,
+        mounts: Sequence[tuple[str, str, bool]] = (),
+        docker_disk_mib: int | None = None,
+        docker_volume: str | None = None,
+        network_mode: str | None = None,
+        ports: Sequence[tuple[str, int, int, str]] = (),
+        env: Mapping[str, str] | None = None,
+        workdir: str | None = None,
+        root_disk_kind: str | None = None,
+        root_disk_size_mib: int | None = None,
+        init: str | None = None,
+        trust_host_cas: bool = False,
+        vsock: Mapping[str, int] | None = None,
+    ) -> None:
+        """Record a boot call with its mapped settings."""
+        self.boot_calls.append(
+            {
+                "name": name,
+                "image": image,
+                "memory_mib": memory_mib,
+                "cpus": cpus,
+                "mounts": list(mounts),
+                "docker_disk_mib": docker_disk_mib,
+                "docker_volume": docker_volume,
+                "network_mode": network_mode,
+                "ports": list(ports),
+                "env": dict(env or {}),
+                "workdir": workdir,
+                "root_disk_kind": root_disk_kind,
+                "root_disk_size_mib": root_disk_size_mib,
+                "init": init,
+                "trust_host_cas": trust_host_cas,
+                "vsock": dict(vsock or {}),
+            }
+        )
 
     async def stop(
         self, name: str, *, force: bool = False, timeout: float | None = None

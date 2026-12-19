@@ -24,7 +24,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
-from collections.abc import Coroutine, Mapping
+from collections.abc import Coroutine, Mapping, Sequence
 from pathlib import Path
 from typing import Any, Literal, Protocol, TypeVar
 
@@ -81,6 +81,156 @@ def _sdk() -> Any:
     whose ``Any`` return type keeps the dynamic surface in one place.
     """
     return microsandbox
+
+
+#: Guest path of the system CA bundle the ``trust_host_cas`` patch
+#: replaces (host-verified in spike G6b).
+GUEST_CA_BUNDLE = "/etc/ssl/certs/ca-certificates.crt"
+
+#: Host path of the bundle the ``trust_host_cas`` patch ships into the
+#: guest. The guest base image points its CA environment variables at
+#: the same guest path.
+HOST_CA_BUNDLE = "/etc/ssl/certs/ca-certificates.crt"
+
+
+def _volumes_from_specs(
+    mounts: Sequence[tuple[str, str, bool]],
+    docker_disk_mib: int | None,
+    docker_volume: str | None,
+) -> dict[str, Any]:
+    """Build the SDK ``volumes`` mapping from agent-circus mount specs.
+
+    :param mounts: ``(host path, guest target, readonly)`` tuples, the
+        directory shares and the shadow-mask file binds already split
+        (spike G3: a single-file bind works).
+    :param docker_disk_mib: Size of the docker data disk in MiB, or
+        ``None`` when the sandbox runs without dockerd storage.
+    :param docker_volume: Name of the persistent msb volume for the
+        docker data root; requires *docker_disk_mib*.
+    :returns: Guest target to ``MountConfig`` mapping for
+        ``Sandbox.create(volumes=...)``.
+    :raises ConfigurationError: If *docker_volume* is set without
+        *docker_disk_mib*.
+    """
+    volumes: dict[str, Any] = {}
+    for host, guest, readonly in mounts:
+        volumes[guest] = _sdk().Volume.bind(host, readonly=readonly)
+    if docker_volume is not None and docker_disk_mib is None:
+        raise ConfigurationError(
+            f"docker volume {docker_volume!r} needs a docker disk size"
+        )
+    if docker_disk_mib is not None:
+        if docker_volume is not None:
+            volumes[_docker_guest_path()] = _sdk().Volume.named(
+                docker_volume, kind=_sdk().VolumeKind.DISK, size_mib=docker_disk_mib
+            )
+        else:
+            volumes[_docker_guest_path()] = _sdk().Volume.owned(
+                kind=_sdk().VolumeKind.DISK, size_mib=docker_disk_mib
+            )
+    return volumes
+
+
+def _docker_guest_path() -> str:
+    """Return the guest path of the docker data root."""
+    from .sandbox import DOCKER_DATA_GUEST_PATH
+
+    return DOCKER_DATA_GUEST_PATH
+
+
+def _network_from_mode(mode: str | None) -> Any:
+    """Build the SDK ``Network`` from a ``--net`` profile string.
+
+    :param mode: Comma-separated profile names (e.g.
+        ``"public,private"``); ``None`` or empty sends no network
+        setting, so msb keeps its default.
+    :returns: The ``Network``, or ``None`` when *mode* is empty.
+    :raises ConfigurationError: If a profile name is unknown to the
+        SDK, so a mistyped mode fails loudly instead of booting with
+        another network shape than the binary backend would.
+    """
+    if not mode:
+        return None
+    profiles = []
+    for name in mode.split(","):
+        name = name.strip()
+        try:
+            profiles.append(_sdk().NetworkProfile(name))
+        except ValueError as e:
+            raise ConfigurationError(
+                f"Unknown network profile {name!r} in msb.network.mode; "
+                "the SDK knows public, private, and host"
+            ) from e
+    return _sdk().Network.from_profiles(*profiles)
+
+
+def _ports_from_forwards(
+    forwards: Sequence[tuple[str, int, int, str]],
+) -> list[Any]:
+    """Build the SDK ``PortBinding`` list from forward tuples.
+
+    :param forwards: ``(host, host_port, guest_port, protocol)``
+        tuples, the shape the config and the parsers share.
+    :returns: Port bindings for ``Sandbox.create(ports=...)``.
+    :raises ConfigurationError: If a protocol is not tcp or udp.
+    """
+    bindings: list[Any] = []
+    for host, host_port, guest_port, protocol in forwards:
+        if protocol == "tcp":
+            bindings.append(_sdk().PortBinding.tcp(host_port, guest_port, bind=host))
+        elif protocol == "udp":
+            bindings.append(_sdk().PortBinding.udp(host_port, guest_port, bind=host))
+        else:
+            raise ConfigurationError(
+                f"Unknown port protocol {protocol!r}; the SDK knows tcp and udp"
+            )
+    return bindings
+
+
+def _image_source(
+    reference: str, root_disk_kind: str | None, root_disk_size_mib: int | None
+) -> Any:
+    """Build the SDK image source for a boot.
+
+    :param reference: OCI image reference.
+    :param root_disk_kind: ``"managed"``, ``"flat"``, or ``"tmpfs"``,
+        or ``None`` for the image's default root disk.
+    :param root_disk_size_mib: Root disk size in MiB (required when
+        *root_disk_kind* is set).
+    :returns: An ``ImageSource`` for ``Sandbox.create(image=...)``.
+    :raises ConfigurationError: If the root disk kind is unknown.
+    """
+    if root_disk_kind is None:
+        return _sdk().Image.oci(reference)
+    root_disk_factory = {
+        "managed": _sdk().RootDisk.managed,
+        "flat": _sdk().RootDisk.flat,
+        "tmpfs": _sdk().RootDisk.tmpfs,
+    }.get(root_disk_kind)
+    if root_disk_factory is None:
+        raise ConfigurationError(
+            f"Unknown root disk kind {root_disk_kind!r}; the SDK knows "
+            "managed, flat, and tmpfs"
+        )
+    return _sdk().Image.oci(reference, root_disk=root_disk_factory(root_disk_size_mib))
+
+
+def _trust_host_cas_patches() -> list[Any]:
+    """Build the pre-boot patch that ships the host CA bundle (G6b).
+
+    :returns: One ``Patch.file`` replacing the guest system CA bundle
+        with the host bundle, so guest TLS clients trust at least what
+        the host trusts.
+    :raises ConfigurationError: If the host bundle cannot be read.
+    """
+    try:
+        data = Path(HOST_CA_BUNDLE).read_bytes()
+    except OSError as e:
+        raise ConfigurationError(
+            f"trust_host_cas needs the host CA bundle {HOST_CA_BUNDLE}, "
+            f"and reading it failed: {e}"
+        ) from e
+    return [_sdk().Patch.file(GUEST_CA_BUNDLE, data, replace=True)]
 
 
 def _metrics_from_sdk(name: str, sample: Any) -> SandboxMetrics:
@@ -179,6 +329,27 @@ class MsbGateway(Protocol):
     ) -> dict[str, SandboxMetrics]: ...
 
     async def start(self, name: str) -> None: ...
+
+    async def boot(
+        self,
+        name: str,
+        *,
+        image: str,
+        memory_mib: int | None = None,
+        cpus: int | None = None,
+        mounts: Sequence[tuple[str, str, bool]] = (),
+        docker_disk_mib: int | None = None,
+        docker_volume: str | None = None,
+        network_mode: str | None = None,
+        ports: Sequence[tuple[str, int, int, str]] = (),
+        env: Mapping[str, str] | None = None,
+        workdir: str | None = None,
+        root_disk_kind: str | None = None,
+        root_disk_size_mib: int | None = None,
+        init: str | None = None,
+        trust_host_cas: bool = False,
+        vsock: Mapping[str, int] | None = None,
+    ) -> None: ...
 
     async def stop(
         self, name: str, *, force: bool = False, timeout: float | None = None
@@ -335,6 +506,93 @@ class MsbSdkGateway:
             await _sdk().Sandbox.start(name, detached=True)
         except MicrosandboxError as e:
             raise _map_error("start", e) from e
+
+    async def boot(
+        self,
+        name: str,
+        *,
+        image: str,
+        memory_mib: int | None = None,
+        cpus: int | None = None,
+        mounts: Sequence[tuple[str, str, bool]] = (),
+        docker_disk_mib: int | None = None,
+        docker_volume: str | None = None,
+        network_mode: str | None = None,
+        ports: Sequence[tuple[str, int, int, str]] = (),
+        env: Mapping[str, str] | None = None,
+        workdir: str | None = None,
+        root_disk_kind: str | None = None,
+        root_disk_size_mib: int | None = None,
+        init: str | None = None,
+        trust_host_cas: bool = False,
+        vsock: Mapping[str, int] | None = None,
+    ) -> None:
+        """Create and boot a sandbox, detached so it outlives the command.
+
+        The arguments carry the already-parsed agent-circus settings;
+        the mapping to the SDK shapes follows the host-verified spike
+        decisions (G2 detach, G3 file binds, G5 root disk, G6 CA patch,
+        G7 vsock). The call returns once the runtime accepted the
+        sandbox; the boot then continues in the background, like
+        ``msb run --detach``.
+
+        :param name: Sandbox name (``agents-<project>``).
+        :param image: Image reference to boot.
+        :param memory_mib: Memory limit in MiB, or ``None`` for the
+            msb default.
+        :param cpus: CPU count, or ``None`` for the msb default.
+        :param mounts: ``(host path, guest target, readonly)`` tuples:
+            the directory shares and the shadow-mask file binds.
+        :param docker_disk_mib: Docker data disk size in MiB, or
+            ``None`` for no docker storage.
+        :param docker_volume: Persistent msb volume name for the docker
+            data root; requires *docker_disk_mib*.
+        :param network_mode: Comma-separated network profiles (e.g.
+            ``"public,private"``); ``None`` or empty keeps the msb
+            default.
+        :param ports: ``(host, host_port, guest_port, protocol)``
+            tuples to publish.
+        :param env: Guest environment variables.
+        :param workdir: Guest working directory.
+        :param root_disk_kind: ``"managed"``, ``"flat"``, or ``"tmpfs"``
+            (from the parsed root-disk spec); ``None`` keeps the image's
+            default.
+        :param root_disk_size_mib: Root disk size in MiB; required when
+            *root_disk_kind* is set.
+        :param init: Guest init path (the s6-overlay handoff), or
+            ``None`` for the msb default.
+        :param trust_host_cas: Replace the guest CA bundle with the
+            host bundle before boot (G6).
+        :param vsock: Host Unix socket paths to guest port numbers.
+        :raises ConfigurationError: If a setting cannot be mapped to
+            the SDK (unknown network profile or protocol, a docker
+            volume without a size, an unreadable host CA bundle).
+        :raises MsbCommandError: If the SDK call fails.
+        """
+        if root_disk_kind is not None and root_disk_size_mib is None:
+            raise ConfigurationError(f"Root disk kind {root_disk_kind!r} needs a size")
+        volumes = _volumes_from_specs(mounts, docker_disk_mib, docker_volume)
+        network = _network_from_mode(network_mode)
+        port_bindings = _ports_from_forwards(ports)
+        patches = _trust_host_cas_patches() if trust_host_cas else None
+        try:
+            await _sdk().Sandbox.create(
+                name,
+                image=_image_source(image, root_disk_kind, root_disk_size_mib),
+                memory=memory_mib,
+                cpus=cpus,
+                volumes=volumes or None,
+                network=network,
+                ports=port_bindings or None,
+                vsock=dict(vsock) if vsock else None,
+                env=dict(env) if env else None,
+                workdir=workdir,
+                init=init,
+                patches=patches,
+                detached=True,
+            )
+        except MicrosandboxError as e:
+            raise _map_error("run --detach", e) from e
 
     async def stop(
         self, name: str, *, force: bool = False, timeout: float | None = None

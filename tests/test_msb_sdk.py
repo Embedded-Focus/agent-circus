@@ -23,6 +23,7 @@ from agent_circus.msb_sdk import (
 )
 from agent_circus.projects import project_root_mount_sources
 from agent_circus.sandbox import (
+    DOCKER_DATA_GUEST_PATH,
     SandboxInfo,
     SandboxMetrics,
     VolumeInfo,
@@ -140,7 +141,15 @@ class FakeError(MicrosandboxError):
 
 
 class FakeSdkModule:
-    """A fake ``microsandbox`` module recording the gateway's calls."""
+    """A fake ``microsandbox`` module recording the gateway's calls.
+
+    Native calls (list, create, remove, ...) are faked explicitly and
+    recorded. Everything the fake does not define falls back to the
+    real ``microsandbox`` module, whose pure config builders (``Image``,
+    ``Volume``, ``Patch``, ``Network``, ``PortBinding``, ``RootDisk``)
+    work without a runtime; the boot tests then assert on the real
+    builder objects the gateway hands to ``create``.
+    """
 
     def __init__(self) -> None:
         self.pages: list[FakePage] = []
@@ -150,6 +159,7 @@ class FakeSdkModule:
         self.list_with_cursor: str | None = None
         self.start_calls: list[tuple[tuple[Any, ...], dict[str, Any]]] = []
         self.remove_calls: list[str] = []
+        self.boot_calls: list[tuple[str, dict[str, Any]]] = []
         #: Bulk metrics result: name -> native-shaped sample object.
         self.metrics_bulk: dict[str, Any] = {}
         self.metrics_error: Exception | None = None
@@ -157,6 +167,11 @@ class FakeSdkModule:
         self.Sandbox = FakeNamespace()
         self.Volume = FakeNamespace()
         self.Image = FakeNamespace()
+
+    def __getattr__(self, name: str) -> Any:
+        # Only reached when the attribute is not set: fall back to the
+        # real module for the pure builders.
+        return getattr(msb_sdk.microsandbox, name)
 
     def _page_for(self, cursor: str | None) -> FakePage:
         if cursor is None:
@@ -205,12 +220,24 @@ class FakeSdkModule:
 
             return [Handle(v) for v in self.volumes]
 
-        self.Volume.__dict__.update(list=volume_list_static)
+        real = msb_sdk.microsandbox
+        self.Volume.__dict__.update(
+            list=volume_list_static,
+            bind=real.Volume.bind,
+            named=real.Volume.named,
+            owned=real.Volume.owned,
+        )
+        self.VolumeKind = real.VolumeKind
 
         async def image_list_static() -> list[Any]:
             return self.images
 
-        self.Image.__dict__.update(list=image_list_static)
+        self.Image.__dict__.update(list=image_list_static, oci=real.Image.oci)
+        self.RootDisk = real.RootDisk
+        self.Network = real.Network
+        self.NetworkProfile = real.NetworkProfile
+        self.PortBinding = real.PortBinding
+        self.Patch = real.Patch
 
         async def all_sandbox_metrics_static() -> dict[str, Any]:
             if self.metrics_error is not None:
@@ -774,6 +801,310 @@ class TestVolumesAndImages:
             ImageEntry(reference="ghcr.io/example/base:1", size_bytes=299823103),
             ImageEntry(reference="alpine", size_bytes=None),
         ]
+
+
+class TestBoot:
+    """The boot mapping: agent-circus settings to SDK create() shapes."""
+
+    def _gateway(self, monkeypatch: pytest.MonkeyPatch) -> tuple[Any, Any]:
+        sdk = make_fake_sdk()
+
+        async def create_static(name: str, **kwargs: Any) -> None:
+            sdk.boot_calls.append((name, kwargs))
+
+        sdk.Sandbox.__dict__["create"] = create_static
+        gateway = make_gateway(monkeypatch, sdk)
+        return gateway, sdk
+
+    def test_boot_maps_the_basic_settings(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        gateway, sdk = self._gateway(monkeypatch)
+
+        run_async(
+            gateway.boot(
+                "agents-demo",
+                image="localhost/ac:1",
+                memory_mib=4096,
+                cpus=2,
+                env={"FOO": "bar"},
+                workdir="/workspace",
+                init="/init",
+            )
+        )
+
+        ((name, kwargs),) = sdk.boot_calls
+        assert name == "agents-demo"
+        assert kwargs["image"]._to_image_str() == "localhost/ac:1"
+        assert kwargs["memory"] == 4096
+        assert kwargs["cpus"] == 2
+        assert kwargs["env"] == {"FOO": "bar"}
+        assert kwargs["workdir"] == "/workspace"
+        assert kwargs["init"] == "/init"
+        assert kwargs["detached"] is True
+        assert kwargs["volumes"] is None
+        assert kwargs["network"] is None
+        assert kwargs["ports"] is None
+        assert kwargs["patches"] is None
+
+    def test_boot_maps_directory_and_file_binds(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        gateway, sdk = self._gateway(monkeypatch)
+
+        run_async(
+            gateway.boot(
+                "agents-demo",
+                image="localhost/ac:1",
+                mounts=[
+                    ("/home/u/project", "/workspace", False),
+                    ("/home/u/.env", "/workspace/.env", True),
+                ],
+            )
+        )
+
+        ((_name, kwargs),) = sdk.boot_calls
+        volumes = kwargs["volumes"]
+        assert set(volumes) == {"/workspace", "/workspace/.env"}
+        assert volumes["/workspace"]._to_dict()["bind"] == "/home/u/project"
+        assert volumes["/workspace"]._to_dict()["readonly"] is False
+        # A shadow mask is a single-file read-only bind (spike G3).
+        assert volumes["/workspace/.env"]._to_dict()["bind"] == "/home/u/.env"
+        assert volumes["/workspace/.env"]._to_dict()["readonly"] is True
+
+    def test_boot_maps_docker_disk_and_persistent_volume(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        gateway, sdk = self._gateway(monkeypatch)
+
+        run_async(
+            gateway.boot(
+                "agents-demo",
+                image="localhost/ac:1",
+                docker_disk_mib=10240,
+                docker_volume="agents-demo-docker",
+            )
+        )
+
+        ((_name, kwargs),) = sdk.boot_calls
+        volumes = kwargs["volumes"]
+        assert set(volumes) == {DOCKER_DATA_GUEST_PATH}
+        spec = volumes[DOCKER_DATA_GUEST_PATH]._to_dict()
+        assert spec["named"] == "agents-demo-docker"
+        assert spec["named_kind"] == "disk"
+        assert spec["size_mib"] == 10240
+
+    def test_boot_maps_an_owned_docker_disk(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        gateway, sdk = self._gateway(monkeypatch)
+
+        run_async(
+            gateway.boot(
+                "agents-demo",
+                image="localhost/ac:1",
+                docker_disk_mib=10240,
+            )
+        )
+
+        ((_name, kwargs),) = sdk.boot_calls
+        spec = kwargs["volumes"][DOCKER_DATA_GUEST_PATH]._to_dict()
+        assert spec["owned"] == "disk"
+        assert spec["size_mib"] == 10240
+
+    def test_boot_rejects_a_docker_volume_without_a_size(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        gateway, _sdk = self._gateway(monkeypatch)
+
+        with pytest.raises(ConfigurationError, match="needs a docker disk size"):
+            run_async(
+                gateway.boot(
+                    "agents-demo",
+                    image="localhost/ac:1",
+                    docker_volume="agents-demo-docker",
+                )
+            )
+
+    def test_boot_maps_network_profiles(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        gateway, sdk = self._gateway(monkeypatch)
+
+        run_async(
+            gateway.boot(
+                "agents-demo",
+                image="localhost/ac:1",
+                network_mode="public,private",
+            )
+        )
+
+        ((_name, kwargs),) = sdk.boot_calls
+        policy = kwargs["network"]._to_dict()["custom_policy"]
+        destinations = {
+            rule["destination"]
+            for rule in policy["rules"]
+            if rule.get("destination_kind") == "group"
+        }
+        assert {"public", "private"}.issubset(destinations)
+
+    def test_boot_rejects_an_unknown_network_profile(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        gateway, _sdk = self._gateway(monkeypatch)
+
+        with pytest.raises(ConfigurationError, match="Unknown network profile"):
+            run_async(
+                gateway.boot(
+                    "agents-demo",
+                    image="localhost/ac:1",
+                    network_mode="public,bogus",
+                )
+            )
+
+    def test_boot_maps_tcp_and_udp_ports(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        gateway, sdk = self._gateway(monkeypatch)
+
+        run_async(
+            gateway.boot(
+                "agents-demo",
+                image="localhost/ac:1",
+                ports=[
+                    ("127.0.0.1", 7780, 7780, "tcp"),
+                    ("0.0.0.0", 5353, 53, "udp"),
+                ],
+            )
+        )
+
+        ((_name, kwargs),) = sdk.boot_calls
+        bindings = kwargs["ports"]
+        assert bindings[0].host_port == 7780
+        assert bindings[0].guest_port == 7780
+        assert bindings[0].bind == "127.0.0.1"
+        assert bindings[1].protocol.value == "udp"
+
+    def test_boot_rejects_an_unknown_port_protocol(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        gateway, _sdk = self._gateway(monkeypatch)
+
+        with pytest.raises(ConfigurationError, match="Unknown port protocol"):
+            run_async(
+                gateway.boot(
+                    "agents-demo",
+                    image="localhost/ac:1",
+                    ports=[("127.0.0.1", 1, 1, "sctp")],
+                )
+            )
+
+    def test_boot_maps_the_root_disk_kinds(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        gateway, sdk = self._gateway(monkeypatch)
+
+        for kind in ("managed", "flat", "tmpfs"):
+            run_async(
+                gateway.boot(
+                    "agents-demo",
+                    image="localhost/ac:1",
+                    root_disk_kind=kind,
+                    root_disk_size_mib=16384,
+                )
+            )
+
+        root_disks = [kwargs["image"]._root_disk for _name, kwargs in sdk.boot_calls]
+        assert [d.kind.value for d in root_disks] == ["managed", "flat", "tmpfs"]
+        assert all(d.size_mib == 16384 for d in root_disks)
+
+    def test_boot_rejects_an_unknown_root_disk_kind(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        gateway, _sdk = self._gateway(monkeypatch)
+
+        with pytest.raises(ConfigurationError, match="Unknown root disk kind"):
+            run_async(
+                gateway.boot(
+                    "agents-demo",
+                    image="localhost/ac:1",
+                    root_disk_kind="bogus",
+                    root_disk_size_mib=16384,
+                )
+            )
+
+    def test_boot_rejects_a_root_disk_kind_without_a_size(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        gateway, _sdk = self._gateway(monkeypatch)
+
+        with pytest.raises(ConfigurationError, match="needs a size"):
+            run_async(
+                gateway.boot(
+                    "agents-demo",
+                    image="localhost/ac:1",
+                    root_disk_kind="managed",
+                )
+            )
+
+    def test_boot_builds_the_trust_host_cas_patch(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        bundle = tmp_path / "ca-bundle.crt"
+        bundle.write_bytes(b"-----BEGIN CERTIFICATE-----\nhost\n")
+        gateway = make_gateway(monkeypatch, make_fake_sdk())
+        sdk = msb_sdk._sdk()
+
+        async def create_static(name: str, **kwargs: Any) -> None:
+            sdk.boot_calls.append((name, kwargs))
+
+        sdk.Sandbox.__dict__["create"] = create_static
+        monkeypatch.setattr(msb_sdk, "HOST_CA_BUNDLE", str(bundle))
+
+        run_async(
+            gateway.boot("agents-demo", image="localhost/ac:1", trust_host_cas=True)
+        )
+
+        ((_name, kwargs),) = sdk.boot_calls
+        (patch,) = kwargs["patches"]
+        assert patch._to_dict()["path"] == msb_sdk.GUEST_CA_BUNDLE
+        assert patch._to_dict()["replace"] is True
+        assert b"host" in patch._to_dict()["content"]
+
+    def test_boot_fails_loudly_without_a_host_ca_bundle(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        gateway = make_gateway(monkeypatch, make_fake_sdk())
+        monkeypatch.setattr(msb_sdk, "HOST_CA_BUNDLE", "/nonexistent/ca-bundle.crt")
+
+        with pytest.raises(ConfigurationError, match="host CA bundle"):
+            run_async(
+                gateway.boot("agents-demo", image="localhost/ac:1", trust_host_cas=True)
+            )
+
+    def test_boot_maps_the_vsock_routes(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        gateway, sdk = self._gateway(monkeypatch)
+
+        run_async(
+            gateway.boot(
+                "agents-demo",
+                image="localhost/ac:1",
+                vsock={"/run/host/ssh-agent.sock": 22022},
+            )
+        )
+
+        ((_name, kwargs),) = sdk.boot_calls
+        assert kwargs["vsock"] == {"/run/host/ssh-agent.sock": 22022}
+
+    def test_boot_maps_sdk_errors_with_the_run_operation(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        sdk = make_fake_sdk()
+
+        async def failing_create(name: str, **kwargs: Any) -> None:
+            raise FakeError("boot refused")
+
+        sdk.Sandbox.__dict__["create"] = failing_create
+        gateway = make_gateway(monkeypatch, sdk)
+
+        with pytest.raises(MsbCommandError, match="msb run --detach failed"):
+            run_async(gateway.boot("agents-demo", image="localhost/ac:1"))
 
 
 class TestCreateGateway:
