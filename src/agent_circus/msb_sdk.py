@@ -569,6 +569,7 @@ class MsbSdkGateway:
         vsock: Mapping[str, int] | None = None,
     ) -> None:
         """Create and boot a sandbox, detached so it outlives the command.
+
         The arguments carry the already-parsed agent-circus settings;
         the mapping to the SDK shapes follows the host-verified spike
         decisions (G2 detach, G3 file binds, G5 root disk, G6 CA patch,

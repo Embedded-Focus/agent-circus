@@ -2863,8 +2863,8 @@ def _warn_on_trust_host_cas_drift(
     msb applies ``--trust-host-cas`` at sandbox creation only. An SDK
     boot records the setting as a sandbox label, which is read from the
     saved config; the guest bundle ``/.msb/tls/host-cas.pem`` exists
-    exactly when the binary flag was set, so sandbox without the label
-    fall back to probing it. Failures here are non-fatal (probes, never
+    exactly when the binary flag was set, so sandboxes without the
+    label fall back to probing it. Failures here are non-fatal (probes, never
     raises).
 
     :param invoker: Invoker bound to the resolved msb binary.
