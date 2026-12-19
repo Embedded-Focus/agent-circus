@@ -345,8 +345,9 @@ Notes on the unit file:
 - `ExecStart` needs the **absolute path** of the `agent-circus` program
   (`command -v agent-circus`). A user service does not read your shell
   profile, so `PATH` is minimal. agent-circus then finds the `msb`
-  binary in the bundled microsandbox install, through `binary` in your
-  config, or on `PATH`; set `binary` in the config when in doubt.
+  binary through `MSB_PATH`, `binary` in your config, the bundled
+  microsandbox install, or `PATH`; set `binary` in the config when in
+  doubt. `MSB_PATH` and `binary` together must name the same file.
 - `--workspace` points at the workspace whose sandbox URLs you want
   (any directory with an `agent-circus.toml`). The proxy serves **all**
   sandboxes of your user, not only this workspace's one; the workspace

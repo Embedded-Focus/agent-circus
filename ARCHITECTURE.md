@@ -131,11 +131,15 @@ msb is driven only through its CLI. Every msb call goes through
 (`sandbox.py`, `exec_.py`, `images.py`). Builders are unit-tested
 without msb. The CLI module wires them together.
 
-msb binary resolution (`msb.py`) tries three sources in order:
-`[msb] binary`, then the binary bundled in the `microsandbox` wheel,
-then `msb` on `PATH`. A version drift warning applies only to
-non-bundled binaries. The expected version is the installed
-`microsandbox` distribution (no hard-coded fallback).
+msb binary resolution (`msb.py`) tries four sources in order:
+`MSB_PATH` from the environment, then `[msb] binary`, then the binary
+bundled in the `microsandbox` wheel, then `msb` on `PATH`. `MSB_PATH`
+gives the SDK's own resolver its highest precedence, so agent-circus
+reads it first too and both paths run the same binary. `MSB_PATH` and
+`[msb] binary` together must name the same file; a mismatch fails
+resolution with an error that names both paths. A version drift
+warning applies only to non-bundled binaries. The expected version is
+the installed `microsandbox` distribution (no hard-coded fallback).
 
 The image pipeline (see `base_image.py`, `harness.py`,
 `harness_installer.py`, `layers.py`, `composite.py`, `oci/`):

@@ -80,7 +80,10 @@ env_passthrough = ["OPENAI_API_KEY", "ANTHROPIC_API_KEY"]
 # GCX_KEYCHAIN = "off"
 
 [msb]
-# binary = "/usr/local/bin/msb"        # default: the bundled msb binary
+# binary = "/usr/local/bin/msb"        # default: MSB_PATH (which must name
+                                        # the same file if both are set),
+                                        # then the bundled msb binary, then
+                                        # msb on PATH
 
 [image]
 base = "ghcr.io/embedded-focus/agent-circus-base:1"  # the published base

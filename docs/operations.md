@@ -257,7 +257,7 @@ scripts can rely on it.
 | `workspace.worktree` | That the workspace is not a linked Git worktree. A linked worktree fails. |
 | `workspace.worktrees` | That registered Git worktrees exist on the host. Missing ones warn. |
 | `workspace.skill_links` | That skill links resolve in the sandbox. Broken links warn. |
-| `msb.binary` | That an msb binary was found (configured, bundled, or on `PATH`). |
+| `msb.binary` | That an msb binary was found. Sources in order: `MSB_PATH` from the environment, `[msb] binary`, the binary bundled in the `microsandbox` package, or `msb` on `PATH`. `MSB_PATH` and `[msb] binary` together must name the same file. Verbose mode shows which source selected the binary. |
 | `msb.version` | That the msb binary reports a version. Drift from the `microsandbox` package warns. |
 | `msb.storage` | That msb can read its sandbox storage. Known permission problems fail. |
 | `harness.definitions` | That every enabled harness definition loads and every pin is valid. |
