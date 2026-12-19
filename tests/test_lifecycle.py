@@ -10,7 +10,7 @@ from types import SimpleNamespace
 from typing import ClassVar
 
 import pytest
-from fake_gateway import FakeGateway
+from fake_gateway import FakeGateway, sandbox_entry
 from typer.testing import CliRunner
 
 import agent_circus.cli as cli_module
@@ -1507,6 +1507,59 @@ def test_stop_skips_probe_when_init_none(tmp_path, fake_msb):
     assert result.exit_code == 0
     assert ["stop", name] in fake_msb["calls"]
     assert not [c for c in fake_msb["calls"] if c[-2:] == ["cat", "/proc/1/comm"]]
+
+
+def test_stop_sdk_backend_stops_through_the_gateway(tmp_path, fake_msb, monkeypatch):
+    """Without s6 as PID 1, the sdk stop is one graceful gateway call."""
+    monkeypatch.setenv("AGENT_CIRCUS_MSB_BACKEND", "sdk")
+    gateway = FakeGateway()
+    monkeypatch.setattr(cli_module, "create_gateway", lambda b: gateway)
+    existing_workspace_project(fake_msb, tmp_path, status="Running")
+    name = sandbox_name_for_workspace(tmp_path)
+
+    result = runner.invoke(app, ["stop", "--workspace", str(tmp_path)])
+
+    assert result.exit_code == 0
+    assert f"✓ Stopped project {name.removeprefix('agents-')}" in result.output
+    assert gateway.stop_calls == [(name, False, None)]
+    assert not [c for c in fake_msb["calls"] if c[0] == "stop"]
+    # The PID 1 probe keeps its exec call (exec moves with Phase 4).
+    assert any(c[-2:] == ["cat", "/proc/1/comm"] for c in fake_msb["calls"])
+
+
+def test_stop_sdk_backend_forces_when_s6_shutdown_times_out(
+    tmp_path, fake_msb, monkeypatch
+):
+    """The s6 workaround polls the gateway's list, then forces the stop."""
+    monkeypatch.setenv("AGENT_CIRCUS_MSB_BACKEND", "sdk")
+    gateway = FakeGateway()
+    monkeypatch.setattr(cli_module, "create_gateway", lambda b: gateway)
+    name = sandbox_name_for_workspace(tmp_path)
+    config_dir = tmp_path / ".agent-circus"
+    config_dir.mkdir()
+    (config_dir / "config.toml").write_bytes(
+        b"[msb.sandbox]\nstop_timeout = 2\ndocker_stop_timeout = 1\n"
+    )
+    fake_msb["pid1"] = "s6-svscan\n"
+    gateway.sandboxes = [sandbox_entry(name, "Running")]
+    fake_msb["list_output"] = json.dumps([{"name": name, "status": "Running"}])
+    clock = {"now": 0.0}
+
+    def fake_monotonic():
+        clock["now"] += 1.0
+        return clock["now"]
+
+    monkeypatch.setattr(cli_module, "_monotonic", fake_monotonic)
+
+    result = runner.invoke(app, ["stop", "--workspace", str(tmp_path)])
+
+    assert result.exit_code == 0
+    assert "did not stop within" in result.output
+    # The guest init shutdown ran (exec, Phase 4), and the gateway
+    # forced the stop; no binary stop call.
+    assert any(c[-3:] == ["sh", "-c", "kill -TERM 1"] for c in fake_msb["calls"])
+    assert (name, True, None) in gateway.stop_calls
+    assert not [c for c in fake_msb["calls"] if c[0] == "stop"]
 
 
 def project_inspect(tmp_path: Path, **config: object) -> str:

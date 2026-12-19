@@ -14,7 +14,7 @@ import tempfile
 import time
 import urllib.parse
 import webbrowser
-from collections.abc import Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath
@@ -4691,6 +4691,80 @@ def _stop_sandbox(invoker: MsbInvoker, config: AgentCircusConfig, name: str) -> 
     :param name: Sandbox name.
     :raises MsbCommandError: If the plain or forced ``msb stop`` fails.
     """
+    if sdk_backend_selected():
+        run_async(_stop_sandbox_sdk(invoker, config, name))
+        return
+    _stop_sandbox_steps(invoker, config, name, _list_sandboxes_for_stop(invoker))
+
+
+def _list_sandboxes_for_stop(invoker: MsbInvoker) -> list[SandboxInfo]:
+    """List the sandboxes for the stop poll; failures read as empty.
+
+    :param invoker: Invoker bound to the resolved msb binary.
+    :returns: The listed sandboxes, or an empty list when the call
+        failed (logged at debug level, like before).
+    """
+    try:
+        return _list_sandboxes(invoker, running_only=False)
+    except (MsbCommandError, ConfigurationError) as e:
+        logger.debug("Sandbox list during stop failed: %s", e)
+        return []
+
+
+async def _stop_sandbox_sdk(
+    invoker: MsbInvoker, config: AgentCircusConfig, name: str
+) -> None:
+    """Stop the sandbox through the SDK gateway.
+
+    Same rules as the cli flow. The stop calls and the stopped check
+    go through the gateway directly; the guest-side s6 workaround
+    keeps its exec calls on the binary invoker (exec moves with Phase
+    4) and runs them through worker threads inside this command's one
+    event loop.
+
+    :param invoker: Invoker bound to the resolved msb binary.
+    :param config: Resolved agent-circus configuration.
+    :param name: Sandbox name.
+    :raises MsbCommandError: If a stop call fails.
+    """
+    gateway = create_gateway(config.binary)
+
+    async def listed() -> list[SandboxInfo]:
+        try:
+            return await gateway.list_sandboxes(running_only=False)
+        except (MsbCommandError, ConfigurationError) as e:
+            logger.debug("Sandbox list during stop of %s failed: %s", name, e)
+            return []
+
+    await _run_stop_steps(
+        invoker,
+        config,
+        name,
+        listed,
+        lambda: gateway.stop(name),
+        lambda: gateway.stop(name, force=True),
+    )
+
+
+def _stop_sandbox_steps(
+    invoker: MsbInvoker,
+    config: AgentCircusConfig,
+    name: str,
+    listed: list[SandboxInfo],
+) -> None:
+    """Run the stop steps of the cli backend with a pre-read listing.
+
+    :param invoker: Invoker bound to the resolved msb binary.
+    :param config: Resolved agent-circus configuration.
+    :param name: Sandbox name.
+    :param listed: The sandboxes from one ``msb list`` call.
+    :raises MsbCommandError: If the plain or forced ``msb stop`` fails.
+    """
+
+    def read_status(entries: list[SandboxInfo]) -> str | None:
+        entry = next((s for s in entries if s.name == name), None)
+        return (entry.status or "").lower() if entry is not None else None
+
     if config.sandbox.init == INIT_NONE:
         invoker.run(build_stop_args(name))
         return
@@ -4721,15 +4795,11 @@ def _stop_sandbox(invoker: MsbInvoker, config: AgentCircusConfig, name: str) -> 
         logger.debug("Init shutdown exec in %s failed: %s", name, e)
     deadline = _monotonic() + config.sandbox.stop_timeout
     while _monotonic() < deadline:
-        try:
-            sandboxes = _list_sandboxes(invoker, running_only=False)
-        except (MsbCommandError, ConfigurationError) as e:
-            logger.debug("Sandbox list during stop of %s failed: %s", name, e)
-            sandboxes = []
-        entry = next((s for s in sandboxes if s.name == name), None)
-        if entry is None or (entry.status or "").lower() == "stopped":
+        status = read_status(listed)
+        if status is None or status == "stopped":
             return
         time.sleep(STOP_POLL_INTERVAL)
+        listed = _list_sandboxes_for_stop(invoker)
     logger.warning(
         "Sandbox %s did not stop within %s s; forcing the stop "
         "(unsynced writes may be lost)",
@@ -4737,6 +4807,83 @@ def _stop_sandbox(invoker: MsbInvoker, config: AgentCircusConfig, name: str) -> 
         config.sandbox.stop_timeout,
     )
     invoker.run(build_stop_args(name, force=True))
+
+
+async def _run_stop_steps(
+    invoker: MsbInvoker,
+    config: AgentCircusConfig,
+    name: str,
+    listed: Callable[[], Awaitable[list[SandboxInfo]]],
+    plain_stop: Callable[[], Awaitable[None]],
+    force_stop: Callable[[], Awaitable[None]],
+) -> None:
+    """Run the shared s6 stop steps with async reads.
+
+    The sdk and cli backends share the flow: no s6 init means a plain
+    stop; an s6 init whose PID 1 probe fails or is not s6 gets a plain
+    stop too; otherwise the daemons stop first, the guest init shuts
+    the sandbox down, and a poll waits for the stopped status before a
+    forced stop at the deadline. The exec calls keep the binary
+    invoker (exec moves with Phase 4) and run through worker threads.
+
+    :param invoker: Invoker bound to the resolved msb binary.
+    :param config: Resolved agent-circus configuration.
+    :param name: Sandbox name.
+    :param listed: Async read of all sandboxes.
+    :param plain_stop: Async graceful stop.
+    :param force_stop: Async forced stop.
+    :raises MsbCommandError: If a stop call fails.
+    """
+    from .exec_ import S6_PID1_COMM, build_init_shutdown_args, build_pid1_probe_args
+
+    if config.sandbox.init == INIT_NONE:
+        await plain_stop()
+        return
+    try:
+        result = await asyncio.to_thread(
+            invoker.run, build_pid1_probe_args(name), check=False
+        )
+    except MsbCommandError:
+        result = None
+    if (
+        result is None
+        or result.returncode != 0
+        or ((result.stdout or "").strip() != S6_PID1_COMM)
+    ):
+        await plain_stop()
+        return
+    logger.info("Shutting down the services in %s...", name)
+    if config.daemons:
+        logger.info("Stopping the daemons in %s...", name)
+        try:
+            await asyncio.to_thread(
+                invoker.run,
+                build_exec_args(name, ["sh", "-c", build_stop_all_script()], tty=None),
+                check=False,
+            )
+        except MsbCommandError as e:
+            logger.debug("Stopping the daemons in %s failed: %s", name, e)
+    try:
+        await asyncio.to_thread(
+            invoker.run, build_init_shutdown_args(name), check=False
+        )
+    except MsbCommandError as e:
+        logger.debug("Init shutdown exec in %s failed: %s", name, e)
+    deadline = _monotonic() + config.sandbox.stop_timeout
+    while _monotonic() < deadline:
+        entries = await listed()
+        entry = next((s for s in entries if s.name == name), None)
+        status = (entry.status or "").lower() if entry is not None else None
+        if status is None or status == "stopped":
+            return
+        await asyncio.sleep(STOP_POLL_INTERVAL)
+    logger.warning(
+        "Sandbox %s did not stop within %s s; forcing the stop "
+        "(unsynced writes may be lost)",
+        name,
+        config.sandbox.stop_timeout,
+    )
+    await force_stop()
 
 
 @app.command()
