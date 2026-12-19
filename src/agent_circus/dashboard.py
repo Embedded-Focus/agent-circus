@@ -18,7 +18,7 @@ import re
 import shlex
 import time
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any, Literal, Protocol
 
 from .config import (
@@ -36,6 +36,7 @@ from .sandbox import (
     DOCKER_DATA_GUEST_PATH,
     SandboxInfo,
     SandboxMetrics,
+    _load_inspect_config,
     build_inspect_args,
     build_list_args,
     build_metrics_args,
@@ -69,7 +70,9 @@ class DashboardBackend(Protocol):
 
     async def saved_config(self, name: str) -> str: ...
 
-    async def metrics(self) -> dict[str, SandboxMetrics]: ...
+    async def metrics(
+        self, *, timeout: float | None = None
+    ) -> dict[str, SandboxMetrics]: ...
 
 
 class InvokerDashboardBackend:
@@ -125,9 +128,16 @@ class InvokerDashboardBackend:
             )
         return result.stdout
 
-    async def metrics(self) -> dict[str, SandboxMetrics]:
+    async def metrics(
+        self, *, timeout: float | None = None
+    ) -> dict[str, SandboxMetrics]:
         """Run one bulk ``msb metrics`` command and parse the records.
 
+        The adapter passes *timeout* to the subprocess, so the command
+        cannot hang the refresh round.
+
+        :param timeout: Seconds to wait for the command; ``None`` waits
+            without a limit.
         :returns: Valid samples by sandbox name.
         :raises MsbCommandError: If the command fails or times out.
         :raises ConfigurationError: If the output is not a usable
@@ -137,7 +147,7 @@ class InvokerDashboardBackend:
             self._invoker.run,
             build_metrics_args(),
             check=False,
-            timeout=METRICS_TIMEOUT_S,
+            timeout=timeout if timeout is not None else METRICS_TIMEOUT_S,
         )
         if result.returncode != 0:
             raise MsbCommandError(
@@ -301,20 +311,26 @@ class InspectFacts:
     :ivar workspace: Host path of the workspace bind mount, or ``None``.
     :ivar binds: All ``(host path, guest path)`` bind mounts, the input
         of the shared project classifier.
+    :ivar cpus: Allocated CPU count from ``spec.resources.cpus``, or
+        ``None`` when the config does not report one. The bulk metrics
+        report carries no CPU count (G11), so the dashboard merges it
+        from here.
     """
 
     ports: tuple[tuple[str, int, int, str], ...]
     workspace: str | None
     binds: tuple[tuple[str, str], ...] = ()
+    cpus: int | None = None
 
 
 def inspect_facts(output: str) -> InspectFacts:
-    """Extract ports and the workspace host path from msb inspect JSON.
+    """Extract ports, the workspace host path, and the CPU count.
 
     The workspace is the host path of the bind mount whose guest path is
     the canonical guest project root (``/workspace``).
 
-    :param output: Raw stdout of ``msb inspect --format json``.
+    :param output: Raw stdout of ``msb inspect --format json`` (the SDK
+        backend serves the saved config document instead).
     :returns: The extracted facts.
     :raises ConfigurationError: If the output cannot be parsed.
     """
@@ -324,7 +340,35 @@ def inspect_facts(output: str) -> InspectFacts:
     # source is the recorded workspace of the sandbox.
     sources = project_root_mount_sources(binds)
     workspace = sources[0] if sources else None
-    return InspectFacts(ports=tuple(ports), workspace=workspace, binds=tuple(binds))
+    return InspectFacts(
+        ports=tuple(ports),
+        workspace=workspace,
+        binds=tuple(binds),
+        cpus=_inspect_cpus(output),
+    )
+
+
+def _inspect_cpus(output: str) -> int | None:
+    """Return the allocated CPU count from the saved config.
+
+    :param output: Raw stdout of ``msb inspect --format json``, or the
+        SDK gateway's saved-config document.
+    :returns: ``spec.resources.cpus`` as a positive integer, or ``None``
+        when the config omits it or the shape is unexpected.
+    """
+    try:
+        config = _load_inspect_config(output)
+        resources = config.get("resources")
+    except ConfigurationError:
+        # The CPU count is optional enrichment; the other readers
+        # report the unusable document.
+        return None
+    if not isinstance(resources, dict):
+        return None
+    cpus = resources.get("cpus")
+    if isinstance(cpus, bool) or not isinstance(cpus, int) or cpus <= 0:
+        return None
+    return cpus
 
 
 def build_daemon_views(
@@ -696,6 +740,9 @@ class DashboardCollector:
     async def _collect_metrics(self) -> dict[str, SandboxMetrics]:
         """Fetch one bulk metrics sample for all sandboxes.
 
+        The fetch runs under :data:`METRICS_TIMEOUT_S`, so a sandbox
+        that does not answer cannot hang the refresh round.
+
         :returns: Valid samples by sandbox name; empty when the fetch
             fails or the report is not a usable document. Sets
             :attr:`_metrics_error` to a short safe message on failure
@@ -703,7 +750,7 @@ class DashboardCollector:
         """
         self._metrics_error = None
         try:
-            return await self._backend.metrics()
+            return await self._backend.metrics(timeout=METRICS_TIMEOUT_S)
         except (MsbCommandError, OSError, TimeoutError) as e:
             self._metrics_error = "msb metrics failed"
             logger.debug("msb metrics command failed: %s", e)
@@ -762,6 +809,13 @@ class DashboardCollector:
 
         routers = await asyncio.gather(*(router_for(info) for info in infos))
         metrics = await self._collect_metrics()
+        # The bulk metrics report carries no CPU count (gap G11), so the
+        # saved config's spec.resources.cpus fills it. A sample the
+        # config cannot enrich keeps the CPU column empty, like before.
+        for name, sample in metrics.items():
+            facts = facts_by_name.get(name)
+            if sample.cpu_count is None and facts is not None and facts.cpus:
+                metrics[name] = replace(sample, cpu_count=facts.cpus)
         # Only a usable document can prove that a record is missing; a
         # failed command already shows the metrics banner instead.
         metrics_usable = self._metrics_error is None

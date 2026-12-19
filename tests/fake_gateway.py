@@ -8,6 +8,7 @@ results and read the recorded calls.
 
 from __future__ import annotations
 
+import asyncio
 import json
 from typing import TYPE_CHECKING, Any
 
@@ -22,6 +23,7 @@ def saved_config_spec(
     *,
     workspace: str | None = "/home/user/project",
     ports: list[tuple[str, int, int, str]] | None = None,
+    cpus: int | None = 2,
 ) -> dict[str, Any]:
     """Return a saved-config spec shaped like the host output (G1).
 
@@ -29,6 +31,8 @@ def saved_config_spec(
         canonical guest root; ``None`` for no such mount.
     :param ports: Published ports as ``(host, host_port, guest_port,
         protocol)`` tuples; the default publishes one port.
+    :param cpus: Value of ``spec.resources.cpus``; ``None`` omits the
+        key, which happens for configs the runtime fills differently.
     """
     if ports is None:
         ports = [("127.0.0.1", 7777, 7777, "tcp")]
@@ -46,6 +50,12 @@ def saved_config_spec(
                 "type": "Bind",
             }
         )
+    resources: dict[str, Any] = {
+        "max_memory_mib": 2048,
+        "memory_mib": 2048,
+    }
+    if cpus is not None:
+        resources = {"cpus": cpus, "max_cpus": cpus, **resources}
     return {
         "image": {
             "Oci": {
@@ -66,6 +76,7 @@ def saved_config_spec(
                 for host, host_port, guest_port, protocol in ports
             ],
         },
+        "resources": resources,
     }
 
 
@@ -85,6 +96,10 @@ class FakeGateway:
         self.saved_config_errors: dict[str, Exception] = {}
         self.metrics_result: dict[str, SandboxMetrics] = {}
         self.metrics_error: Exception | None = None
+        #: When True, metrics() never returns (for timeout tests).
+        self.metrics_hang: bool = False
+        #: The timeout argument the last metrics() call received.
+        self.metrics_timeout_seen: float | None = None
         self.volumes: list[VolumeInfo] = []
         self.images: list[ImageEntry] = []
         self.start_calls: list[str] = []
@@ -112,9 +127,20 @@ class FakeGateway:
     async def metrics(
         self, *, timeout: float | None = None
     ) -> dict[str, SandboxMetrics]:
-        """Return the configured samples, or raise the configured error."""
+        """Return the configured samples, or raise the configured error.
+
+        With ``hang=True`` the call sleeps past any timeout, which lets
+        a test verify that the caller applies its timeout.
+        """
         if self.metrics_error is not None:
             raise self.metrics_error
+        self.metrics_timeout_seen = timeout
+        if self.metrics_hang:
+            # The real gateway bounds the bulk fetch with wait_for;
+            # mirror that, so a caller that passes no timeout waits
+            # forever and a caller that passes one is interrupted.
+            await asyncio.wait_for(asyncio.Event().wait(), timeout)
+            raise AssertionError("unreachable: the hanging wait never ends")
         return dict(self.metrics_result)
 
     async def start(self, name: str) -> None:

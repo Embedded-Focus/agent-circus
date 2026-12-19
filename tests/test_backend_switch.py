@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import time
 from pathlib import Path
 from typing import Any
 
@@ -22,6 +23,7 @@ from agent_circus.cli import app
 from agent_circus.config import sandbox_name_for_workspace
 from agent_circus.images import ImageEntry
 from agent_circus.msb_sdk import MsbSdkGateway
+from agent_circus.sandbox import SandboxMetrics
 
 runner = CliRunner()
 
@@ -245,3 +247,151 @@ def test_router_resolver_reads_through_the_gateway() -> None:
     lookup = asyncio.run(resolver.resolve("agents-demo"))
     assert lookup.status == "ok"
     assert lookup.address == ("127.0.0.1", 7780)
+
+
+def test_dashboard_metrics_timeout_on_the_sdk_backend() -> None:
+    """A gateway whose metrics never returns hits the collector timeout."""
+    from agent_circus.dashboard import METRICS_TIMEOUT_S, DashboardCollector
+
+    gateway = FakeGateway()
+    gateway.sandboxes = [sandbox_entry("agents-demo")]
+    gateway.saved_config_results["agents-demo"] = saved_config_spec()
+    gateway.metrics_result = {}
+    gateway.metrics_hang = True
+
+    class FakeInvoker:
+        def __init__(self, binary: Path) -> None:
+            pass
+
+        def run(self, args: list[str], **kwargs: Any) -> Any:
+            raise AssertionError("the invoker must not run list/inspect/metrics")
+
+    async def no_router(forward: object) -> None:
+        return None
+
+    collector = DashboardCollector(
+        FakeInvoker(Path("/fake")),
+        8080,
+        clock=lambda: 1000.0,
+        router_fetch=no_router,
+        backend=gateway,
+    )
+
+    async def collect() -> Any:
+        return await collector._collect_metrics()
+
+    started = time.monotonic()
+    metrics = asyncio.run(collect())
+    elapsed = time.monotonic() - started
+
+    assert metrics == {}
+    assert gateway.metrics_timeout_seen == pytest.approx(METRICS_TIMEOUT_S)
+    assert collector._metrics_error == "msb metrics failed"
+    # The timeout bounded the wait: elapsed stays near the 10 s limit
+    # (the wait itself is exact; the bound only guards against a hang).
+    assert elapsed < 2 * METRICS_TIMEOUT_S
+
+
+def test_dashboard_fills_cpu_count_from_the_saved_config() -> None:
+    """spec.resources.cpus fills the CPU column the bulk report leaves empty."""
+    from agent_circus.dashboard import DashboardCollector
+
+    gateway = FakeGateway()
+    gateway.sandboxes = [sandbox_entry("agents-demo")]
+    gateway.saved_config_results["agents-demo"] = saved_config_spec(
+        workspace="/home/user/project",
+        ports=[("0.0.0.0", 7780, 7780, "tcp")],
+        cpus=2,
+    )
+    gateway.metrics_result = {
+        "agents-demo": SandboxMetrics(
+            name="agents-demo",
+            state="running",
+            cpu_percent=80.0,
+            cpu_count=None,
+            memory_used_bytes=1000,
+            memory_limit_bytes=2000,
+        )
+    }
+
+    class FakeInvoker:
+        def __init__(self, binary: Path) -> None:
+            pass
+
+        def run(self, args: list[str], **kwargs: Any) -> Any:
+            raise AssertionError("the invoker must not run list/inspect/metrics")
+
+    async def no_router(forward: object) -> None:
+        return None
+
+    collector = DashboardCollector(
+        FakeInvoker(Path("/fake")),
+        8080,
+        clock=lambda: 1000.0,
+        router_fetch=no_router,
+        backend=gateway,
+    )
+
+    async def collect() -> Any:
+        views, _generated_at, refresh_error, metrics_error = await collector.sandboxes()
+        return views, refresh_error, metrics_error
+
+    views, refresh_error, metrics_error = asyncio.run(collect())
+
+    assert refresh_error is None
+    assert metrics_error is None
+    assert len(views) == 1
+    resources = views[0]["resources"]
+    assert resources is not None
+    assert resources["cpu_count"] == 2
+    assert resources["cpu_percent"] == pytest.approx(80.0)
+
+
+def test_dashboard_keeps_the_sample_when_the_config_has_no_cpus() -> None:
+    """Without spec.resources.cpus the sample stays, and the column stays empty."""
+    from agent_circus.dashboard import DashboardCollector
+
+    gateway = FakeGateway()
+    gateway.sandboxes = [sandbox_entry("agents-demo")]
+    gateway.saved_config_results["agents-demo"] = saved_config_spec(
+        workspace="/home/user/project",
+        ports=[("0.0.0.0", 7780, 7780, "tcp")],
+        cpus=None,
+    )
+    gateway.metrics_result = {
+        "agents-demo": SandboxMetrics(
+            name="agents-demo",
+            state="running",
+            cpu_percent=80.0,
+            cpu_count=None,
+        )
+    }
+
+    class FakeInvoker:
+        def __init__(self, binary: Path) -> None:
+            pass
+
+        def run(self, args: list[str], **kwargs: Any) -> Any:
+            raise AssertionError("the invoker must not run list/inspect/metrics")
+
+    async def no_router(forward: object) -> None:
+        return None
+
+    collector = DashboardCollector(
+        FakeInvoker(Path("/fake")),
+        8080,
+        clock=lambda: 1000.0,
+        router_fetch=no_router,
+        backend=gateway,
+    )
+
+    async def collect() -> Any:
+        views, _generated_at, refresh_error, metrics_error = await collector.sandboxes()
+        return views, refresh_error, metrics_error
+
+    views, refresh_error, metrics_error = asyncio.run(collect())
+
+    assert refresh_error is None
+    assert metrics_error is None
+    assert views[0]["resources"]["cpu_count"] is None
+    assert views[0]["resources"]["cpu_percent"] == pytest.approx(80.0)
