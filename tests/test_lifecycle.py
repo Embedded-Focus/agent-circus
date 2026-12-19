@@ -1596,6 +1596,13 @@ def test_stop_shuts_down_s6_sandbox_via_init(tmp_path, fake_msb):
     assert f"✓ Stopped project {name.removeprefix('agents-')}" in result.output
     assert [c for c in fake_msb["calls"] if c[-3:] == ["sh", "-c", "kill -TERM 1"]]
     assert not [c for c in fake_msb["calls"] if c[0] == "stop"]
+    # The PID 1 probe runs before any poll list: no extra msb list
+    # between the target resolution and the probe.
+    probe_index = next(
+        i for i, c in enumerate(fake_msb["calls"]) if c[-2:] == ["cat", "/proc/1/comm"]
+    )
+    lists_before_probe = [c for c in fake_msb["calls"][:probe_index] if c[0] == "list"]
+    assert len(lists_before_probe) == 1  # only the target resolution's list
 
 
 def test_stop_forces_when_s6_shutdown_times_out(tmp_path, fake_msb, monkeypatch):
