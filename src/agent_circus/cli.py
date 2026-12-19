@@ -4508,7 +4508,10 @@ def _ensure_sandbox_running(
         _warn_on_occupied_router_port(invoker, name)
         _ensure_shadow_masks(invoker, config, name, workspace, running=False)
         try:
-            invoker.run(build_start_args(name))
+            if sdk_backend_selected():
+                run_async(create_gateway(config.binary).start(name))
+            else:
+                invoker.run(build_start_args(name))
         except MsbCommandError as e:
             _exit_on_boot_error(e)
         if harnesses.is_selected("pi"):

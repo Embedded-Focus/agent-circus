@@ -667,6 +667,24 @@ def test_up_starts_stopped_sandbox(tmp_path, fake_msb):
     assert not [c for c in fake_msb["calls"] if c[0] == "run"]
 
 
+def test_up_sdk_backend_starts_stopped_sandbox_through_the_gateway(
+    tmp_path, fake_msb, monkeypatch
+):
+    """An existing stopped sandbox starts through the gateway, like start."""
+    monkeypatch.setenv("AGENT_CIRCUS_MSB_BACKEND", "sdk")
+    gateway = FakeGateway()
+    monkeypatch.setattr(cli_module, "create_gateway", lambda b: gateway)
+    name = sandbox_name_for_workspace(tmp_path)
+    fake_msb["list_output"] = json.dumps([{"name": name, "status": "Stopped"}])
+
+    result = runner.invoke(app, ["up", "--workspace", str(tmp_path)])
+
+    assert result.exit_code == 0
+    assert gateway.start_calls == [name]
+    assert gateway.boot_calls == []
+    assert not [c for c in fake_msb["calls"] if c[0] in ("run", "start")]
+
+
 def test_up_passes_trust_host_cas_when_configured(tmp_path, fake_msb):
     config_dir = tmp_path / ".agent-circus"
     config_dir.mkdir()
