@@ -46,6 +46,31 @@ BACKEND_ENV_VAR = "AGENT_CIRCUS_MSB_BACKEND"
 T = TypeVar("T")
 
 
+def _image_reference(image: Any) -> str | None:
+    """Return the OCI reference that a saved-config image value names.
+
+    The saved config reports the image differently per context kind:
+    remote sandboxes carry a plain reference string, local sandboxes a
+    tagged mapping such as ``{"Oci": {"reference": ..., "root_disk":
+    ...}}`` for an OCI image (host-verified shape, see
+    ``tasks/msb-sdk-spike/RESULTS.md``, gap G1). Bind and disk sources
+    carry their own tagged mappings, which name no OCI reference.
+
+    :param image: Value of ``config()["spec"]["image"]``.
+    :returns: The OCI reference, or ``None`` when the shape carries
+        none.
+    """
+    if isinstance(image, str) and image:
+        return image
+    if isinstance(image, dict):
+        oci = image.get("Oci")
+        if isinstance(oci, dict):
+            reference = oci.get("reference")
+            if isinstance(reference, str) and reference:
+                return reference
+    return None
+
+
 def _sdk() -> Any:
     """Return the SDK module.
 
@@ -155,18 +180,23 @@ class MsbSdkGateway:
     async def list_sandboxes(self, *, running_only: bool = False) -> list[SandboxInfo]:
         """List sandboxes, following the ``SandboxPage`` cursor.
 
-        Each entry carries the sandbox's image from the saved config
-        (``config()["spec"]["image"]``) in :attr:`SandboxInfo.raw`, so
+        Each entry carries the sandbox's image reference from the saved
+        config (``config()["spec"]["image"]``) in
+        :attr:`SandboxInfo.raw`, so
         :func:`agent_circus.sandbox.sandbox_image` works for both
-        backends. The SDK reports that image as an OCI reference
-        string, as a local source mapping (a bind or disk source), or
-        as ``None`` when it cannot report one. The gateway stores the
-        value as-is; ``sandbox_image()`` returns the string form and
-        ``None`` for the other shapes, which reads as "unknown".
+        backends. The local runtime reports that image as a tagged
+        mapping (``{"Oci": {"reference": ..., "root_disk": ...}}`` for
+        an OCI image, ``{"Bind": ...}`` or ``{"Disk": ...}`` for a
+        local source); remote sandboxes carry a plain reference
+        string. :func:`_image_reference` turns the OCI shapes into the
+        reference and returns ``None`` for every other shape, which
+        ``sandbox_image()`` reads as "unknown".
 
-        A sandbox that is removed between ``Sandbox.list()`` and its
-        ``info()`` or ``config()`` call is skipped instead of failing
-        the whole listing.
+        The ``config()`` call runs after the ``running_only`` filter,
+        so entries the filter drops cost no extra call. A sandbox that
+        is removed between ``Sandbox.list()`` and its ``info()`` or
+        ``config()`` call is skipped instead of failing the whole
+        listing.
 
         :param running_only: Keep only sandboxes whose status is
             ``running``.
@@ -180,13 +210,15 @@ class MsbSdkGateway:
                 for handle in page.sandboxes:
                     try:
                         info = await handle.info()
-                        image = (await handle.config())["spec"]["image"]
+                        status_value: str = info["status"].value
+                        if running_only and status_value != "running":
+                            continue
+                        image = _image_reference(
+                            (await handle.config())["spec"]["image"]
+                        )
                     except SandboxNotFoundError:
                         # The sandbox was removed after Sandbox.list()
                         # saw it; list the rest, not the stale entry.
-                        continue
-                    status_value: str = info["status"].value
-                    if running_only and status_value != "running":
                         continue
                     created = info.get("created_at")
                     updated = info.get("updated_at")

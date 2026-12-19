@@ -311,28 +311,64 @@ class TestListSandboxes:
             )
         ]
 
-    def test_list_entry_image_reaches_sandbox_image(
+    def test_list_entry_image_maps_the_oci_mapping(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
+        # The shape the local runtime reports (RESULTS.md, gap G1).
+        handle = FakeSandboxHandle(
+            sandbox_info("a", "running"),
+            config={
+                "spec": {
+                    "image": {
+                        "Oci": {
+                            "reference": ("ghcr.io/embedded-focus/agent-circus-base:1"),
+                            "root_disk": {"kind": "managed", "size_mib": 4096},
+                        }
+                    }
+                }
+            },
+        )
+        sdk = make_fake_sdk(pages=[FakePage([handle])])
+        gateway = make_gateway(monkeypatch, sdk)
+
+        entries = run_async(gateway.list_sandboxes())
+
+        assert entries[0].raw["image"] == ("ghcr.io/embedded-focus/agent-circus-base:1")
+        assert sandbox_image(entries[0]) == (
+            "ghcr.io/embedded-focus/agent-circus-base:1"
+        )
+
+    def test_list_entry_image_keeps_a_plain_reference_string(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # Remote sandboxes report the image as a plain string.
         handle = FakeSandboxHandle(
             sandbox_info("a", "running"),
             config={"spec": {"image": "ghcr.io/example/base:1"}},
         )
-        local_source = FakeSandboxHandle(
-            sandbox_info("b", "running"),
-            config={"spec": {"image": {"kind": "Bind", "path": "/srv/rootfs"}}},
-        )
-        sdk = make_fake_sdk(pages=[FakePage([handle, local_source])])
+        sdk = make_fake_sdk(pages=[FakePage([handle])])
         gateway = make_gateway(monkeypatch, sdk)
 
         entries = run_async(gateway.list_sandboxes())
 
         assert sandbox_image(entries[0]) == "ghcr.io/example/base:1"
-        # A local source mapping has no single reference string; the
-        # parser reports "unknown", like the binary backend does.
-        assert entries[0].raw["image"] == "ghcr.io/example/base:1"
-        assert isinstance(entries[1].raw["image"], dict)
-        assert sandbox_image(entries[1]) is None
+
+    def test_list_entry_image_returns_none_for_a_non_oci_mapping(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # A bind source names no OCI reference; the parser reads the
+        # entry as "unknown", like the binary backend does.
+        handle = FakeSandboxHandle(
+            sandbox_info("a", "running"),
+            config={"spec": {"image": {"Bind": {"path": "/srv/rootfs"}}}},
+        )
+        sdk = make_fake_sdk(pages=[FakePage([handle])])
+        gateway = make_gateway(monkeypatch, sdk)
+
+        entries = run_async(gateway.list_sandboxes())
+
+        assert entries[0].raw["image"] is None
+        assert sandbox_image(entries[0]) is None
 
     def test_list_skips_a_sandbox_removed_during_listing(
         self, monkeypatch: pytest.MonkeyPatch
@@ -370,18 +406,18 @@ class TestListSandboxes:
     def test_list_running_only_drops_stopped_entries(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        page = FakePage(
-            [
-                FakeSandboxHandle(sandbox_info("a", "running")),
-                FakeSandboxHandle(sandbox_info("b", "stopped")),
-            ]
-        )
+        running = FakeSandboxHandle(sandbox_info("a", "running"))
+        stopped = FakeSandboxHandle(sandbox_info("b", "stopped"))
+        page = FakePage([running, stopped])
         sdk = make_fake_sdk(pages=[page])
         gateway = make_gateway(monkeypatch, sdk)
 
         entries = run_async(gateway.list_sandboxes(running_only=True))
 
         assert [e.name for e in entries] == ["a"]
+        # The filter runs before config(), so the dropped entry costs
+        # no extra call.
+        assert ("config", ()) not in stopped.calls
 
     def test_list_maps_sdk_errors_to_msb_command_error(
         self, monkeypatch: pytest.MonkeyPatch
