@@ -87,10 +87,11 @@ def _sdk() -> Any:
 #: replaces (host-verified in spike G6b).
 GUEST_CA_BUNDLE = "/etc/ssl/certs/ca-certificates.crt"
 
-#: Host path of the bundle the ``trust_host_cas`` patch ships into the
-#: guest. The guest base image points its CA environment variables at
-#: the same guest path.
-HOST_CA_BUNDLE = "/etc/ssl/certs/ca-certificates.crt"
+#: Sandbox label that records the ``trust_host_cas`` boot setting. msb
+#: applies the setting at creation only and does not report it back, so
+#: the drift check reads this label from the saved config instead of
+#: probing the guest bundle (which only the binary flag creates).
+TRUST_HOST_CAS_LABEL = "agent-circus.trust-host-cas"
 
 
 def _volumes_from_specs(
@@ -215,21 +216,61 @@ def _image_source(
     return _sdk().Image.oci(reference, root_disk=root_disk_factory(root_disk_size_mib))
 
 
-def _trust_host_cas_patches() -> list[Any]:
+#: Candidate host CA bundle paths, tried in order after SSL_CERT_FILE.
+#: The Debian path is the one the guest base image points its CA
+#: environment variables at; the others cover the common distros.
+CA_BUNDLE_CANDIDATES: tuple[str, ...] = (
+    "/etc/ssl/certs/ca-certificates.crt",  # Debian/Ubuntu
+    "/etc/pki/tls/certs/ca-bundle.crt",  # Fedora/RHEL
+    "/etc/ssl/ca-bundle.pem",  # openSUSE
+)
+
+
+def _host_ca_bundle(environ: Mapping[str, str] | None = None) -> Path:
+    """Return the host CA bundle to ship into the guest.
+
+    ``SSL_CERT_FILE`` wins when it is set, then the known distro paths
+    in :data:`CA_BUNDLE_CANDIDATES` order. A candidate counts only when
+    it can be read, so a stale variable or a missing file falls through
+    to the next candidate.
+
+    :param environ: Mapping to read ``SSL_CERT_FILE`` from; defaults to
+        :data:`os.environ`.
+    :returns: Path of the first readable candidate.
+    :raises ConfigurationError: If no candidate is readable.
+    """
+    source = os.environ if environ is None else environ
+    candidates: list[str] = []
+    ssl_cert_file = source.get("SSL_CERT_FILE")
+    if ssl_cert_file:
+        candidates.append(ssl_cert_file)
+    candidates.extend(CA_BUNDLE_CANDIDATES)
+    for candidate in candidates:
+        path = Path(candidate)
+        try:
+            with open(path, "rb") as bundle:
+                bundle.read(1)
+        except OSError:
+            continue
+        return path
+    raise ConfigurationError(
+        "trust_host_cas needs the host CA bundle. Set SSL_CERT_FILE to "
+        "the bundle path, or install one of: " + ", ".join(CA_BUNDLE_CANDIDATES)
+    )
+
+
+def _trust_host_cas_patches(environ: Mapping[str, str] | None = None) -> list[Any]:
     """Build the pre-boot patch that ships the host CA bundle (G6b).
 
+    :param environ: Mapping for the bundle lookup; defaults to
+        :data:`os.environ`.
     :returns: One ``Patch.file`` replacing the guest system CA bundle
         with the host bundle, so guest TLS clients trust at least what
         the host trusts.
-    :raises ConfigurationError: If the host bundle cannot be read.
+    :raises ConfigurationError: If no host bundle is readable.
     """
-    try:
-        data = Path(HOST_CA_BUNDLE).read_bytes()
-    except OSError as e:
-        raise ConfigurationError(
-            f"trust_host_cas needs the host CA bundle {HOST_CA_BUNDLE}, "
-            f"and reading it failed: {e}"
-        ) from e
+    bundle = _host_ca_bundle(environ)
+    data = bundle.read_bytes()
     return [_sdk().Patch.file(GUEST_CA_BUNDLE, data, replace=True)]
 
 
@@ -528,7 +569,6 @@ class MsbSdkGateway:
         vsock: Mapping[str, int] | None = None,
     ) -> None:
         """Create and boot a sandbox, detached so it outlives the command.
-
         The arguments carry the already-parsed agent-circus settings;
         the mapping to the SDK shapes follows the host-verified spike
         decisions (G2 detach, G3 file binds, G5 root disk, G6 CA patch,
@@ -562,7 +602,11 @@ class MsbSdkGateway:
         :param init: Guest init path (the s6-overlay handoff), or
             ``None`` for the msb default.
         :param trust_host_cas: Replace the guest CA bundle with the
-            host bundle before boot (G6).
+            host bundle before boot (G6). The boot also records the
+            setting as the :data:`TRUST_HOST_CAS_LABEL` sandbox label,
+            so the drift check can read it from the saved config; the
+            guest bundle file exists only after a binary
+            ``--trust-host-cas`` boot.
         :param vsock: Host Unix socket paths to guest port numbers.
         :raises ConfigurationError: If a setting cannot be mapped to
             the SDK (unknown network profile or protocol, a docker
@@ -588,6 +632,7 @@ class MsbSdkGateway:
                 env=dict(env) if env else None,
                 workdir=workdir,
                 init=init,
+                labels={TRUST_HOST_CAS_LABEL: "true" if trust_host_cas else "false"},
                 patches=patches,
                 detached=True,
             )

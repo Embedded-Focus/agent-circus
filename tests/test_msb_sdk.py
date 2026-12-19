@@ -1055,7 +1055,7 @@ class TestBoot:
             sdk.boot_calls.append((name, kwargs))
 
         sdk.Sandbox.__dict__["create"] = create_static
-        monkeypatch.setattr(msb_sdk, "HOST_CA_BUNDLE", str(bundle))
+        monkeypatch.setenv("SSL_CERT_FILE", str(bundle))
 
         run_async(
             gateway.boot("agents-demo", image="localhost/ac:1", trust_host_cas=True)
@@ -1066,12 +1066,28 @@ class TestBoot:
         assert patch._to_dict()["path"] == msb_sdk.GUEST_CA_BUNDLE
         assert patch._to_dict()["replace"] is True
         assert b"host" in patch._to_dict()["content"]
+        # The boot records the setting as a label, so the drift check
+        # can read it from the saved config.
+        assert kwargs["labels"] == {msb_sdk.TRUST_HOST_CAS_LABEL: "true"}
+
+    def test_boot_records_the_label_when_the_setting_is_off(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        gateway, sdk = self._gateway(monkeypatch)
+
+        run_async(
+            gateway.boot("agents-demo", image="localhost/ac:1", trust_host_cas=False)
+        )
+
+        ((_name, kwargs),) = sdk.boot_calls
+        assert kwargs["labels"] == {msb_sdk.TRUST_HOST_CAS_LABEL: "false"}
 
     def test_boot_fails_loudly_without_a_host_ca_bundle(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         gateway = make_gateway(monkeypatch, make_fake_sdk())
-        monkeypatch.setattr(msb_sdk, "HOST_CA_BUNDLE", "/nonexistent/ca-bundle.crt")
+        monkeypatch.delenv("SSL_CERT_FILE", raising=False)
+        monkeypatch.setattr(msb_sdk, "CA_BUNDLE_CANDIDATES", ("/nonexistent/bundle",))
 
         with pytest.raises(ConfigurationError, match="host CA bundle"):
             run_async(
@@ -1105,6 +1121,68 @@ class TestBoot:
 
         with pytest.raises(MsbCommandError, match="msb run --detach failed"):
             run_async(gateway.boot("agents-demo", image="localhost/ac:1"))
+
+
+class TestHostCaBundle:
+    """The host CA bundle lookup order for the trust_host_cas patch."""
+
+    def test_ssl_cert_file_wins_over_the_known_paths(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        custom = tmp_path / "custom-bundle.crt"
+        custom.write_bytes(b"custom")
+        monkeypatch.setenv("SSL_CERT_FILE", str(custom))
+
+        assert msb_sdk._host_ca_bundle() == custom
+
+    def test_falls_through_from_an_unreadable_ssl_cert_file(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        debian = tmp_path / "debian-bundle.crt"
+        debian.write_bytes(b"debian")
+        monkeypatch.setattr(
+            msb_sdk, "CA_BUNDLE_CANDIDATES", (str(debian), "/nonexistent/bundle")
+        )
+
+        assert (
+            msb_sdk._host_ca_bundle({"SSL_CERT_FILE": "/nonexistent/ssl-cert-file"})
+            == debian
+        )
+
+    def test_first_readable_candidate_wins(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        first = tmp_path / "first.crt"
+        first.write_bytes(b"first")
+        second = tmp_path / "second.crt"
+        second.write_bytes(b"second")
+        monkeypatch.setattr(
+            msb_sdk,
+            "CA_BUNDLE_CANDIDATES",
+            ("/nonexistent/bundle", str(first), str(second)),
+        )
+
+        assert msb_sdk._host_ca_bundle({}) == first
+
+    def test_fails_when_no_candidate_is_readable(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(
+            msb_sdk, "CA_BUNDLE_CANDIDATES", ("/nonexistent/a", "/nonexistent/b")
+        )
+
+        with pytest.raises(ConfigurationError, match="SSL_CERT_FILE"):
+            msb_sdk._host_ca_bundle({})
+
+    def test_an_empty_ssl_cert_file_is_skipped(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        candidate = tmp_path / "bundle.crt"
+        candidate.write_bytes(b"bundle")
+        monkeypatch.setattr(msb_sdk, "CA_BUNDLE_CANDIDATES", (str(candidate),))
+
+        # An empty value must not be treated as a path.
+        assert msb_sdk._host_ca_bundle({"SSL_CERT_FILE": ""}) == candidate
 
 
 class TestCreateGateway:

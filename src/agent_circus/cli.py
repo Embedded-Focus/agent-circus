@@ -212,6 +212,7 @@ from .msb import (
     resolve_msb_binary,
 )
 from .msb_sdk import (
+    TRUST_HOST_CAS_LABEL,
     MsbGateway,
     create_gateway,
     run_async,
@@ -2802,33 +2803,66 @@ def _warn_on_image_drift(sandbox: SandboxInfo, expected_tag: str) -> None:
     )
 
 
+def _inspect_trust_host_cas_label(inspect_output: str) -> str | None:
+    """Return the sandbox's trust-host-cas boot label, if recorded.
+
+    SDK boots record the setting as the
+    :data:`agent_circus.msb_sdk.TRUST_HOST_CAS_LABEL` label in the
+    saved config. Binary boots carry no such label, so the caller falls
+    back to the guest bundle probe.
+
+    :param inspect_output: Raw stdout of ``msb inspect --format json``.
+    :returns: The label value (``"true"`` or ``"false"``), or ``None``
+        when the document carries no label.
+    """
+    try:
+        document = json.loads(inspect_output)
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(document, dict):
+        return None
+    saved = document.get("config")
+    if not isinstance(saved, dict):
+        return None
+    labels = saved.get("labels")
+    if not isinstance(labels, dict):
+        # The saved config may nest the spec fields one level down.
+        spec = saved.get("spec")
+        labels = spec.get("labels") if isinstance(spec, dict) else None
+    if not isinstance(labels, dict):
+        return None
+    value = labels.get(TRUST_HOST_CAS_LABEL)
+    return value if isinstance(value, str) else None
+
+
 def _warn_on_trust_host_cas_drift(
     invoker: MsbInvoker, config: AgentCircusConfig, name: str
 ) -> None:
     """Warn when ``trust_host_cas`` differs from the sandbox's setting.
 
-    msb applies ``--trust-host-cas`` at sandbox creation only, and
-    ``msb inspect`` does not report it. The guest bundle
-    ``/.msb/tls/host-cas.pem`` exists exactly when the flag was set.
-    Failures here are non-fatal (probes, never raises).
+    msb applies ``--trust-host-cas`` at sandbox creation only. An SDK
+    boot records the setting as a sandbox label, which is read from the
+    saved config; the guest bundle ``/.msb/tls/host-cas.pem`` exists
+    exactly when the binary flag was set, so sandbox without the label
+    fall back to probing it. Failures here are non-fatal (probes, never
+    raises).
 
     :param invoker: Invoker bound to the resolved msb binary.
     :param config: Resolved agent-circus configuration.
     :param name: Sandbox name to probe.
     """
     try:
-        result = invoker.run(build_host_cas_probe_args(name), check=False)
+        result = invoker.run(build_inspect_args(name), check=False)
     except MsbCommandError as e:
         logger.debug("Host CA drift check for %s failed: %s", name, e)
         return
-    answer = (result.stdout or "").strip()
-    if answer not in ("present", "absent"):
-        logger.debug(
-            "Host CA drift check for %s gave no answer (rc=%s)",
-            name,
-            result.returncode,
-        )
-        return
+    label = _inspect_trust_host_cas_label(result.stdout or "")
+    if label is not None:
+        answer = "present" if label == "true" else "absent"
+    else:
+        answer = _host_cas_probe_answer(invoker, name)
+        if answer is None:
+            return
     if not host_cas_drift(config, answer):
         return
     state = "enabled" if config.network.trust_host_cas else "disabled"
@@ -2840,6 +2874,30 @@ def _warn_on_trust_host_cas_drift(
         state,
         name,
     )
+
+
+def _host_cas_probe_answer(invoker: MsbInvoker, name: str) -> str | None:
+    """Probe the guest for the binary boot's host CA bundle.
+
+    :param invoker: Invoker bound to the resolved msb binary.
+    :param name: Sandbox name to probe.
+    :returns: ``"present"``, ``"absent"``, or ``None`` when the probe
+        gave no answer.
+    """
+    try:
+        result = invoker.run(build_host_cas_probe_args(name), check=False)
+    except MsbCommandError as e:
+        logger.debug("Host CA drift check for %s failed: %s", name, e)
+        return None
+    answer = (result.stdout or "").strip()
+    if answer not in ("present", "absent"):
+        logger.debug(
+            "Host CA drift check for %s gave no answer (rc=%s)",
+            name,
+            result.returncode,
+        )
+        return None
+    return answer
 
 
 def boot_port_forwards(config: AgentCircusConfig) -> tuple[PortForward, ...]:

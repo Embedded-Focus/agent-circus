@@ -732,6 +732,85 @@ def test_up_does_not_warn_when_trust_host_cas_matches(tmp_path, fake_msb):
     assert "trust_host_cas" not in result.output
 
 
+def _inspect_with_label(tmp_path: Path, label: str) -> str:
+    """Build an inspect payload carrying the sdk boot's trust label."""
+    return json.dumps(
+        {
+            "config": {
+                "labels": {"agent-circus.trust-host-cas": label},
+                "spec": {
+                    "mounts": [
+                        {"type": "Bind", "host": str(tmp_path), "guest": "/workspace"}
+                    ]
+                },
+            }
+        }
+    )
+
+
+def test_up_sdk_boot_label_prevents_the_false_drift_warning(tmp_path, fake_msb):
+    """A label recording the shipped CAs wins over the guest file probe.
+
+    The sdk boot writes the guest bundle through a pre-boot patch, so
+    the msb-created ``/.msb/tls/host-cas.pem`` does not exist; without
+    the label the probe reported a false drift on every up.
+    """
+    name = sandbox_name_for_workspace(tmp_path)
+    config_dir = tmp_path / ".agent-circus"
+    config_dir.mkdir()
+    (config_dir / "config.toml").write_bytes(b"[msb.network]\ntrust_host_cas = true\n")
+    fake_msb["list_output"] = json.dumps([{"name": name, "status": "Running"}])
+    fake_msb["inspect_json"] = _inspect_with_label(tmp_path, "true")
+    # The probe would report "absent" for an sdk-booted sandbox.
+    fake_msb["host_cas_stdout"] = "absent\n"
+
+    result = runner.invoke(app, ["up", "--workspace", str(tmp_path)])
+
+    assert result.exit_code == 0
+    assert "trust_host_cas" not in result.output
+    # The label decided, so the guest probe never ran.
+    assert not any("host-cas.pem" in " ".join(c) for c in fake_msb["calls"])
+
+
+def test_up_warns_when_the_label_contradicts_the_config(tmp_path, fake_msb):
+    name = sandbox_name_for_workspace(tmp_path)
+    config_dir = tmp_path / ".agent-circus"
+    config_dir.mkdir()
+    (config_dir / "config.toml").write_bytes(b"[msb.network]\ntrust_host_cas = true\n")
+    fake_msb["list_output"] = json.dumps([{"name": name, "status": "Running"}])
+    fake_msb["inspect_json"] = _inspect_with_label(tmp_path, "false")
+
+    result = runner.invoke(app, ["up", "--workspace", str(tmp_path)])
+
+    assert result.exit_code == 0
+    assert "trust_host_cas" in result.output
+    assert "re-create" in result.output
+
+
+def test_up_without_a_label_falls_back_to_the_guest_probe(tmp_path, fake_msb):
+    """Binary-booted sandboxes carry no label; the probe decides."""
+    name = sandbox_name_for_workspace(tmp_path)
+    fake_msb["list_output"] = json.dumps([{"name": name, "status": "Running"}])
+    fake_msb["inspect_json"] = json.dumps(
+        {
+            "config": {
+                "spec": {
+                    "mounts": [
+                        {"type": "Bind", "host": str(tmp_path), "guest": "/workspace"}
+                    ]
+                }
+            }
+        }
+    )
+    fake_msb["host_cas_stdout"] = "present\n"
+
+    result = runner.invoke(app, ["up", "--workspace", str(tmp_path)])
+
+    assert result.exit_code == 0
+    assert "trust_host_cas" in result.output
+    assert any("host-cas.pem" in " ".join(c) for c in fake_msb["calls"])
+
+
 def test_up_ignores_trust_host_cas_probe_without_answer(tmp_path, fake_msb):
     name = sandbox_name_for_workspace(tmp_path)
     config_dir = tmp_path / ".agent-circus"
