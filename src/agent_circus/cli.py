@@ -211,7 +211,12 @@ from .msb import (
     probe_version,
     resolve_msb_binary,
 )
-from .msb_sdk import create_gateway, run_async, sdk_backend_selected
+from .msb_sdk import (
+    MsbGateway,
+    create_gateway,
+    run_async,
+    sdk_backend_selected,
+)
 from .oci.blobs import BlobCache, default_blob_cache_dir
 from .oci.platform import host_platform
 from .oci.state import default_state_path, load_base_state
@@ -818,7 +823,7 @@ def _collect_all_project_statuses(
 
 
 async def _collect_all_project_statuses_sdk(
-    gateway: Any, sandboxes: list[SandboxInfo]
+    gateway: MsbGateway, sandboxes: list[SandboxInfo]
 ) -> list[ProjectStatus]:
     """Classify every listed sandbox into project statuses via the SDK.
 
@@ -879,7 +884,7 @@ def _collect_workspace_project_status(
 
 
 async def _collect_workspace_project_status_sdk(
-    gateway: Any,
+    gateway: MsbGateway,
     identity: ProjectIdentity,
     workspace: Path,
     sandboxes: list[SandboxInfo],
@@ -1041,7 +1046,7 @@ def _resolve_invoker(workspace: Path) -> tuple[AgentCircusConfig, MsbInvoker]:
     return config, MsbInvoker(binary)
 
 
-def _dashboard_backend(config: AgentCircusConfig | None) -> Any:
+def _dashboard_backend(config: AgentCircusConfig | None) -> MsbGateway | None:
     """Return the dashboard/proxy read backend for the selected mode.
 
     The sdk backend shares one gateway between the dashboard collector
