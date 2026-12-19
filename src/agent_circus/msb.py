@@ -29,7 +29,12 @@ from importlib.metadata import PackageNotFoundError
 from importlib.metadata import version as _dist_version
 from pathlib import Path
 
-from .exceptions import ConfigurationError, MsbCommandError, MsbNotFoundError
+from .exceptions import (
+    MsbCommandError,
+    MsbNotFoundError,
+    MsbPathConflictError,
+    MsbPathNotFoundError,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -214,8 +219,8 @@ def resolve_msb_binary_details(
     :param environ: Mapping to read ``MSB_PATH`` from; defaults to
         :data:`os.environ`.
     :returns: The resolved binary with its source.
-    :raises ConfigurationError: If ``MSB_PATH`` and *config_binary* are
-        both set and name different files.
+    :raises MsbPathConflictError: If ``MSB_PATH`` and *config_binary*
+        are both set and name different files.
     :raises MsbNotFoundError: If no usable binary can be found.
     """
     source = os.environ if environ is None else environ
@@ -225,7 +230,7 @@ def resolve_msb_binary_details(
         env_path = Path(msb_path_value)
         config_path = Path(config_binary)
         if not _same_msb_file(env_path, config_path):
-            raise ConfigurationError(
+            raise MsbPathConflictError(
                 f"MSB_PATH ({env_path}) and the configured [msb] binary "
                 f"({config_path}) point to different msb binaries. "
                 "agent-circus must run one binary for its SDK calls and "
@@ -236,7 +241,7 @@ def resolve_msb_binary_details(
     if msb_path_value:
         path = Path(msb_path_value)
         if not path.is_file():
-            raise MsbNotFoundError(
+            raise MsbPathNotFoundError(
                 f"MSB_PATH points to {msb_path_value!r}, which does not "
                 "exist or is not a file"
             )
@@ -276,8 +281,8 @@ def resolve_msb_binary(
     :param environ: Mapping to read ``MSB_PATH`` from; defaults to
         :data:`os.environ`.
     :returns: Path to the resolved binary.
-    :raises ConfigurationError: If ``MSB_PATH`` and *config_binary* are
-        both set and name different files.
+    :raises MsbPathConflictError: If ``MSB_PATH`` and *config_binary*
+        are both set and name different files.
     :raises MsbNotFoundError: If no usable binary can be found.
     """
     return resolve_msb_binary_details(config_binary, environ=environ).path

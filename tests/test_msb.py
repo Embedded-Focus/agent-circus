@@ -7,9 +7,9 @@ import pytest
 
 import agent_circus.msb as msb_module
 from agent_circus.exceptions import (
-    ConfigurationError,
     MsbCommandError,
     MsbNotFoundError,
+    MsbPathConflictError,
 )
 from agent_circus.msb import (
     MsbInvoker,
@@ -89,7 +89,7 @@ def test_resolve_msb_binary_rejects_msb_path_conflicting_with_config(tmp_path):
     env_binary.touch()
     config_binary = tmp_path / "config-msb"
     config_binary.touch()
-    with pytest.raises(ConfigurationError) as excinfo:
+    with pytest.raises(MsbPathConflictError) as excinfo:
         resolve_msb_binary(str(config_binary), environ={"MSB_PATH": str(env_binary)})
     message = str(excinfo.value)
     assert str(env_binary) in message

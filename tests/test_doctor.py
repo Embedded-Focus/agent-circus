@@ -39,6 +39,7 @@ from agent_circus.doctor import (
     check_workspace_worktree,
     check_workspace_worktrees,
     collect_results,
+    msb_binary_error_kind,
     probe_proxy_port,
     safe_error_detail,
     skill_link_inputs,
@@ -48,6 +49,8 @@ from agent_circus.exceptions import (
     AgentCircusError,
     ConfigurationError,
     MsbNotFoundError,
+    MsbPathConflictError,
+    MsbPathNotFoundError,
 )
 from agent_circus.hostports import pick_free_port
 from agent_circus.msb import KvmProblem, MsbBinary, MsbCommandError, MsbInvoker
@@ -390,6 +393,62 @@ def test_check_msb_binary_fails_with_remedy():
     assert result.status is FAIL
     assert result.remedy is not None
     assert "microsandbox" in result.remedy
+
+
+def test_msb_binary_error_kind_classifies_the_resolution_errors():
+    assert (
+        msb_binary_error_kind(MsbPathConflictError("conflict")) == "msb-path-conflict"
+    )
+    assert msb_binary_error_kind(MsbPathNotFoundError("missing")) == "msb-path-missing"
+    assert msb_binary_error_kind(MsbNotFoundError("gone")) == "not-found"
+
+
+def test_check_msb_binary_hints_at_the_msb_path_conflict():
+    result = check_msb_binary(
+        None,
+        safe_error_detail(MsbPathConflictError("conflict")),
+        verbose=False,
+        binary_error_kind="msb-path-conflict",
+    )
+    assert result.status is FAIL
+    assert result.remedy is not None
+    assert "Unset MSB_PATH" in result.remedy
+    # The sanitized detail keeps the cause without quoting the paths.
+    assert result.detail is not None
+    assert "different msb binaries" in result.detail
+
+
+def test_check_msb_binary_hints_at_a_missing_msb_path_file():
+    result = check_msb_binary(
+        None,
+        safe_error_detail(MsbPathNotFoundError("missing")),
+        verbose=False,
+        binary_error_kind="msb-path-missing",
+    )
+    assert result.status is FAIL
+    assert result.remedy is not None
+    assert "Set MSB_PATH to an existing msb binary" in result.remedy
+    assert result.detail is not None
+    assert "MSB_PATH points to" in result.detail
+
+
+def test_check_msb_binary_uses_the_default_remedy_without_a_kind():
+    result = check_msb_binary(
+        None, "No msb binary found", verbose=False, binary_error_kind=None
+    )
+    assert result.remedy is not None
+    assert "microsandbox" in result.remedy
+
+
+def test_safe_error_detail_keeps_the_msb_path_causes_static():
+    conflict = safe_error_detail(
+        MsbPathConflictError("MSB_PATH (/x) and [msb] binary (/y) differ")
+    )
+    assert "/x" not in conflict
+    assert "different msb binaries" in conflict
+    missing = safe_error_detail(MsbPathNotFoundError("MSB_PATH points to /x"))
+    assert "/x" not in missing
+    assert "MSB_PATH points to" in missing
 
 
 def test_check_msb_version_fails_when_unreadable(tmp_path):

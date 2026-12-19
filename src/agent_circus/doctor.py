@@ -63,6 +63,8 @@ from .exceptions import (
     ConfigurationError,
     HarnessError,
     MsbNotFoundError,
+    MsbPathConflictError,
+    MsbPathNotFoundError,
 )
 from .exec_ import (
     S6_PID1_COMM,
@@ -291,11 +293,22 @@ def safe_error_detail(error: BaseException, limit: int = _MAX_DETAIL_CHARS) -> s
         if hint:
             parts.append(hint.removeprefix(" Hint:").strip())
         text = ". ".join(parts) + "."
+    elif isinstance(error, MsbPathNotFoundError):
+        text = (
+            "MSB_PATH points to a msb binary that does not exist. Run "
+            "another agent-circus command for the exact path."
+        )
     elif isinstance(error, MsbNotFoundError):
         text = (
             "No msb binary was found. Install the 'microsandbox' Python "
             "package (it bundles msb), put msb on PATH, or set [msb] "
             "binary in the config file."
+        )
+    elif isinstance(error, MsbPathConflictError):
+        text = (
+            "MSB_PATH and the configured [msb] binary point to "
+            "different msb binaries. Run another agent-circus command "
+            "for the exact paths."
         )
     elif isinstance(error, ConfigurationError):
         text = (
@@ -467,20 +480,64 @@ def check_harness_definitions(
     )
 
 
+#: Fix hints for a failed msb binary resolution, keyed by the error
+#: kind that :func:`msb_binary_error_kind` reports. The default covers
+#: the plain "no binary found" case.
+MSB_BINARY_REMEDIES: dict[str, str] = {
+    "msb-path-conflict": (
+        "Unset MSB_PATH, or set [msb] binary in the config file to the same msb binary."
+    ),
+    "msb-path-missing": (
+        "Set MSB_PATH to an existing msb binary, or unset it and set "
+        "[msb] binary in the config file instead."
+    ),
+}
+
+MSB_BINARY_REMEDY_DEFAULT = (
+    "Install the 'microsandbox' Python package (it bundles msb), "
+    "put msb on PATH, or set [msb] binary in the config file."
+)
+
+
+def msb_binary_error_kind(error: BaseException) -> str:
+    """Classify a failed msb binary resolution for the fix hint.
+
+    The classification is type-based, because the report detail is
+    sanitized text that cannot carry the cause.
+
+    :param error: The caught resolution error.
+    :returns: ``"msb-path-conflict"``, ``"msb-path-missing"``, or
+        ``"not-found"``.
+    """
+    if isinstance(error, MsbPathConflictError):
+        return "msb-path-conflict"
+    if isinstance(error, MsbPathNotFoundError):
+        return "msb-path-missing"
+    return "not-found"
+
+
 def check_msb_binary(
     binary: Path | None,
     binary_error: str | None,
     *,
     verbose: bool,
     binary_source: str | None = None,
+    binary_error_kind: str | None = None,
 ) -> DoctorResult:
     """Report whether an ``msb`` binary could be resolved.
+
+    The remedy names the cause: a ``MSB_PATH``/``[msb] binary``
+    conflict points at the conflict, a missing ``MSB_PATH`` file at
+    the environment variable, and everything else at the default
+    install options.
 
     :param binary: The resolved binary path, or ``None`` on failure.
     :param binary_error: Sanitized error text when resolution failed.
     :param verbose: Add the resolved path as detail.
     :param binary_source: Name of the resolution source (for example
         ``"MSB_PATH"`` or ``"[msb] binary"``), or ``None`` when unknown.
+    :param binary_error_kind: Kind of the resolution failure, from
+        :func:`msb_binary_error_kind`; ``None`` when unknown.
     :returns: The ``msb.binary`` result.
     """
     if binary is None:
@@ -489,9 +546,8 @@ def check_msb_binary(
             DoctorStatus.FAIL,
             "No msb binary was found.",
             detail=binary_error,
-            remedy=(
-                "Install the 'microsandbox' Python package (it bundles msb), "
-                "put msb on PATH, or set [msb] binary in the config file."
+            remedy=MSB_BINARY_REMEDIES.get(
+                binary_error_kind or "", MSB_BINARY_REMEDY_DEFAULT
             ),
         )
     detail = None
@@ -699,6 +755,9 @@ class DoctorContext:
     :ivar binary_source: Name of the source that selected the binary,
         or ``None`` when the resolution failed.
     :ivar binary_error: Sanitized binary resolution error, if any.
+    :ivar binary_error_kind: Kind of the resolution failure (see
+        :func:`msb_binary_error_kind`), or ``None`` when the
+        resolution succeeded.
     :ivar invoker: Invoker bound to *binary*, or ``None``.
     :ivar sandboxes: All sandboxes from ``msb list``, or ``None`` when
         the list failed or msb is unavailable.
@@ -740,6 +799,7 @@ class DoctorContext:
     binary: Path | None = None
     binary_source: str | None = None
     binary_error: str | None = None
+    binary_error_kind: str | None = None
     invoker: MsbInvoker | None = None
     sandboxes: list[SandboxInfo] | None = None
     list_error: str | None = None
@@ -792,6 +852,7 @@ def build_context(workspace: Path, *, verbose: bool = False) -> DoctorContext:
         )
     except AgentCircusError as e:
         context.binary_error = safe_error_detail(e)
+        context.binary_error_kind = msb_binary_error_kind(e)
     else:
         context.binary = details.path
         context.binary_source = details.source
@@ -952,6 +1013,7 @@ def collect_results(context: DoctorContext) -> tuple[DoctorResult, ...]:
                 context.binary_error,
                 verbose=context.verbose,
                 binary_source=context.binary_source,
+                binary_error_kind=context.binary_error_kind,
             ),
         )
     )
