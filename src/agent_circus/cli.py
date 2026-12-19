@@ -1044,23 +1044,43 @@ async def _boot_via_sdk(
     :param docker_volume: Persistent docker volume name, or ``None``.
     :param uv_environment: ``UV_PROJECT_ENVIRONMENT`` value, or ``None``.
     :raises ConfigurationError: If a setting cannot be mapped.
-    :raises AgentCircusError: If the boot fails.
+    :raises AgentCircusError: If the boot fails. A boot that failed
+        because the docker volume is attached to another running
+        sandbox leaves no half-created sandbox behind: the failed
+        sandbox is removed best effort before the error re-raises.
     """
     gateway = create_gateway(config.binary)
-    await gateway.boot(
-        name,
-        **_boot_settings_sdk(
-            config,
-            workspace,
-            link,
-            image=image,
-            sandbox_mounts=sandbox_mounts,
-            shadow_masks=shadow_masks,
-            port_forwards=port_forwards,
-            docker_volume=docker_volume,
-            uv_environment=uv_environment,
-        ),
-    )
+    try:
+        await gateway.boot(
+            name,
+            **_boot_settings_sdk(
+                config,
+                workspace,
+                link,
+                image=image,
+                sandbox_mounts=sandbox_mounts,
+                shadow_masks=shadow_masks,
+                port_forwards=port_forwards,
+                docker_volume=docker_volume,
+                uv_environment=uv_environment,
+            ),
+        )
+    except MsbCommandError as e:
+        if docker_volume is not None and "already attached" in str(e):
+            logger.debug(
+                "Removing the half-created sandbox %s after the docker "
+                "volume refused to attach",
+                name,
+            )
+            try:
+                await gateway.remove(name, force=True)
+            except AgentCircusError as cleanup_error:
+                logger.debug(
+                    "Removing the half-created sandbox %s failed: %s",
+                    name,
+                    cleanup_error,
+                )
+        raise
 
 
 async def _ps_via_sdk(
@@ -4658,6 +4678,14 @@ def _ensure_sandbox_running(
                 typer.echo(f"Error: {e}", err=True)
                 raise typer.Exit(code=1) from e
             except MsbCommandError as e:
+                if docker_volume is not None and "already attached" in str(e):
+                    typer.echo(
+                        f"Error: docker volume {docker_volume} is in use by another "
+                        "running sandbox. A disk volume can only be attached to one "
+                        "sandbox at a time. Stop the other sandbox and try again.",
+                        err=True,
+                    )
+                    raise typer.Exit(code=1) from e
                 _exit_on_boot_error(e)
         else:
             try:

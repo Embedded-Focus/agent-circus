@@ -2334,6 +2334,40 @@ def test_up_removes_leftover_sandbox_when_docker_volume_in_use(tmp_path, fake_ms
     assert run_calls and "--mount-named" in run_calls[0]
 
 
+def test_up_sdk_backend_removes_leftover_sandbox_when_docker_volume_in_use(
+    tmp_path, fake_msb, monkeypatch
+):
+    """The sdk boot cleans up its half-created sandbox like the cli path.
+
+    The SDK error text for an attached volume is only host-verified by
+    manual test M12b; the gateway error carries it in its message.
+    """
+    monkeypatch.setenv("AGENT_CIRCUS_MSB_BACKEND", "sdk")
+    gateway = FakeGateway()
+    monkeypatch.setattr(cli_module, "create_gateway", lambda b: gateway)
+    name = sandbox_name_for_workspace(tmp_path)
+    _enable_persistent_docker(tmp_path)
+
+    async def failing_boot(sandbox_name: str, **kwargs: object) -> None:
+        from agent_circus.exceptions import MsbCommandError
+
+        raise MsbCommandError(
+            "msb run --detach failed: error: invalid config: volume "
+            '"agents-x-docker" is already attached',
+            returncode=1,
+        )
+
+    monkeypatch.setattr(gateway, "boot", failing_boot)
+
+    result = runner.invoke(app, ["up", "--workspace", str(tmp_path)])
+
+    assert result.exit_code == 1
+    assert "in use by another" in result.output
+    # The half-created sandbox was removed through the gateway.
+    assert gateway.remove_calls == [name]
+    assert not [c for c in fake_msb["calls"] if c[0] in ("run", "remove")]
+
+
 def test_up_without_persist_still_uses_mount_owned(tmp_path, fake_msb):
     _enable_docker(tmp_path)
     result = runner.invoke(app, ["up", "--workspace", str(tmp_path)])
