@@ -268,6 +268,7 @@ from .sandbox import (
     parse_inspect_mask_mounts,
     parse_inspect_ports,
     parse_inspect_ports_ordered,
+    parse_root_disk_spec,
     parse_sandbox_list_output,
     parse_size_mib,
     parse_volume_list_output,
@@ -912,6 +913,148 @@ async def _collect_workspace_project_status_sdk(
     )
     status = _project_status_from_inspect(entry, inspect_output)
     return [status] if status is not None else []
+
+
+def _boot_settings_sdk(
+    config: AgentCircusConfig,
+    workspace: Path,
+    link: Path | None,
+    *,
+    image: str,
+    sandbox_mounts: list[tuple[str, str]],
+    shadow_masks: list[tuple[str, str]],
+    port_forwards: tuple[PortForward, ...] | list[PortForward],
+    docker_volume: str | None,
+    uv_environment: str | None,
+) -> dict[str, Any]:
+    """Map the boot settings to the gateway's ``boot()`` arguments.
+
+    The same inputs :func:`agent_circus.sandbox.build_run_args` turns
+    into argv, parsed into the typed values the gateway maps further
+    into the SDK shapes. Parsing failures fail loudly (see the gateway
+    docstring): a setting the SDK cannot express must not boot with a
+    different shape than the binary backend would send.
+
+    :param config: Resolved agent-circus configuration.
+    :param workspace: Workspace directory.
+    :param link: Host agent link path for the vsock route, or ``None``.
+    :param image: Image reference to boot.
+    :param sandbox_mounts: ``(host, guest spec)`` directory shares.
+    :param shadow_masks: ``(host file, guest spec)`` single-file binds.
+    :param port_forwards: Port forwards to publish.
+    :param docker_volume: Persistent docker volume name, or ``None``.
+    :param uv_environment: ``UV_PROJECT_ENVIRONMENT`` value, or ``None``.
+    :returns: Keyword arguments for :meth:`MsbGateway.boot`.
+    :raises ConfigurationError: If a setting cannot be parsed.
+    """
+    mounts: list[tuple[str, str, bool]] = []
+    for host, guest_spec in [*sandbox_mounts, *shadow_masks]:
+        guest, _, options = guest_spec.partition(":")
+        if options not in ("", "ro", "rw"):
+            raise ConfigurationError(
+                f"Unsupported mount options {options!r} on {guest!r}; the "
+                "SDK backend knows ro and rw"
+            )
+        mounts.append((host, guest, options == "ro"))
+    memory_mib = parse_size_mib(config.sandbox.memory)
+    if memory_mib is None:
+        raise ConfigurationError(
+            f"Cannot parse msb.sandbox.memory {config.sandbox.memory!r} as a size"
+        )
+    root_disk_kind, root_disk_size_mib = (
+        parse_root_disk_spec(config.sandbox.root_disk)
+        if config.sandbox.root_disk
+        else (None, None)
+    )
+    if config.sandbox.root_disk and root_disk_kind is None:
+        raise ConfigurationError(
+            f"Root disk spec {config.sandbox.root_disk!r} cannot be "
+            "mapped on the sdk backend; use a size (16G) or a "
+            "flat:/tmpfs: prefix"
+        )
+    docker_disk_mib = (
+        parse_size_mib(config.sandbox.docker_disk)
+        if config.sandbox.docker_disk
+        else None
+    )
+    if config.sandbox.docker_disk and docker_disk_mib is None:
+        raise ConfigurationError(
+            f"Cannot parse msb.sandbox.docker_disk "
+            f"{config.sandbox.docker_disk!r} as a size"
+        )
+    env = {
+        **({"UV_PROJECT_ENVIRONMENT": uv_environment} if uv_environment else {}),
+        **_sandbox_creation_env(config.env),
+        DOCKERD_SHUTDOWN_TIMEOUT_ENV_VAR: str(config.sandbox.docker_stop_timeout),
+        **(ssh_sandbox_env() if link else {}),
+    }
+    vsock = {str(link): SSH_AGENT_VSOCK_PORT} if link else None
+    return {
+        "image": image,
+        "memory_mib": memory_mib,
+        "cpus": config.sandbox.cpus,
+        "mounts": mounts,
+        "docker_disk_mib": docker_disk_mib,
+        "docker_volume": docker_volume,
+        "network_mode": config.network.mode,
+        "ports": [
+            (f.host, f.host_port, f.guest_port, f.protocol) for f in port_forwards
+        ],
+        "env": env,
+        "workdir": resolve_agent_workdir(config, workspace),
+        "root_disk_kind": root_disk_kind,
+        "root_disk_size_mib": root_disk_size_mib,
+        "init": (None if config.sandbox.init == INIT_NONE else config.sandbox.init),
+        "trust_host_cas": config.network.trust_host_cas,
+        "vsock": vsock,
+    }
+
+
+async def _boot_via_sdk(
+    config: AgentCircusConfig,
+    workspace: Path,
+    name: str,
+    link: Path | None,
+    *,
+    image: str,
+    sandbox_mounts: list[tuple[str, str]],
+    shadow_masks: list[tuple[str, str]],
+    port_forwards: tuple[PortForward, ...] | list[PortForward],
+    docker_volume: str | None,
+    uv_environment: str | None,
+) -> None:
+    """Create and boot the sandbox through the SDK gateway.
+
+    One coroutine per command keeps the one-``run_async`` rule.
+
+    :param config: Resolved agent-circus configuration.
+    :param workspace: Workspace directory.
+    :param name: Internal sandbox name (``agents-<project>``).
+    :param link: Host agent link path for the vsock route, or ``None``.
+    :param image: Image reference to boot.
+    :param sandbox_mounts: ``(host, guest spec)`` directory shares.
+    :param shadow_masks: ``(host file, guest spec)`` single-file binds.
+    :param port_forwards: Port forwards to publish.
+    :param docker_volume: Persistent docker volume name, or ``None``.
+    :param uv_environment: ``UV_PROJECT_ENVIRONMENT`` value, or ``None``.
+    :raises ConfigurationError: If a setting cannot be mapped.
+    :raises AgentCircusError: If the boot fails.
+    """
+    gateway = create_gateway(config.binary)
+    await gateway.boot(
+        name,
+        **_boot_settings_sdk(
+            config,
+            workspace,
+            link,
+            image=image,
+            sandbox_mounts=sandbox_mounts,
+            shadow_masks=shadow_masks,
+            port_forwards=port_forwards,
+            docker_volume=docker_volume,
+            uv_environment=uv_environment,
+        ),
+    )
 
 
 async def _ps_via_sdk(
@@ -4424,53 +4567,80 @@ def _ensure_sandbox_running(
         if docker_volume is not None:
             _check_docker_volume(invoker, config, docker_volume)
         _fail_on_occupied_ports(config)
-        try:
-            invoker.run(
-                build_run_args(
-                    name=name,
-                    image=image_tag,
-                    memory=config.sandbox.memory,
-                    cpus=config.sandbox.cpus,
-                    mounts=sandbox_mounts,
-                    file_mounts=[(host, f"{guest}:ro") for host, guest in shadow_masks],
-                    net=config.network.mode,
-                    port_forwards=boot_port_forwards(config),
-                    workdir=resolve_agent_workdir(config, workspace),
-                    docker_disk=config.sandbox.docker_disk,
-                    root_disk=config.sandbox.root_disk,
-                    init=(
-                        None
-                        if config.sandbox.init == INIT_NONE
-                        else config.sandbox.init
-                    ),
-                    trust_host_cas=config.network.trust_host_cas,
-                    env={
-                        **(
-                            {"UV_PROJECT_ENVIRONMENT": uv_environment}
-                            if uv_environment is not None
-                            else {}
-                        ),
-                        **_sandbox_creation_env(config.env),
-                        DOCKERD_SHUTDOWN_TIMEOUT_ENV_VAR: str(
-                            config.sandbox.docker_stop_timeout
-                        ),
-                        **(ssh_sandbox_env() if link else {}),
-                    },
-                    vsock=[(str(link), SSH_AGENT_VSOCK_PORT)] if link else None,
-                    docker_volume=docker_volume,
+        if sdk_backend_selected():
+            try:
+                run_async(
+                    _boot_via_sdk(
+                        config,
+                        workspace,
+                        name,
+                        link,
+                        image=image_tag,
+                        sandbox_mounts=sandbox_mounts,
+                        shadow_masks=shadow_masks,
+                        port_forwards=boot_port_forwards(config),
+                        docker_volume=docker_volume,
+                        uv_environment=uv_environment,
+                    )
                 )
-            )
-        except MsbCommandError as e:
-            if docker_volume is not None and "already attached" in f"{e} {e.stderr}":
-                invoker.run(build_remove_args(name, force=True), check=False)
-                typer.echo(
-                    f"Error: docker volume {docker_volume} is in use by another "
-                    "running sandbox. A disk volume can only be attached to one "
-                    "sandbox at a time. Stop the other sandbox and try again.",
-                    err=True,
-                )
+            except ConfigurationError as e:
+                typer.echo(f"Error: {e}", err=True)
                 raise typer.Exit(code=1) from e
-            _exit_on_boot_error(e)
+            except MsbCommandError as e:
+                _exit_on_boot_error(e)
+        else:
+            try:
+                invoker.run(
+                    build_run_args(
+                        name=name,
+                        image=image_tag,
+                        memory=config.sandbox.memory,
+                        cpus=config.sandbox.cpus,
+                        mounts=sandbox_mounts,
+                        file_mounts=[
+                            (host, f"{guest}:ro") for host, guest in shadow_masks
+                        ],
+                        net=config.network.mode,
+                        port_forwards=boot_port_forwards(config),
+                        workdir=resolve_agent_workdir(config, workspace),
+                        docker_disk=config.sandbox.docker_disk,
+                        root_disk=config.sandbox.root_disk,
+                        init=(
+                            None
+                            if config.sandbox.init == INIT_NONE
+                            else config.sandbox.init
+                        ),
+                        trust_host_cas=config.network.trust_host_cas,
+                        env={
+                            **(
+                                {"UV_PROJECT_ENVIRONMENT": uv_environment}
+                                if uv_environment is not None
+                                else {}
+                            ),
+                            **_sandbox_creation_env(config.env),
+                            DOCKERD_SHUTDOWN_TIMEOUT_ENV_VAR: str(
+                                config.sandbox.docker_stop_timeout
+                            ),
+                            **(ssh_sandbox_env() if link else {}),
+                        },
+                        vsock=[(str(link), SSH_AGENT_VSOCK_PORT)] if link else None,
+                        docker_volume=docker_volume,
+                    )
+                )
+            except MsbCommandError as e:
+                if (
+                    docker_volume is not None
+                    and "already attached" in f"{e} {e.stderr}"
+                ):
+                    invoker.run(build_remove_args(name, force=True), check=False)
+                    typer.echo(
+                        f"Error: docker volume {docker_volume} is in use by another "
+                        "running sandbox. A disk volume can only be attached to one "
+                        "sandbox at a time. Stop the other sandbox and try again.",
+                        err=True,
+                    )
+                    raise typer.Exit(code=1) from e
+                _exit_on_boot_error(e)
         if harnesses.is_selected("pi"):
             _ensure_pi_trust(invoker, config, name, workspace)
         _ensure_agent_config_copies(invoker, name, harnesses)
@@ -4912,7 +5082,10 @@ def start(
         _warn_on_occupied_router_port(invoker, name)
     _prepare_ssh_agent(config)
     try:
-        invoker.run(build_start_args(name))
+        if sdk_backend_selected():
+            run_async(create_gateway(config.binary).start(name))
+        else:
+            invoker.run(build_start_args(name))
     except MsbCommandError as e:
         _exit_on_boot_error(e)
     _ensure_agent_config_copies(invoker, name, harnesses)

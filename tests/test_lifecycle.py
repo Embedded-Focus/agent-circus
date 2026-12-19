@@ -10,12 +10,14 @@ from types import SimpleNamespace
 from typing import ClassVar
 
 import pytest
+from fake_gateway import FakeGateway
 from typer.testing import CliRunner
 
 import agent_circus.cli as cli_module
 from agent_circus.cli import app
 from agent_circus.config import (
     GUEST_HOME,
+    ROUTER_GUEST_PORT,
     UV_PROJECT_ENVIRONMENT_DEFAULT,
     parse_config,
     sandbox_name_for_workspace,
@@ -454,6 +456,41 @@ def test_up_reports_running_project_and_next_step(tmp_path, fake_msb):
         f"✓ Project {project} is running. Start an agent with: agent-circus exec"
         in result.output
     )
+
+
+def test_up_sdk_backend_boots_through_the_gateway(tmp_path, fake_msb, monkeypatch):
+    """The sdk backend maps the same boot settings into gateway.boot()."""
+    monkeypatch.setenv("AGENT_CIRCUS_MSB_BACKEND", "sdk")
+    gateway = FakeGateway()
+    monkeypatch.setattr(cli_module, "create_gateway", lambda b: gateway)
+    name = sandbox_name_for_workspace(tmp_path)
+    _enable_docker(tmp_path)
+
+    result = runner.invoke(app, ["up", "--workspace", str(tmp_path)])
+
+    assert result.exit_code == 0
+    # The boot itself went through the gateway; no msb run call.
+    assert not [c for c in fake_msb["calls"] if c[0] == "run"]
+    boot = gateway.boot_calls[0]
+    assert boot["name"] == name
+    assert boot["image"] == "localhost/agent-circus:aaaaaaaaaaaa"
+    assert boot["memory_mib"] == 4096
+    # The workspace share is the canonical project-root mount; the
+    # harness config and skill mounts join it (default selection).
+    assert (str(tmp_path), "/workspace", False) in boot["mounts"]
+    assert boot["docker_disk_mib"] == 10240
+    assert boot["network_mode"] == "public,private"
+    assert boot["init"] == "auto"
+    assert boot["workdir"] == "/workspace"
+    assert boot["env"]["CIRCUS_DOCKERD_SHUTDOWN_TIMEOUT"] == "20"
+    # The router forward is part of the published ports.
+    router_forward = [
+        p for p in boot["ports"] if p[2] == ROUTER_GUEST_PORT and p[3] == "tcp"
+    ]
+    assert len(router_forward) == 1
+    # Post-boot provisioning still runs on the binary invoker (Phase 4):
+    # the ssh/git/router/daemon setup goes through guest exec calls.
+    assert [c[0] for c in fake_msb["calls"] if c[0] == "exec"]
 
 
 def test_up_reports_reused_project_and_next_step(tmp_path, fake_msb):
