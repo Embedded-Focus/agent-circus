@@ -33,7 +33,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 
 from . import __version__
 from .base_image import StoredBase
@@ -296,7 +296,7 @@ def safe_error_detail(error: BaseException, limit: int = _MAX_DETAIL_CHARS) -> s
     elif isinstance(error, MsbPathNotFoundError):
         text = (
             "MSB_PATH points to a msb binary that does not exist. Run "
-            "another agent-circus command for the exact path."
+            "'agent-circus version' to see the exact path."
         )
     elif isinstance(error, MsbNotFoundError):
         text = (
@@ -307,8 +307,8 @@ def safe_error_detail(error: BaseException, limit: int = _MAX_DETAIL_CHARS) -> s
     elif isinstance(error, MsbPathConflictError):
         text = (
             "MSB_PATH and the configured [msb] binary point to "
-            "different msb binaries. Run another agent-circus command "
-            "for the exact paths."
+            "different msb binaries. Run 'agent-circus version' to see "
+            "the exact paths."
         )
     elif isinstance(error, ConfigurationError):
         text = (
@@ -483,7 +483,7 @@ def check_harness_definitions(
 #: Fix hints for a failed msb binary resolution, keyed by the error
 #: kind that :func:`msb_binary_error_kind` reports. The default covers
 #: the plain "no binary found" case.
-MSB_BINARY_REMEDIES: dict[str, str] = {
+MSB_BINARY_REMEDIES: dict[MsbBinaryErrorKind, str] = {
     "msb-path-conflict": (
         "Unset MSB_PATH, or set [msb] binary in the config file to the same msb binary."
     ),
@@ -499,15 +499,20 @@ MSB_BINARY_REMEDY_DEFAULT = (
 )
 
 
-def msb_binary_error_kind(error: BaseException) -> str:
+#: Kind of a failed msb binary resolution, as :func:`msb_binary_error_kind`
+#: reports it. The kind selects the fix hint.
+MsbBinaryErrorKind = Literal["msb-path-conflict", "msb-path-missing", "not-found"]
+
+
+def msb_binary_error_kind(error: BaseException) -> MsbBinaryErrorKind:
     """Classify a failed msb binary resolution for the fix hint.
 
     The classification is type-based, because the report detail is
     sanitized text that cannot carry the cause.
 
     :param error: The caught resolution error.
-    :returns: ``"msb-path-conflict"``, ``"msb-path-missing"``, or
-        ``"not-found"``.
+    :returns: The error kind; ``"not-found"`` covers the plain "no
+        binary found" case.
     """
     if isinstance(error, MsbPathConflictError):
         return "msb-path-conflict"
@@ -522,7 +527,7 @@ def check_msb_binary(
     *,
     verbose: bool,
     binary_source: str | None = None,
-    binary_error_kind: str | None = None,
+    binary_error_kind: MsbBinaryErrorKind | None = None,
 ) -> DoctorResult:
     """Report whether an ``msb`` binary could be resolved.
 
@@ -544,7 +549,7 @@ def check_msb_binary(
         return DoctorResult(
             "msb.binary",
             DoctorStatus.FAIL,
-            "No msb binary was found.",
+            "The msb binary could not be resolved.",
             detail=binary_error,
             remedy=MSB_BINARY_REMEDIES.get(
                 binary_error_kind or "", MSB_BINARY_REMEDY_DEFAULT
@@ -799,7 +804,7 @@ class DoctorContext:
     binary: Path | None = None
     binary_source: str | None = None
     binary_error: str | None = None
-    binary_error_kind: str | None = None
+    binary_error_kind: MsbBinaryErrorKind | None = None
     invoker: MsbInvoker | None = None
     sandboxes: list[SandboxInfo] | None = None
     list_error: str | None = None

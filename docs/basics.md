@@ -26,7 +26,7 @@ The `version` command prints the version of agent-circus, the path of the msb
 binary, and the msb version. agent-circus finds the msb binary through
 `MSB_PATH` in the environment, `binary` in the `[msb]` section of your
 configuration, the binary bundled in the `microsandbox` package, or `msb`
-on your `PATH` — in that order. `MSB_PATH` and `binary` together must
+on your `PATH`, in that order. `MSB_PATH` and `binary` together must
 name the same file. agent-circus expects the msb version that matches
 the installed `microsandbox` package. It logs a warning when a binary
 from `MSB_PATH`, the configuration, or `PATH` differs from that
