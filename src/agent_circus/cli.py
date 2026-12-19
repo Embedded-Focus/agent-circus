@@ -1339,7 +1339,12 @@ def remove(
     for target in targets:
         sandbox_name = target.identity.sandbox_name
         try:
-            invoker.run(build_remove_args(sandbox_name, force=force))
+            if sdk_backend_selected():
+                run_async(
+                    create_gateway(_config.binary).remove(sandbox_name, force=force)
+                )
+            else:
+                invoker.run(build_remove_args(sandbox_name, force=force))
         except AgentCircusError as e:
             typer.echo(f"Error: {e}", err=True)
             raise typer.Exit(code=1) from e
@@ -5354,7 +5359,14 @@ def destroy(
         if not typer.confirm("Are you sure you want to continue?"):
             typer.echo("Aborted.")
             raise typer.Exit(code=0)
-    invoker.run(build_remove_args(name, force=True))
+    try:
+        if sdk_backend_selected():
+            run_async(create_gateway(config.binary).remove(name, force=True))
+        else:
+            invoker.run(build_remove_args(name, force=True))
+    except AgentCircusError as e:
+        typer.echo(f"Error: {e}", err=True)
+        raise typer.Exit(code=1) from e
     typer.echo(f"✓ Destroyed project {target.identity.project_name}")
     _finish_docker_volume(invoker, existing, volume, delete=volumes)
 

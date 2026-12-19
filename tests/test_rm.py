@@ -6,6 +6,7 @@ from types import SimpleNamespace
 from typing import ClassVar
 
 import pytest
+from fake_gateway import FakeGateway
 from typer.testing import CliRunner
 
 import agent_circus.cli as cli_module
@@ -105,6 +106,24 @@ def test_remove_defaults_to_workspace_project(tmp_path, fake_msb):
     project = name.removeprefix("agents-")
     assert f"✓ Removed project {project}" in result.output
     assert name not in result.output
+
+
+def test_remove_sdk_backend_removes_through_the_gateway(
+    tmp_path, fake_msb, monkeypatch
+):
+    """The sdk backend removes through gateway.remove(force=True)."""
+    monkeypatch.setenv("AGENT_CIRCUS_MSB_BACKEND", "sdk")
+    gateway = FakeGateway()
+    monkeypatch.setattr(cli_module, "create_gateway", lambda b: gateway)
+    name = existing_workspace_project(fake_msb, tmp_path)
+
+    result = runner.invoke(app, ["rm", "-f", "--workspace", str(tmp_path)])
+
+    assert result.exit_code == 0
+    assert gateway.remove_calls == [name]
+    assert not [c for c in fake_msb["calls"] if c[0] == "remove"]
+    # The target resolution (list + inspect) keeps the binary calls.
+    assert ["inspect", name, "--format", "json"] in fake_msb["calls"]
 
 
 def test_remove_explicit_project_names_are_host_wide(tmp_path, fake_msb):

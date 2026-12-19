@@ -1618,6 +1618,22 @@ def test_destroy_force_skips_prompt(tmp_path, fake_msb):
     assert ["remove", "--force", name] in fake_msb["calls"]
 
 
+def test_destroy_sdk_backend_removes_through_the_gateway(
+    tmp_path, fake_msb, monkeypatch
+):
+    """The sdk backend destroys through gateway.remove(force=True)."""
+    monkeypatch.setenv("AGENT_CIRCUS_MSB_BACKEND", "sdk")
+    gateway = FakeGateway()
+    monkeypatch.setattr(cli_module, "create_gateway", lambda b: gateway)
+    name = existing_workspace_project(fake_msb, tmp_path)
+
+    result = runner.invoke(app, ["destroy", "-f", "--workspace", str(tmp_path)])
+
+    assert result.exit_code == 0
+    assert gateway.remove_calls == [name]
+    assert not [c for c in fake_msb["calls"] if c[0] == "remove"]
+
+
 def test_destroy_stops_on_workspace_conflict(tmp_path, fake_msb):
     """A moved workspace does not destroy the sandbox left behind."""
     name = sandbox_name_for_workspace(tmp_path)
