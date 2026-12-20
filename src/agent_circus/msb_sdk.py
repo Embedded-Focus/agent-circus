@@ -301,23 +301,25 @@ class ShellSession:
         """Return the next PTY output chunk, or ``b""`` at the end.
 
         With ``tty=True`` the guest merges stderr into the PTY, so
-        every ``stdout`` event is terminal output.
+        every ``stdout`` event is terminal output. Non-output events
+        (for example a PID notification) are skipped, in a loop: a run
+        of them must not grow the call stack.
 
         :returns: Output bytes; ``b""`` when the session ended.
         :raises MsbCommandError: If the stream fails.
         """
         await self._ensure_started()
-        try:
-            event = await anext(self._events)
-        except StopAsyncIteration:
-            return b""
-        except MicrosandboxError as e:
-            raise _map_error("exec --tty", e) from e
-        if event.event_type == "stdout" and event.data:
-            return bytes(event.data)
-        if event.event_type in ("exited", "failed"):
-            return b""
-        return await self.read()
+        while True:
+            try:
+                event = await anext(self._events)
+            except StopAsyncIteration:
+                return b""
+            except MicrosandboxError as e:
+                raise _map_error("exec --tty", e) from e
+            if event.event_type == "stdout" and event.data:
+                return bytes(event.data)
+            if event.event_type in ("exited", "failed"):
+                return b""
 
     async def write(self, data: bytes) -> None:
         """Send browser input to the guest PTY.
