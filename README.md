@@ -223,6 +223,7 @@ The full documentation is in the [docs](docs/README.md) folder:
   writing your own
 - [Agents and Editors](docs/agents.md): running agents, skills, ACP
   sessions, the setup of editors, and execution traces
+- [Integrations](docs/integrations.md): project setup for Plannotator with Pi
 - [Configuration and Project Setup](docs/configuration.md): configuration
   files and keys, variables, secrets, hooks, and Docker in the sandbox
 - [Networking and Services](docs/networking.md): port forwarding, daemons,

@@ -10,6 +10,7 @@ and start your first sandbox, read
   writing your own
 - [Agents and Editors](agents.md): running agents, skills, ACP sessions,
   the setup of editors, and execution traces
+- [Integrations](integrations.md): project setup for Plannotator with Pi
 - [Configuration and Project Setup](configuration.md): configuration
   files and keys, variables, secrets, hooks, and Docker in the sandbox
 - [Networking and Services](networking.md): port forwarding, daemons,
