@@ -20,6 +20,7 @@ from agent_circus.exec_ import remove_guest_symlink_command
 from agent_circus.images import ImageEntry
 from agent_circus.msb_sdk import (
     BACKEND_ENV_VAR,
+    COPY_REPAIR_TIMEOUT_S,
     ExecOutcome,
     MsbSdkGateway,
     create_gateway,
@@ -1202,6 +1203,37 @@ class TestCopyFile:
         run_async(gateway.copy_file("a", "/host/f", "/root/f"))
 
         assert handle.fs.copy_calls == [("/host/f", "/root/f")]
+
+    def test_copy_bounds_the_repair_execs(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The mkdir and symlink-cleanup execs carry the repair timeout."""
+
+        class FailOnceFsOps(FakeFsOps):
+            """Copy calls that fail once, then succeed."""
+
+            def __init__(self) -> None:
+                super().__init__()
+                self.failed = False
+
+            async def copy_from_host(self, host_path: str, guest_path: str) -> None:
+                self.copy_calls.append((host_path, guest_path))
+                if not self.failed:
+                    self.failed = True
+                    raise FakeError("open: File exists")
+
+        sdk = make_fake_sdk()
+        handle = FakeSandboxHandle(sandbox_info("a", "running"), fs=FailOnceFsOps())
+        sdk.sandboxes["a"] = handle
+        gateway = make_gateway(monkeypatch, sdk)
+
+        run_async(gateway.copy_file("a", "/host/f", "/root/f"))
+
+        timeouts = [kwargs["timeout"] for _args, kwargs in handle.exec_calls]
+        assert timeouts == [
+            pytest.approx(COPY_REPAIR_TIMEOUT_S),
+            pytest.approx(COPY_REPAIR_TIMEOUT_S),
+        ]
 
     def test_copy_maps_a_sandbox_get_failure(
         self, monkeypatch: pytest.MonkeyPatch

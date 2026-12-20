@@ -215,6 +215,12 @@ GUEST_CA_BUNDLE = "/etc/ssl/certs/ca-certificates.crt"
 #: probing the guest bundle (which only the binary flag creates).
 TRUST_HOST_CAS_LABEL = "agent-circus.trust-host-cas"
 
+#: Seconds the copy repair execs (``mkdir -p``, stale-symlink cleanup)
+#: may take. Both are best-effort: a timed-out repair only logs, and
+#: the copy attempt still runs, so a hung guest cannot block the copy
+#: forever.
+COPY_REPAIR_TIMEOUT_S = 15.0
+
 
 def _volumes_from_specs(
     mounts: Sequence[tuple[str, str, bool]],
@@ -1007,6 +1013,7 @@ class MsbSdkGateway:
 
     async def copy_file(self, name: str, host_path: str, guest_path: str) -> None:
         """Copy one host file into the guest, the ``msb copy`` analogue.
+
         Host-verified facts (spike G4): ``fs.copy_from_host`` transfers
         single files only (a host directory raises ``IoError: io error:
         Is a directory``), does not create the guest parent (a missing
@@ -1019,7 +1026,10 @@ class MsbSdkGateway:
         symlink at the destination (an earlier binary ``msb copy`` of a
         host symlink leaves one) and retries once, like
         :func:`agent_circus.cli._copy_into_guest` does on the binary
-        path. Guest regular files are never removed.
+        path. Guest regular files are never removed. The two repair
+        execs carry :data:`COPY_REPAIR_TIMEOUT_S`, so a hung guest
+        command cannot block the copy forever; a timed-out repair only
+        logs and the copy attempt still runs.
 
         :param name: Sandbox name.
         :param host_path: Host file to copy.
@@ -1032,9 +1042,16 @@ class MsbSdkGateway:
             raise _map_error("copy", e) from e
         parent = str(PurePosixPath(guest_path).parent)
         # G4: copy_from_host does not create the parent; mkdir -p is
-        # idempotent, so create it before every copy.
+        # idempotent, so create it before every copy. The timeout keeps
+        # a hung guest from blocking the copy forever.
         try:
-            await _exec_on(sb, name, ["mkdir", "-p", parent], check=False)
+            await _exec_on(
+                sb,
+                name,
+                ["mkdir", "-p", parent],
+                check=False,
+                timeout=COPY_REPAIR_TIMEOUT_S,
+            )
         except MsbCommandError as e:
             logger.debug("Guest folder creation for %s failed: %s", parent, e)
         try:
@@ -1050,7 +1067,11 @@ class MsbSdkGateway:
             )
         try:
             await _exec_on(
-                sb, name, remove_guest_symlink_command(guest_path), check=False
+                sb,
+                name,
+                remove_guest_symlink_command(guest_path),
+                check=False,
+                timeout=COPY_REPAIR_TIMEOUT_S,
             )
         except MsbCommandError as e:
             logger.debug("Guest symlink cleanup for %s failed: %s", guest_path, e)
