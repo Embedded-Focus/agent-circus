@@ -7,7 +7,7 @@ import socket
 from itertools import pairwise
 from pathlib import Path
 from types import SimpleNamespace
-from typing import ClassVar
+from typing import Any, ClassVar
 
 import pytest
 from fake_gateway import FakeGateway, sandbox_entry
@@ -2607,10 +2607,14 @@ def test_stop_sync_failure_does_not_block_the_stop(tmp_path, fake_msb):
         json.dumps([{"name": name, "status": "Stopped"}]),
     ]
     original_run = cli_module.MsbInvoker.run
+    seen_kwargs: dict[str, Any] = {}
 
     def run_without_sync(self, args, **kwargs):
         if args[0] == "exec" and args[-1:] == ["sync"]:
-            raise MsbCommandError("exec failed", returncode=1)
+            seen_kwargs.update(kwargs)
+            # The timeout kills the process; invoker.run surfaces that
+            # as MsbCommandError.
+            raise MsbCommandError("exec timed out", returncode=-1)
         return original_run(self, args, **kwargs)
 
     monkeypatch = pytest.MonkeyPatch()
@@ -2621,6 +2625,8 @@ def test_stop_sync_failure_does_not_block_the_stop(tmp_path, fake_msb):
         monkeypatch.undo()
 
     assert result.exit_code == 0
+    # The sync's bound lives in the subprocess, not around the thread.
+    assert seen_kwargs.get("timeout") == cli_module.STOP_SYNC_TIMEOUT_S
     calls = fake_msb["calls"]
     kill = [i for i, c in enumerate(calls) if c[-3:] == ["sh", "-c", "kill -TERM 1"]]
     assert kill

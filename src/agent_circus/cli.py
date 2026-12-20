@@ -4890,21 +4890,22 @@ async def _run_stop_steps(
             )
         except MsbCommandError as e:
             logger.debug("Stopping the daemons in %s failed: %s", name, e)
-    # Flush the guest page cache before the init shutdown: ext4 keeps
-    # the inode of a file written seconds before the stop, so without a
-    # sync the file comes back empty after the next start (M10 finding,
-    # both backends). Best effort: a failed sync must not block the
-    # stop, and the forced stop would lose the data anyway.
+    # Flush the guest page cache before the init shutdown: ext4 likely
+    # keeps the inode of a file written seconds before the stop, so
+    # without a sync the file comes back empty after the next start
+    # (M10 finding, both backends; confirmed once M10 passes on the new
+    # build). Best effort: a failed sync must not block the stop, and
+    # the forced stop would lose the data anyway. The timeout goes to
+    # invoker.run, which kills the process on expiry; a wait_for around
+    # the thread would leave both running.
     try:
-        await asyncio.wait_for(
-            asyncio.to_thread(
-                invoker.run,
-                build_exec_args(name, ["sync"], tty=None),
-                check=False,
-            ),
-            STOP_SYNC_TIMEOUT_S,
+        await asyncio.to_thread(
+            invoker.run,
+            build_exec_args(name, ["sync"], tty=None),
+            check=False,
+            timeout=STOP_SYNC_TIMEOUT_S,
         )
-    except (MsbCommandError, OSError, TimeoutError) as e:
+    except MsbCommandError as e:
         logger.debug("Guest sync before stop of %s failed: %s", name, e)
     try:
         await asyncio.to_thread(
