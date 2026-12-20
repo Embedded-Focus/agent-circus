@@ -25,7 +25,9 @@ import asyncio
 import json
 import logging
 import os
+import sys
 from collections.abc import Coroutine, Mapping, Sequence
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal, Protocol, TypeVar
 
@@ -48,6 +50,38 @@ BackendName = Literal["sdk", "cli"]
 BACKEND_ENV_VAR = "AGENT_CIRCUS_MSB_BACKEND"
 
 T = TypeVar("T")
+
+
+@dataclass(frozen=True)
+class ExecOutcome:
+    """Result of one captured guest command, the ``msb exec`` analogue.
+
+    :ivar exit_code: Exit code of the guest command.
+    :ivar stdout: Guest stdout as text.
+    :ivar stderr: Guest stderr as text.
+    """
+
+    exit_code: int
+    stdout: str
+    stderr: str
+
+
+def _exec_failure_message(name: str, outcome: ExecOutcome) -> str:
+    """Build the failure message of a failed ``check`` exec.
+
+    The shape matches :meth:`agent_circus.msb.MsbInvoker.run` for the
+    same failure (``msb exec <name> failed with exit code N``), so
+    callers show the same text on both backends.
+
+    :param name: Sandbox name the command ran in.
+    :param outcome: The failed outcome.
+    :returns: The message, with the remediation hint appended when the
+        stderr matches one.
+    """
+    return (
+        f"msb exec {name} failed with exit code {outcome.exit_code}: "
+        f"{outcome.stderr.strip()}{remediation_hint(outcome.stderr)}"
+    )
 
 
 def _image_reference(image: Any) -> str | None:
@@ -412,6 +446,32 @@ class MsbGateway(Protocol):
 
     async def remove(self, name: str, *, force: bool = False) -> None: ...
 
+    async def exec(
+        self,
+        name: str,
+        command: Sequence[str],
+        *,
+        env: Mapping[str, str] | None = None,
+        workdir: str | None = None,
+        user: str | None = None,
+        stdin_bytes: bytes | None = None,
+        timeout: float | None = None,
+        check: bool = True,
+    ) -> ExecOutcome: ...
+
+    async def exec_pass_through(
+        self,
+        name: str,
+        command: Sequence[str],
+        *,
+        env: Mapping[str, str] | None = None,
+        workdir: str | None = None,
+        user: str | None = None,
+        timeout: float | None = None,
+        stdout: Any = None,
+        stderr: Any = None,
+    ) -> int: ...
+
     async def list_volumes(self) -> list[VolumeInfo]: ...
 
     async def list_images(self) -> list[ImageEntry]: ...
@@ -705,6 +765,153 @@ class MsbSdkGateway:
             await _sdk().Sandbox.remove(name)
         except MicrosandboxError as e:
             raise _map_error("remove --force" if force else "remove", e) from e
+
+    async def exec(
+        self,
+        name: str,
+        command: Sequence[str],
+        *,
+        env: Mapping[str, str] | None = None,
+        workdir: str | None = None,
+        user: str | None = None,
+        stdin_bytes: bytes | None = None,
+        timeout: float | None = None,
+        check: bool = True,
+    ) -> ExecOutcome:
+        """Run one captured guest command and collect its output.
+
+        The guest command's stdin is disconnected from the host
+        (``Stdin.null()``), so a probe cannot steal bytes from a
+        concurrent stream on the host stdin, exactly like
+        :meth:`agent_circus.msb.MsbInvoker.run` connects the child's
+        stdin to ``os.devnull``. *stdin_bytes* feeds fixed bytes to the
+        guest command instead (``Stdin.bytes``); host stdin stays
+        disconnected in both cases. There is no piped-host-stdin mode:
+        streaming stdin is the ACP path (Phase 5).
+
+        The command runs without a TTY (``tty=False``), like the
+        captured ``msb exec`` calls.
+
+        With ``check=True`` a non-zero exit raises
+        :class:`MsbCommandError` with the same message shape as the
+        invoker, so callers keep their error text on both backends.
+        Probes pass ``check=False`` and read ``exit_code``.
+
+        :param name: Sandbox name.
+        :param command: Command and arguments (the list that the argv
+            builders carry after the ``--`` separator).
+        :param env: Per-execution guest environment overrides.
+        :param workdir: Guest working directory.
+        :param user: Guest user.
+        :param stdin_bytes: Bytes to feed the guest command's stdin, or
+            ``None`` to disconnect stdin.
+        :param timeout: Seconds the SDK waits for the command; the
+            deadline goes into the native ``exec`` call, which stops
+            the work itself (no ``wait_for`` around a worker thread).
+            Whether a timed-out guest process is killed inside the
+            guest is not host-verified yet (Phase 4 check script).
+        :param check: Raise on a non-zero exit instead of returning.
+        :returns: Exit code, stdout, and stderr as text.
+        :raises MsbCommandError: If the SDK call fails, the deadline
+            expires, or ``check=True`` and the exit code is non-zero.
+        """
+        if not command:
+            raise ValueError("command must not be empty")
+        try:
+            sb: Any = await _sdk().Sandbox.get(name)
+            output: Any = await sb.exec(
+                command[0],
+                list(command[1:]),
+                cwd=workdir,
+                user=user,
+                env=dict(env) if env else None,
+                timeout=timeout,
+                # Isolation first (M19): the host stdin never reaches
+                # the guest command; fixed bytes ride Stdin.bytes().
+                stdin=(
+                    _sdk().Stdin.bytes(stdin_bytes)
+                    if stdin_bytes is not None
+                    else _sdk().Stdin.null()
+                ),
+            )
+        except MicrosandboxError as e:
+            raise _map_error("exec", e) from e
+        outcome = ExecOutcome(
+            exit_code=int(output.exit_code),
+            stdout=output.stdout_text,
+            stderr=output.stderr_text,
+        )
+        if check and outcome.exit_code != 0:
+            raise MsbCommandError(
+                _exec_failure_message(name, outcome),
+                returncode=outcome.exit_code,
+                stderr=outcome.stderr,
+            )
+        return outcome
+
+    async def exec_pass_through(
+        self,
+        name: str,
+        command: Sequence[str],
+        *,
+        env: Mapping[str, str] | None = None,
+        workdir: str | None = None,
+        user: str | None = None,
+        timeout: float | None = None,
+        stdout: Any = None,
+        stderr: Any = None,
+    ) -> int:
+        """Run a guest command and write its output out as it arrives.
+
+        The ``exec_stream`` events are written to *stdout* and *stderr*
+        (binary streams; the terminal buffers by default) chunk by
+        chunk, so a long-running command shows its output live, like
+        ``invoker.run(capture_output=False)`` did. The guest stdin is
+        disconnected (``Stdin.null()``); streaming host stdin is the
+        ACP path (Phase 5).
+
+        :param name: Sandbox name.
+        :param command: Command and arguments.
+        :param env: Per-execution guest environment overrides.
+        :param workdir: Guest working directory.
+        :param user: Guest user.
+        :param timeout: Seconds the SDK waits for the command; see
+            :meth:`exec` for the deadline semantics.
+        :param stdout: Binary stream for stdout chunks; defaults to
+            :data:`sys.stdout.buffer`.
+        :param stderr: Binary stream for stderr chunks; defaults to
+            :data:`sys.stderr.buffer`.
+        :returns: The guest command's exit code.
+        :raises MsbCommandError: If the SDK call fails.
+        """
+        if not command:
+            raise ValueError("command must not be empty")
+        out = sys.stdout.buffer if stdout is None else stdout
+        err = sys.stderr.buffer if stderr is None else stderr
+        try:
+            sb: Any = await _sdk().Sandbox.get(name)
+            handle: Any = await sb.exec_stream(
+                command[0],
+                list(command[1:]),
+                cwd=workdir,
+                user=user,
+                env=dict(env) if env else None,
+                timeout=timeout,
+                stdin=_sdk().Stdin.null(),
+            )
+            async for event in handle:
+                # The event type is a StrEnum member; comparing it with
+                # the plain value also matches the test fakes.
+                if event.event_type == "stdout" and event.data:
+                    out.write(event.data)
+                    out.flush()
+                elif event.event_type == "stderr" and event.data:
+                    err.write(event.data)
+                    err.flush()
+            code, _success = await handle.wait()
+            return int(code)
+        except MicrosandboxError as e:
+            raise _map_error("exec", e) from e
 
     async def list_volumes(self) -> list[VolumeInfo]:
         """List the host-level msb volumes.

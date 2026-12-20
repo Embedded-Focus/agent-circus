@@ -14,6 +14,7 @@ from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Any
 
 from agent_circus.images import ImageEntry
+from agent_circus.msb_sdk import ExecOutcome
 from agent_circus.sandbox import SandboxInfo, SandboxMetrics, VolumeInfo
 
 if TYPE_CHECKING:
@@ -108,6 +109,18 @@ class FakeGateway:
         self.boot_calls: list[dict[str, Any]] = []
         self.stop_calls: list[tuple[str, bool, float | None]] = []
         self.remove_calls: list[str] = []
+        #: Recorded exec calls, one dict per ``exec()``.
+        self.exec_calls: list[dict[str, Any]] = []
+        #: Outcomes (or exceptions) the next ``exec()`` calls return;
+        #: the last entry repeats when the queue runs empty.
+        self.exec_results: list[ExecOutcome | Exception] = []
+        #: Recorded pass-through exec calls, one dict per call.
+        self.pass_through_calls: list[dict[str, Any]] = []
+        #: Exit code the ``exec_pass_through()`` calls return.
+        self.pass_through_code: int = 0
+        #: Bytes written to the pass-through stdout and stderr streams.
+        self.pass_through_stdout: bytes = b""
+        self.pass_through_stderr: bytes = b""
 
     async def list_sandboxes(self, *, running_only: bool = False) -> list[SandboxInfo]:
         """Return the configured entries, filtered when asked."""
@@ -201,6 +214,83 @@ class FakeGateway:
     async def remove(self, name: str, *, force: bool = False) -> None:
         """Record a remove call."""
         self.remove_calls.append(name)
+
+    def _next_exec_result(self) -> ExecOutcome:
+        """Return the next configured exec outcome, or a successful one.
+
+        The first configured entry is served until another one follows
+        it, so a test that configures one outcome drives any number of
+        calls, and a test that configures several gets them in order.
+
+        :returns: The configured :class:`ExecOutcome`.
+        :raises Exception: The configured exception, re-raised.
+        """
+        if not self.exec_results:
+            return ExecOutcome(exit_code=0, stdout="", stderr="")
+        result = self.exec_results[0]
+        if len(self.exec_results) > 1:
+            self.exec_results.pop(0)
+        if isinstance(result, Exception):
+            raise result
+        return result
+
+    async def exec(
+        self,
+        name: str,
+        command: Sequence[str],
+        *,
+        env: Mapping[str, str] | None = None,
+        workdir: str | None = None,
+        user: str | None = None,
+        stdin_bytes: bytes | None = None,
+        timeout: float | None = None,
+        check: bool = True,
+    ) -> ExecOutcome:
+        """Record the call and return the next configured outcome."""
+        self.exec_calls.append(
+            {
+                "name": name,
+                "command": list(command),
+                "env": dict(env or {}),
+                "workdir": workdir,
+                "user": user,
+                "stdin_bytes": stdin_bytes,
+                "timeout": timeout,
+                "check": check,
+            }
+        )
+        return self._next_exec_result()
+
+    async def exec_pass_through(
+        self,
+        name: str,
+        command: Sequence[str],
+        *,
+        env: Mapping[str, str] | None = None,
+        workdir: str | None = None,
+        user: str | None = None,
+        timeout: float | None = None,
+        stdout: Any = None,
+        stderr: Any = None,
+    ) -> int:
+        """Record the call and write the configured bytes to the streams."""
+        self.pass_through_calls.append(
+            {
+                "name": name,
+                "command": list(command),
+                "env": dict(env or {}),
+                "workdir": workdir,
+                "user": user,
+                "timeout": timeout,
+            }
+        )
+        if stdout is not None and self.pass_through_stdout:
+            stdout.write(self.pass_through_stdout)
+            stdout.flush()
+        if stderr is not None and self.pass_through_stderr:
+            stderr.write(self.pass_through_stderr)
+            stderr.flush()
+        return self.pass_through_code
 
     async def list_volumes(self) -> list[VolumeInfo]:
         """Return the configured volumes."""

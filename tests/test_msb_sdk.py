@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import io
 import json
 import logging
 from datetime import UTC, datetime
@@ -9,6 +10,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 
+import microsandbox
 import pytest
 from microsandbox_core.errors import MicrosandboxError, SandboxNotFoundError
 
@@ -17,6 +19,7 @@ from agent_circus.exceptions import ConfigurationError, MsbCommandError
 from agent_circus.images import ImageEntry
 from agent_circus.msb_sdk import (
     BACKEND_ENV_VAR,
+    ExecOutcome,
     MsbSdkGateway,
     create_gateway,
     resolve_backend,
@@ -55,6 +58,52 @@ class FakeNamespace:
         self.__dict__.update(attrs)
 
 
+class FakeExecOutput:
+    """A fake SDK ``ExecOutput`` for a completed captured exec."""
+
+    def __init__(
+        self,
+        *,
+        exit_code: int = 0,
+        stdout_text: str = "",
+        stderr_text: str = "",
+    ) -> None:
+        self.exit_code = exit_code
+        self.stdout_text = stdout_text
+        self.stderr_text = stderr_text
+
+
+class FakeExecHandle:
+    """A fake SDK ``ExecHandle``: events in order, then ``wait()``.
+
+    :param events: ``(event_type, data)`` pairs emitted by the async
+        iteration; the types are the plain event names (the gateway
+        compares them case-sensitively with the values).
+    :param wait_result: The ``(exit_code, success)`` pair that
+        ``wait()`` returns after the events.
+    """
+
+    def __init__(
+        self,
+        events: list[tuple[str, bytes | None]] | None = None,
+        wait_result: tuple[int, bool] = (0, True),
+    ) -> None:
+        self.events = list(events or [])
+        self.wait_result = wait_result
+
+    def __aiter__(self) -> Any:
+        return self._iterate()
+
+    async def _iterate(self) -> Any:
+        for event_type, data in self.events:
+            # A plain string matches the gateway's comparison and the
+            # real StrEnum member, which equals its value.
+            yield SimpleNamespace(event_type=event_type, data=data)
+
+    async def wait(self) -> tuple[int, bool]:
+        return self.wait_result
+
+
 class FakeSandboxHandle:
     """A fake SDK ``Sandbox`` handle: info(), config(), stop(), kill()."""
 
@@ -67,6 +116,8 @@ class FakeSandboxHandle:
         kill_fails: bool = False,
         info_error: Exception | None = None,
         config_error: Exception | None = None,
+        exec_results: list[FakeExecOutput | Exception] | None = None,
+        stream_handles: list[FakeExecHandle | Exception] | None = None,
     ) -> None:
         self.info_result = info
         self.config_result = config if config is not None else {"spec": {"image": None}}
@@ -74,7 +125,43 @@ class FakeSandboxHandle:
         self.kill_fails = kill_fails
         self.info_error = info_error
         self.config_error = config_error
+        #: Outcomes (or exceptions) for successive ``exec()`` calls;
+        #: the last entry repeats when the queue runs empty.
+        self.exec_results = list(exec_results or [])
+        #: Handles (or exceptions) for successive ``exec_stream()``
+        #: calls; the last entry repeats when the queue runs empty.
+        self.stream_handles = list(stream_handles or [])
+        self.exec_calls: list[tuple[tuple[Any, ...], dict[str, Any]]] = []
         self.calls: list[tuple[str, tuple[Any, ...]]] = []
+
+    def _next(self, queue: list[Any]) -> Any:
+        """Return the next configured result, repeating the last one."""
+        result = queue[0]
+        if len(queue) > 1:
+            queue.pop(0)
+        return result
+
+    async def exec(
+        self, cmd: str, args: list[str] | None = None, **kwargs: Any
+    ) -> FakeExecOutput:
+        """Record the call and return the next configured outcome."""
+        self.calls.append(("exec", (cmd, args)))
+        self.exec_calls.append(((cmd, args), kwargs))
+        result = self._next(self.exec_results)
+        if isinstance(result, Exception):
+            raise result
+        return result
+
+    async def exec_stream(
+        self, cmd: str, args: list[str] | None = None, **kwargs: Any
+    ) -> FakeExecHandle:
+        """Record the call and return the next configured handle."""
+        self.calls.append(("exec_stream", (cmd, args)))
+        self.exec_calls.append(((cmd, args), kwargs))
+        result = self._next(self.stream_handles)
+        if isinstance(result, Exception):
+            raise result
+        return result
 
     async def info(self) -> dict[str, Any]:
         self.calls.append(("info", ()))
@@ -795,6 +882,215 @@ class TestLifecycle:
 
         assert handle.calls == []
         assert sdk.remove_calls == ["a"]
+
+
+class TestExec:
+    def test_exec_passes_the_command_and_returns_the_outcome(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        sdk = make_fake_sdk()
+        handle = FakeSandboxHandle(
+            sandbox_info("a", "running"),
+            exec_results=[
+                FakeExecOutput(exit_code=0, stdout_text="out", stderr_text="")
+            ],
+        )
+        sdk.sandboxes["a"] = handle
+        gateway = make_gateway(monkeypatch, sdk)
+
+        outcome = run_async(gateway.exec("a", ["docker", "info"]))
+
+        assert handle.exec_calls[0][0] == ("docker", ["info"])
+        assert outcome == ExecOutcome(exit_code=0, stdout="out", stderr="")
+
+    def test_exec_sends_stdin_null_by_default(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Host stdin stays disconnected, like the invoker's DEVNULL."""
+        sdk = make_fake_sdk()
+        handle = FakeSandboxHandle(
+            sandbox_info("a", "running"), exec_results=[FakeExecOutput()]
+        )
+        sdk.sandboxes["a"] = handle
+        gateway = make_gateway(monkeypatch, sdk)
+
+        run_async(gateway.exec("a", ["cat", "/proc/1/comm"]))
+
+        ((_, kwargs),) = [(args, kw) for args, kw in handle.exec_calls]
+        assert kwargs["stdin"] == microsandbox.Stdin.null()
+
+    def test_exec_sends_stdin_bytes_when_given(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        sdk = make_fake_sdk()
+        handle = FakeSandboxHandle(
+            sandbox_info("a", "running"), exec_results=[FakeExecOutput()]
+        )
+        sdk.sandboxes["a"] = handle
+        gateway = make_gateway(monkeypatch, sdk)
+
+        run_async(gateway.exec("a", ["cat"], stdin_bytes=b"payload"))
+
+        ((_, kwargs),) = [(args, kw) for args, kw in handle.exec_calls]
+        assert kwargs["stdin"] == microsandbox.Stdin.bytes(b"payload")
+
+    def test_exec_passes_env_workdir_user_and_timeout(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        sdk = make_fake_sdk()
+        handle = FakeSandboxHandle(
+            sandbox_info("a", "running"), exec_results=[FakeExecOutput()]
+        )
+        sdk.sandboxes["a"] = handle
+        gateway = make_gateway(monkeypatch, sdk)
+
+        run_async(
+            gateway.exec(
+                "a",
+                ["sh", "-c", "true"],
+                env={"FOO": "bar"},
+                workdir="/tmp",
+                user="node",
+                timeout=12.5,
+            )
+        )
+
+        ((_, kwargs),) = [(args, kw) for args, kw in handle.exec_calls]
+        assert kwargs["env"] == {"FOO": "bar"}
+        assert kwargs["cwd"] == "/tmp"
+        assert kwargs["user"] == "node"
+        assert kwargs["timeout"] == pytest.approx(12.5)
+
+    def test_exec_check_raises_the_invoker_message_shape(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        sdk = make_fake_sdk()
+        handle = FakeSandboxHandle(
+            sandbox_info("a", "running"),
+            exec_results=[FakeExecOutput(exit_code=3, stderr_text="boom\n")],
+        )
+        sdk.sandboxes["a"] = handle
+        gateway = make_gateway(monkeypatch, sdk)
+
+        with pytest.raises(MsbCommandError) as excinfo:
+            run_async(gateway.exec("a", ["false"]))
+
+        assert "msb exec a failed with exit code 3: boom" in str(excinfo.value)
+        assert excinfo.value.returncode == 3
+        assert excinfo.value.stderr == "boom\n"
+
+    def test_exec_check_false_returns_the_exit_code(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A probe reads exit_code instead of raising."""
+        sdk = make_fake_sdk()
+        handle = FakeSandboxHandle(
+            sandbox_info("a", "running"),
+            exec_results=[FakeExecOutput(exit_code=1, stderr_text="no")],
+        )
+        sdk.sandboxes["a"] = handle
+        gateway = make_gateway(monkeypatch, sdk)
+
+        outcome = run_async(gateway.exec("a", ["docker", "info"], check=False))
+
+        assert outcome.exit_code == 1
+
+    def test_exec_maps_sdk_errors(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        sdk = make_fake_sdk()
+        handle = FakeSandboxHandle(
+            sandbox_info("a", "running"), exec_results=[FakeError("exec refused")]
+        )
+        sdk.sandboxes["a"] = handle
+        gateway = make_gateway(monkeypatch, sdk)
+
+        with pytest.raises(MsbCommandError, match="msb exec failed"):
+            run_async(gateway.exec("a", ["true"]))
+
+    def test_exec_rejects_an_empty_command(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        sdk = make_fake_sdk()
+        gateway = make_gateway(monkeypatch, sdk)
+
+        with pytest.raises(ValueError, match="empty"):
+            run_async(gateway.exec("a", []))
+
+
+class TestExecPassThrough:
+    def test_pass_through_writes_events_and_returns_the_exit_code(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        sdk = make_fake_sdk()
+        handle = FakeSandboxHandle(
+            sandbox_info("a", "running"),
+            stream_handles=[
+                FakeExecHandle(
+                    [
+                        ("stdout", b"OUT1\n"),
+                        ("stderr", b"ERR1\n"),
+                        ("stdout", b"OUT2\n"),
+                    ],
+                    wait_result=(7, False),
+                )
+            ],
+        )
+        sdk.sandboxes["a"] = handle
+        gateway = make_gateway(monkeypatch, sdk)
+        out = io.BytesIO()
+        err = io.BytesIO()
+
+        code = run_async(
+            gateway.exec_pass_through("a", ["tail", "-F", "x"], stdout=out, stderr=err)
+        )
+
+        assert code == 7
+        assert out.getvalue() == b"OUT1\nOUT2\n"
+        assert err.getvalue() == b"ERR1\n"
+        ((args, kwargs),) = handle.exec_calls
+        assert args == ("tail", ["-F", "x"])
+        assert kwargs["stdin"] == microsandbox.Stdin.null()
+
+    def test_pass_through_defaults_to_the_terminal_streams(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        capsysbinary: pytest.CaptureFixture[bytes],
+    ) -> None:
+        sdk = make_fake_sdk()
+        handle = FakeSandboxHandle(
+            sandbox_info("a", "running"),
+            stream_handles=[
+                FakeExecHandle([("stdout", b"live\n")], wait_result=(0, True))
+            ],
+        )
+        sdk.sandboxes["a"] = handle
+        gateway = make_gateway(monkeypatch, sdk)
+
+        code = run_async(gateway.exec_pass_through("a", ["sh", "-c", "echo live"]))
+
+        assert code == 0
+        assert capsysbinary.readouterr().out == b"live\n"
+
+    def test_pass_through_maps_sdk_errors(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        sdk = make_fake_sdk()
+        handle = FakeSandboxHandle(
+            sandbox_info("a", "running"), stream_handles=[FakeError("stream refused")]
+        )
+        sdk.sandboxes["a"] = handle
+        gateway = make_gateway(monkeypatch, sdk)
+
+        with pytest.raises(MsbCommandError, match="msb exec failed"):
+            run_async(gateway.exec_pass_through("a", ["true"]))
+
+    def test_pass_through_rejects_an_empty_command(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        sdk = make_fake_sdk()
+        gateway = make_gateway(monkeypatch, sdk)
+
+        with pytest.raises(ValueError, match="empty"):
+            run_async(gateway.exec_pass_through("a", []))
 
 
 class TestVolumesAndImages:
