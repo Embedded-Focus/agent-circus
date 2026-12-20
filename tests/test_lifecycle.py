@@ -1420,6 +1420,31 @@ def test_up_probes_dockerd_when_reusing_running_sandbox(tmp_path, fake_msb):
     assert any("dockerd is ready" in message for message in debug_messages(records))
 
 
+def test_probe_dockerd_logs_the_wait_before_the_first_attempt(tmp_path, fake_msb):
+    """The probe can wait up to ~30 s; silence reads as a hang."""
+    _enable_docker(tmp_path)
+    with capture_cli_debug_records() as records:
+        result = runner.invoke(app, ["up", "--workspace", str(tmp_path)])
+    assert result.exit_code == 0
+    messages = [r.getMessage() for r in records]
+    assert any("Waiting for dockerd" in m for m in messages)
+    # The wait message carries the budget, so a long wait is explained.
+    wait_line = next(m for m in messages if "Waiting for dockerd" in m)
+    assert "2 s" in wait_line  # 1 attempt * 1.5 s in the fake, rounded
+
+
+def test_probe_dockerd_skips_the_wait_when_the_first_attempt_answers(
+    tmp_path, fake_msb
+):
+    """A ready dockerd never prints the wait warning path's failure."""
+    _enable_docker(tmp_path)
+    with capture_cli_debug_records() as records:
+        result = runner.invoke(app, ["up", "--workspace", str(tmp_path)])
+    assert result.exit_code == 0
+    messages = debug_messages(records)
+    assert not any("dockerd did not become ready" in m for m in messages)
+
+
 def test_up_logs_debug_when_dockerd_never_becomes_ready(tmp_path, fake_msb):
     """The dockerd-not-ready failure is a debug log, not user output."""
     _enable_docker(tmp_path)

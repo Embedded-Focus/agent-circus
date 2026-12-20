@@ -334,7 +334,10 @@ app.add_typer(image_app, name="image")
 logger = logging.getLogger(__name__)
 
 #: Budget for the post-boot/start dockerd readiness probe.
+#: Attempts the dockerd readiness probe makes before giving up.
 DOCKERD_PROBE_ATTEMPTS = 20
+
+#: Seconds to wait for one dockerd probe attempt before retrying.
 DOCKERD_PROBE_DELAY = 1.5
 
 #: Retry budget for the ``ssh-add -l`` probe while the guest bridge starts.
@@ -2220,6 +2223,13 @@ def _probe_dockerd(
     attempts = DOCKERD_PROBE_ATTEMPTS if attempts is None else attempts
     delay = DOCKERD_PROBE_DELAY if delay is None else delay
     last_error = ""
+    # One message before the loop, not per attempt: the probe can wait
+    # up to attempts * delay seconds, and silence reads as a hang.
+    logger.info(
+        "Waiting for dockerd to become ready in %s (up to %s s)...",
+        name,
+        round(attempts * delay),
+    )
     for attempt in range(attempts):
         result = invoker.run(
             build_exec_args(name, ["docker", "info"], tty=None), check=False
