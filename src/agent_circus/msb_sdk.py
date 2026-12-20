@@ -272,9 +272,10 @@ def _trust_host_cas_patches(environ: Mapping[str, str] | None = None) -> list[An
     """Build the pre-boot patch that ships the host CA bundle (G6b).
 
     The patch appends the host bundle to the guest bundle, matching the
-    binary ``--trust-host-cas`` behavior (host-verified: msb appends,
-    the guest ends with the image CAs plus the host CAs). A replace
-    would drop the image's own CAs.
+    binary ``--trust-host-cas`` behavior (expected: msb appends, so the
+    guest ends with the image CAs plus the host CAs; the M8 hashes only
+    proved that the former replace differed). A replace would drop the
+    image's own CAs.
 
     :param environ: Mapping for the bundle lookup; defaults to
         :data:`os.environ`.

@@ -333,7 +333,6 @@ app.add_typer(image_app, name="image")
 
 logger = logging.getLogger(__name__)
 
-#: Budget for the post-boot/start dockerd readiness probe.
 #: Attempts the dockerd readiness probe makes before giving up.
 DOCKERD_PROBE_ATTEMPTS = 20
 
@@ -2224,9 +2223,10 @@ def _probe_dockerd(
     delay = DOCKERD_PROBE_DELAY if delay is None else delay
     last_error = ""
     # One message before the loop, not per attempt: the probe can wait
-    # up to attempts * delay seconds, and silence reads as a hang.
+    # the delay budget plus the exec time of every attempt, so the real
+    # wait is longer; the message should not promise a maximum.
     logger.info(
-        "Waiting for dockerd to become ready in %s (up to %s s)...",
+        "Waiting for dockerd to become ready in %s (about %s s or more)...",
         name,
         round(attempts * delay),
     )

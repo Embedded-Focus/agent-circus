@@ -1431,6 +1431,7 @@ def test_probe_dockerd_logs_the_wait_before_the_first_attempt(tmp_path, fake_msb
     # The wait message carries the budget, so a long wait is explained.
     wait_line = next(m for m in messages if "Waiting for dockerd" in m)
     assert "2 s" in wait_line  # 1 attempt * 1.5 s in the fake, rounded
+    assert "or more" in wait_line  # the exec time adds on top
 
 
 def test_probe_dockerd_skips_the_wait_when_the_first_attempt_answers(
