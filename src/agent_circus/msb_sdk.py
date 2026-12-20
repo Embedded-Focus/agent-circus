@@ -87,7 +87,7 @@ def _sdk() -> Any:
 
 
 #: Guest path of the system CA bundle the ``trust_host_cas`` patch
-#: replaces (host-verified in spike G6b).
+#: appends to (host-verified in spike G6b; msb appends too).
 GUEST_CA_BUNDLE = "/etc/ssl/certs/ca-certificates.crt"
 
 #: Sandbox label that records the ``trust_host_cas`` boot setting. msb
@@ -271,16 +271,20 @@ def _host_ca_bundle(environ: Mapping[str, str] | None = None) -> Path:
 def _trust_host_cas_patches(environ: Mapping[str, str] | None = None) -> list[Any]:
     """Build the pre-boot patch that ships the host CA bundle (G6b).
 
+    The patch appends the host bundle to the guest bundle, matching the
+    binary ``--trust-host-cas`` behavior (host-verified: msb appends,
+    the guest ends with the image CAs plus the host CAs). A replace
+    would drop the image's own CAs.
+
     :param environ: Mapping for the bundle lookup; defaults to
         :data:`os.environ`.
-    :returns: One ``Patch.file`` replacing the guest system CA bundle
-        with the host bundle, so guest TLS clients trust at least what
-        the host trusts.
+    :returns: One ``Patch.append`` adding the host bundle to the guest
+        system CA bundle, so guest TLS clients trust at least what the
+        host trusts.
     :raises ConfigurationError: If no host bundle is readable.
     """
     bundle = _host_ca_bundle(environ)
-    data = bundle.read_bytes()
-    return [_sdk().Patch.file(GUEST_CA_BUNDLE, data, replace=True)]
+    return [_sdk().Patch.append(GUEST_CA_BUNDLE, bundle.read_text())]
 
 
 def _metrics_from_sdk(name: str, sample: Any) -> SandboxMetrics:
@@ -620,12 +624,13 @@ class MsbSdkGateway:
             *root_disk_kind* is set.
         :param init: Guest init path (the s6-overlay handoff), or
             ``None`` for the msb default.
-        :param trust_host_cas: Replace the guest CA bundle with the
-            host bundle before boot (G6). The boot also records the
-            setting as the :data:`TRUST_HOST_CAS_LABEL` sandbox label,
-            so the drift check can read it from the saved config; the
-            guest bundle file exists only after a binary
-            ``--trust-host-cas`` boot.
+        :param trust_host_cas: Append the host CA bundle to the guest
+            bundle before boot (G6; the binary flag appends too). The
+            boot also records the setting as the
+            :data:`TRUST_HOST_CAS_LABEL` sandbox label, so the drift
+            check can read it from the saved config; the
+            ``/.msb/tls/host-cas.pem`` marker file exists only after a
+            binary ``--trust-host-cas`` boot.
         :param vsock: Host Unix socket paths to guest port numbers.
         :raises ConfigurationError: If a setting cannot be mapped to
             the SDK (unknown network profile or protocol, a docker

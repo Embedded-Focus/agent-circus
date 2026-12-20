@@ -1108,8 +1108,10 @@ class TestBoot:
         ((_name, kwargs),) = sdk.boot_calls
         (patch,) = kwargs["patches"]
         assert patch._to_dict()["path"] == msb_sdk.GUEST_CA_BUNDLE
-        assert patch._to_dict()["replace"] is True
-        assert b"host" in patch._to_dict()["content"]
+        # The binary --trust-host-cas appends (M8: the guest ends with
+        # the image CAs plus the host CAs), so the patch appends too.
+        assert patch._to_dict()["kind"] == "append"
+        assert "host" in patch._to_dict()["content"]
         # The boot records the setting as a label, so the drift check
         # can read it from the saved config.
         assert kwargs["labels"] == {msb_sdk.TRUST_HOST_CAS_LABEL: "true"}
