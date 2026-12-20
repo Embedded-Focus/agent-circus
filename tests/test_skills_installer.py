@@ -369,3 +369,39 @@ def test_installer_releases_the_lock_after_a_failing_run(installer) -> None:
         cast(MsbInvoker, FakeInvoker(Path("/fake"))), config, ["list"]
     )
     assert (first, second) == (3, 0)
+
+
+def test_installer_sdk_backend_boots_and_removes_through_the_gateway(
+    installer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """On the sdk backend, the lifecycle calls go through the gateway.
+
+    The interactive ``skills`` exec stays on the binary invoker until
+    Phase 5 (attach).
+    """
+    from fake_gateway import FakeGateway
+
+    import agent_circus.skills_installer as skills_module
+
+    behavior, config, store = installer
+    gateway = FakeGateway()
+    monkeypatch.setenv("AGENT_CIRCUS_MSB_BACKEND", "sdk")
+    monkeypatch.setattr(skills_module, "create_gateway", lambda *_a, **_k: gateway)
+
+    rc = run_skills_installer(
+        cast(MsbInvoker, FakeInvoker(Path("/fake"))), config, ["add", "owner/repo"]
+    )
+
+    assert rc == 0
+    boot = gateway.boot_calls[0]
+    assert boot["name"] == "circus-skills"
+    assert boot["image"] == "localhost/agent-circus-base:abababababab"
+    assert boot["memory_mib"] == 4096
+    assert boot["env"] == {"DISABLE_TELEMETRY": "1", "DO_NOT_TRACK": "1"}
+    assert boot["workdir"] == "/root"
+    assert boot["mounts"] == [(str(store / ".agents"), "/root/.agents", False)]
+    # The skills CLI itself runs interactively on the binary invoker.
+    kinds = _kinds(behavior["calls"])
+    assert kinds == ["image", "exec"]
+    assert behavior["calls"][-1][1] == "exec"
+    assert gateway.remove_calls == ["circus-skills"]

@@ -10,6 +10,7 @@ store. This module is the orchestration layer: the typer command in
 
 from __future__ import annotations
 
+import asyncio
 import fcntl
 import logging
 import subprocess
@@ -23,13 +24,21 @@ from .config import INIT_NONE, AgentCircusConfig
 from .exceptions import AgentCircusError, OciError
 from .exec_ import build_exec_args
 from .msb import MsbCommandError, MsbInvoker
+from .msb_sdk import (
+    MsbGateway,
+    create_gateway,
+    run_async,
+    sdk_backend_selected,
+)
 from .oci.blobs import BlobCache, default_blob_cache_dir
 from .oci.state import default_state_path
 from .sandbox import (
     build_list_args,
     build_remove_args,
     build_run_args,
+    parse_root_disk_spec,
     parse_sandbox_list_output,
+    parse_size_mib,
 )
 from .system_skills import (
     INSTALLER_ENV,
@@ -143,31 +152,113 @@ def run_skills_installer(
             f"cannot create the system skill store {store}: {e}"
         ) from e
     with installer_lock(installer_lock_path()):
+        gateway = create_gateway() if sdk_backend_selected() else None
         try:
-            result = invoker.run(build_list_args(running_only=False))
-            sandboxes = parse_sandbox_list_output(result.stdout)
+            returncode = run_async(
+                _run_locked(invoker, gateway, config, image_tag, store, command)
+            )
         except AgentCircusError as e:
             raise InstallerError(str(e)) from e
-        # The lock is held, so any leftover installer sandbox is from a
-        # dead run: remove it whatever its status.
-        if any(s.name == INSTALLER_SANDBOX_NAME for s in sandboxes):
-            try:
-                invoker.run(build_remove_args(INSTALLER_SANDBOX_NAME, force=True))
-            except AgentCircusError as e:
-                raise InstallerError(
-                    "cannot remove the leftover installer sandbox "
-                    f"{INSTALLER_SANDBOX_NAME}: {e}"
-                ) from e
-        logger.info(
-            "Running the skills CLI in sandbox %s (store: %s)...",
-            INSTALLER_SANDBOX_NAME,
-            store,
-        )
-        # The boot is inside the try: a failed or interrupted boot can leave
-        # the sandbox behind, and the finally block removes it.
+    return returncode
+
+
+async def _run_locked(
+    invoker: MsbInvoker,
+    gateway: MsbGateway | None,
+    config: AgentCircusConfig,
+    image_tag: str,
+    store: Path,
+    command: Sequence[str],
+) -> int:
+    """Run the installer sandbox lifecycle while the host lock is held.
+
+    The list, the leftover removal, and the boot go through the gateway
+    on the sdk backend and through the binary invoker in a worker
+    thread on the cli backend. The ``skills`` CLI itself runs
+    interactively on the binary invoker: an interactive session moves
+    to ``sb.attach`` in Phase 5.
+
+    :param invoker: Invoker bound to the resolved msb binary (cli
+        backend).
+    :param gateway: SDK gateway, or ``None`` on the cli backend.
+    :param config: Resolved agent-circus configuration.
+    :param image_tag: Tag of the stored base image to boot.
+    :param store: System skill store root.
+    :param command: Guest command of the ``skills`` CLI run.
+    :returns: Exit code of the ``skills`` CLI.
+    :raises InstallerError: When the list, the leftover removal, or the
+        boot fails.
+    """
+    try:
+        if gateway is not None:
+            sandboxes = await gateway.list_sandboxes(running_only=False)
+        else:
+            result = await asyncio.to_thread(
+                invoker.run, build_list_args(running_only=False)
+            )
+            sandboxes = parse_sandbox_list_output(result.stdout)
+    except AgentCircusError as e:
+        raise InstallerError(str(e)) from e
+    # The lock is held, so any leftover installer sandbox is from a
+    # dead run: remove it whatever its status.
+    if any(s.name == INSTALLER_SANDBOX_NAME for s in sandboxes):
         try:
-            try:
-                invoker.run(
+            if gateway is not None:
+                await gateway.remove(INSTALLER_SANDBOX_NAME, force=True)
+            else:
+                await asyncio.to_thread(
+                    invoker.run,
+                    build_remove_args(INSTALLER_SANDBOX_NAME, force=True),
+                )
+        except AgentCircusError as e:
+            raise InstallerError(
+                "cannot remove the leftover installer sandbox "
+                f"{INSTALLER_SANDBOX_NAME}: {e}"
+            ) from e
+    logger.info(
+        "Running the skills CLI in sandbox %s (store: %s)...",
+        INSTALLER_SANDBOX_NAME,
+        store,
+    )
+    # The boot is inside the try: a failed or interrupted boot can leave
+    # the sandbox behind, and the finally block removes it.
+    try:
+        try:
+            if gateway is not None:
+                memory_mib = parse_size_mib(config.sandbox.memory)
+                if memory_mib is None:
+                    raise InstallerError(
+                        "cannot parse msb.sandbox.memory "
+                        f"{config.sandbox.memory!r} as a size"
+                    )
+                root_disk_kind, root_disk_size_mib = (
+                    parse_root_disk_spec(config.sandbox.root_disk)
+                    if config.sandbox.root_disk
+                    else (None, None)
+                )
+                await gateway.boot(
+                    INSTALLER_SANDBOX_NAME,
+                    image=image_tag,
+                    memory_mib=memory_mib,
+                    cpus=config.sandbox.cpus,
+                    mounts=[
+                        (host, guest, False) for host, guest in installer_mounts(store)
+                    ],
+                    network_mode=config.network.mode,
+                    init=(
+                        None
+                        if config.sandbox.init == INIT_NONE
+                        else config.sandbox.init
+                    ),
+                    root_disk_kind=root_disk_kind,
+                    root_disk_size_mib=root_disk_size_mib,
+                    trust_host_cas=config.network.trust_host_cas,
+                    env=INSTALLER_ENV,
+                    workdir="/root",
+                )
+            else:
+                await asyncio.to_thread(
+                    invoker.run,
                     build_run_args(
                         name=INSTALLER_SANDBOX_NAME,
                         image=image_tag,
@@ -183,29 +274,33 @@ def run_skills_installer(
                         trust_host_cas=config.network.trust_host_cas,
                         env=INSTALLER_ENV,
                         workdir="/root",
-                    )
+                    ),
                 )
-            except AgentCircusError as e:
-                raise InstallerError(
-                    f"cannot boot the installer sandbox {INSTALLER_SANDBOX_NAME}: {e}"
-                ) from e
-            tty = True if sys.stdin.isatty() and sys.stdout.isatty() else None
-            argv = [
-                str(invoker.binary),
-                *build_exec_args(
-                    INSTALLER_SANDBOX_NAME, command, workdir="/root", tty=tty
-                ),
-            ]
-            returncode = subprocess.run(argv, check=False).returncode
-        finally:
-            try:
-                invoker.run(
-                    build_remove_args(INSTALLER_SANDBOX_NAME, force=True), check=False
+        except AgentCircusError as e:
+            raise InstallerError(
+                f"cannot boot the installer sandbox {INSTALLER_SANDBOX_NAME}: {e}"
+            ) from e
+        tty = True if sys.stdin.isatty() and sys.stdout.isatty() else None
+        argv = [
+            str(invoker.binary),
+            *build_exec_args(
+                INSTALLER_SANDBOX_NAME, list(command), workdir="/root", tty=tty
+            ),
+        ]
+        return (await asyncio.to_thread(subprocess.run, argv, check=False)).returncode
+    finally:
+        try:
+            if gateway is not None:
+                await gateway.remove(INSTALLER_SANDBOX_NAME, force=True)
+            else:
+                await asyncio.to_thread(
+                    invoker.run,
+                    build_remove_args(INSTALLER_SANDBOX_NAME, force=True),
+                    check=False,
                 )
-            except AgentCircusError as e:
-                logger.debug(
-                    "Removing the installer sandbox %s failed: %s",
-                    INSTALLER_SANDBOX_NAME,
-                    e,
-                )
-    return returncode
+        except AgentCircusError as e:
+            logger.debug(
+                "Removing the installer sandbox %s failed: %s",
+                INSTALLER_SANDBOX_NAME,
+                e,
+            )
