@@ -121,6 +121,11 @@ class FakeGateway:
         #: Bytes written to the pass-through stdout and stderr streams.
         self.pass_through_stdout: bytes = b""
         self.pass_through_stderr: bytes = b""
+        #: Recorded copy calls as ``(name, host_path, guest_path)``.
+        self.copy_calls: list[tuple[str, str, str]] = []
+        #: Exceptions for successive ``copy_file()`` calls; the last one
+        #: repeats when the queue runs empty.
+        self.copy_errors: list[Exception] = []
 
     async def list_sandboxes(self, *, running_only: bool = False) -> list[SandboxInfo]:
         """Return the configured entries, filtered when asked."""
@@ -291,6 +296,15 @@ class FakeGateway:
             stderr.write(self.pass_through_stderr)
             stderr.flush()
         return self.pass_through_code
+
+    async def copy_file(self, name: str, host_path: str, guest_path: str) -> None:
+        """Record the call and raise the next configured error."""
+        self.copy_calls.append((name, host_path, guest_path))
+        if self.copy_errors:
+            result = self.copy_errors[0]
+            if len(self.copy_errors) > 1:
+                self.copy_errors.pop(0)
+            raise result
 
     async def list_volumes(self) -> list[VolumeInfo]:
         """Return the configured volumes."""

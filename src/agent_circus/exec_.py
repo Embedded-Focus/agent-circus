@@ -217,8 +217,26 @@ def build_remove_guest_symlink_args(name: str, guest_path: str) -> list[str]:
     :param guest_path: Absolute guest path of the copy destination.
     :returns: Argv list for :class:`agent_circus.msb.MsbInvoker`.
     """
-    script = 'if [ -L "$1" ]; then rm -f "$1"; fi'
-    return build_exec_args(name, ["sh", "-c", script, "sh", guest_path], tty=None)
+    return build_exec_args(name, remove_guest_symlink_command(guest_path), tty=None)
+
+
+#: Guest script removing a path only when it is a symlink (see
+#: :func:`build_remove_guest_symlink_args` for the full contract).
+_REMOVE_GUEST_SYMLINK_SCRIPT = 'if [ -L "$1" ]; then rm -f "$1"; fi'
+
+
+def remove_guest_symlink_command(guest_path: str) -> list[str]:
+    """Return the guest command removing a symlink at *guest_path*.
+
+    The command part of :func:`build_remove_guest_symlink_args`, for
+    callers that hand commands to the SDK gateway instead of argv to
+    the invoker.
+
+    :param guest_path: Absolute guest path of the copy destination.
+    :returns: Command list for
+        :meth:`agent_circus.msb_sdk.MsbGateway.exec`.
+    """
+    return ["sh", "-c", _REMOVE_GUEST_SYMLINK_SCRIPT, "sh", guest_path]
 
 
 def build_host_cas_probe_args(name: str) -> list[str]:

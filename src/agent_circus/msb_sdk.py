@@ -28,7 +28,7 @@ import os
 import sys
 from collections.abc import Coroutine, Mapping, Sequence
 from dataclasses import dataclass
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any, Literal, Protocol, TypeVar
 
 import microsandbox
@@ -36,6 +36,7 @@ from microsandbox_core._native import set_runtime_msb_path
 from microsandbox_core.errors import MicrosandboxError, SandboxNotFoundError
 
 from .exceptions import ConfigurationError, MsbCommandError
+from .exec_ import remove_guest_symlink_command
 from .images import ImageEntry
 from .msb import remediation_hint, resolve_msb_binary
 from .sandbox import SandboxInfo, SandboxMetrics, VolumeInfo
@@ -82,6 +83,71 @@ def _exec_failure_message(name: str, outcome: ExecOutcome) -> str:
         f"msb exec {name} failed with exit code {outcome.exit_code}: "
         f"{outcome.stderr.strip()}{remediation_hint(outcome.stderr)}"
     )
+
+
+async def _exec_on(
+    sb: Any,
+    name: str,
+    command: Sequence[str],
+    *,
+    env: Mapping[str, str] | None = None,
+    workdir: str | None = None,
+    user: str | None = None,
+    stdin_bytes: bytes | None = None,
+    timeout: float | None = None,
+    check: bool = True,
+) -> ExecOutcome:
+    """Run one captured guest command on an existing sandbox handle.
+
+    The native call and the outcome conversion behind
+    :meth:`MsbSdkGateway.exec`; callers that already hold the handle
+    (for example :meth:`MsbSdkGateway.copy_file`) reuse it instead of
+    fetching the sandbox again.
+
+    :param sb: SDK ``Sandbox`` handle.
+    :param name: Sandbox name, for the failure message.
+    :param command: Command and arguments.
+    :param env: Per-execution guest environment overrides.
+    :param workdir: Guest working directory.
+    :param user: Guest user.
+    :param stdin_bytes: Bytes to feed the guest command's stdin, or
+        ``None`` to disconnect stdin.
+    :param timeout: Seconds the SDK waits for the command.
+    :param check: Raise on a non-zero exit instead of returning.
+    :returns: Exit code, stdout, and stderr as text.
+    :raises MsbCommandError: If the SDK call fails or ``check=True``
+        and the exit code is non-zero.
+    """
+    try:
+        output: Any = await sb.exec(
+            command[0],
+            list(command[1:]),
+            cwd=workdir,
+            user=user,
+            env=dict(env) if env else None,
+            timeout=timeout,
+            # Isolation first (M19): the host stdin never reaches the
+            # guest command; fixed bytes ride Stdin.bytes().
+            stdin=(
+                _sdk().Stdin.bytes(stdin_bytes)
+                if stdin_bytes is not None
+                else _sdk().Stdin.null()
+            ),
+        )
+    except MicrosandboxError as e:
+        raise _map_error("exec", e) from e
+    outcome = ExecOutcome(
+        exit_code=int(output.exit_code),
+        stdout=output.stdout_text,
+        stderr=output.stderr_text,
+    )
+    if check and outcome.exit_code != 0:
+        raise MsbCommandError(
+            _exec_failure_message(name, outcome),
+            returncode=outcome.exit_code,
+            stderr=outcome.stderr,
+        )
+    return outcome
 
 
 def _image_reference(image: Any) -> str | None:
@@ -472,6 +538,8 @@ class MsbGateway(Protocol):
         stderr: Any = None,
     ) -> int: ...
 
+    async def copy_file(self, name: str, host_path: str, guest_path: str) -> None: ...
+
     async def list_volumes(self) -> list[VolumeInfo]: ...
 
     async def list_images(self) -> list[ImageEntry]: ...
@@ -819,35 +887,19 @@ class MsbSdkGateway:
             raise ValueError("command must not be empty")
         try:
             sb: Any = await _sdk().Sandbox.get(name)
-            output: Any = await sb.exec(
-                command[0],
-                list(command[1:]),
-                cwd=workdir,
-                user=user,
-                env=dict(env) if env else None,
-                timeout=timeout,
-                # Isolation first (M19): the host stdin never reaches
-                # the guest command; fixed bytes ride Stdin.bytes().
-                stdin=(
-                    _sdk().Stdin.bytes(stdin_bytes)
-                    if stdin_bytes is not None
-                    else _sdk().Stdin.null()
-                ),
-            )
         except MicrosandboxError as e:
             raise _map_error("exec", e) from e
-        outcome = ExecOutcome(
-            exit_code=int(output.exit_code),
-            stdout=output.stdout_text,
-            stderr=output.stderr_text,
+        return await _exec_on(
+            sb,
+            name,
+            command,
+            env=env,
+            workdir=workdir,
+            user=user,
+            stdin_bytes=stdin_bytes,
+            timeout=timeout,
+            check=check,
         )
-        if check and outcome.exit_code != 0:
-            raise MsbCommandError(
-                _exec_failure_message(name, outcome),
-                returncode=outcome.exit_code,
-                stderr=outcome.stderr,
-            )
-        return outcome
 
     async def exec_pass_through(
         self,
@@ -912,6 +964,61 @@ class MsbSdkGateway:
             return int(code)
         except MicrosandboxError as e:
             raise _map_error("exec", e) from e
+
+    async def copy_file(self, name: str, host_path: str, guest_path: str) -> None:
+        """Copy one host file into the guest, the ``msb copy`` analogue.
+
+        Host-verified facts (spike G4): ``fs.copy_from_host`` transfers
+        single files only (a host directory raises ``IoError: io error:
+        Is a directory``), does not create the guest parent (a missing
+        parent raises ``FilesystemError: open: No such file or
+        directory``), and normalizes modes to 644, so callers keep
+        their chmod-after-copy steps.
+
+        This method creates the guest parent first (``mkdir -p``, best
+        effort), copies the file, and on a copy failure removes a stale
+        symlink at the destination (an earlier binary ``msb copy`` of a
+        host symlink leaves one) and retries once, like
+        :func:`agent_circus.cli._copy_into_guest` does on the binary
+        path. Guest regular files are never removed.
+
+        :param name: Sandbox name.
+        :param host_path: Host file to copy.
+        :param guest_path: Absolute guest destination path.
+        :raises MsbCommandError: If the copy fails after the retry.
+        """
+        try:
+            sb: Any = await _sdk().Sandbox.get(name)
+        except MicrosandboxError as e:
+            raise _map_error("copy", e) from e
+        parent = str(PurePosixPath(guest_path).parent)
+        # G4: copy_from_host does not create the parent; mkdir -p is
+        # idempotent, so create it before every copy.
+        try:
+            await _exec_on(sb, name, ["mkdir", "-p", parent], check=False)
+        except MsbCommandError as e:
+            logger.debug("Guest folder creation for %s failed: %s", parent, e)
+        try:
+            await sb.fs.copy_from_host(host_path, guest_path)
+            return
+        except MicrosandboxError as first_error:
+            logger.debug(
+                "Copy of %s to %s failed (%s); removing a stale guest "
+                "symlink and retrying",
+                host_path,
+                guest_path,
+                first_error,
+            )
+        try:
+            await _exec_on(
+                sb, name, remove_guest_symlink_command(guest_path), check=False
+            )
+        except MsbCommandError as e:
+            logger.debug("Guest symlink cleanup for %s failed: %s", guest_path, e)
+        try:
+            await sb.fs.copy_from_host(host_path, guest_path)
+        except MicrosandboxError as e:
+            raise _map_error("copy", e) from e
 
     async def list_volumes(self) -> list[VolumeInfo]:
         """List the host-level msb volumes.

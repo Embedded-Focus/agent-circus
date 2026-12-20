@@ -290,6 +290,19 @@ def test_build_remove_guest_symlink_args_passes_path_as_argument():
     assert '[ -L "$1" ]' in script
 
 
+def test_remove_guest_symlink_command_matches_the_argv_tail():
+    from agent_circus.exec_ import (
+        build_remove_guest_symlink_args,
+        remove_guest_symlink_command,
+    )
+
+    # The SDK gateway runs the command part of the argv builder, so
+    # both backends run the same guest script.
+    guest_path = "/root/.gitconfig"
+    args = build_remove_guest_symlink_args("agents-x", guest_path)
+    assert args[args.index("--") + 1 :] == remove_guest_symlink_command(guest_path)
+
+
 def test_remove_guest_symlink_script_removes_only_symlinks(tmp_path):
     import subprocess
 

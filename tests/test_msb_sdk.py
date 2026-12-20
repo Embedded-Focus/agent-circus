@@ -16,6 +16,7 @@ from microsandbox_core.errors import MicrosandboxError, SandboxNotFoundError
 
 from agent_circus import msb_sdk
 from agent_circus.exceptions import ConfigurationError, MsbCommandError
+from agent_circus.exec_ import remove_guest_symlink_command
 from agent_circus.images import ImageEntry
 from agent_circus.msb_sdk import (
     BACKEND_ENV_VAR,
@@ -104,6 +105,27 @@ class FakeExecHandle:
         return self.wait_result
 
 
+class FakeFsOps:
+    """A fake SDK ``SandboxFsOps`` recording ``copy_from_host`` calls.
+
+    :param errors: Exceptions for successive copy calls; the last one
+        repeats when the queue runs empty.
+    """
+
+    def __init__(self, errors: list[Exception] | None = None) -> None:
+        self.copy_calls: list[tuple[str, str]] = []
+        self.copy_errors = list(errors or [])
+
+    async def copy_from_host(self, host_path: str, guest_path: str) -> None:
+        """Record the call and raise the next configured error."""
+        self.copy_calls.append((host_path, guest_path))
+        if self.copy_errors:
+            result = self.copy_errors[0]
+            if len(self.copy_errors) > 1:
+                self.copy_errors.pop(0)
+            raise result
+
+
 class FakeSandboxHandle:
     """A fake SDK ``Sandbox`` handle: info(), config(), stop(), kill()."""
 
@@ -118,6 +140,7 @@ class FakeSandboxHandle:
         config_error: Exception | None = None,
         exec_results: list[FakeExecOutput | Exception] | None = None,
         stream_handles: list[FakeExecHandle | Exception] | None = None,
+        fs: FakeFsOps | None = None,
     ) -> None:
         self.info_result = info
         self.config_result = config if config is not None else {"spec": {"image": None}}
@@ -125,6 +148,7 @@ class FakeSandboxHandle:
         self.kill_fails = kill_fails
         self.info_error = info_error
         self.config_error = config_error
+        self.fs = fs if fs is not None else FakeFsOps()
         #: Outcomes (or exceptions) for successive ``exec()`` calls;
         #: the last entry repeats when the queue runs empty.
         self.exec_results = list(exec_results or [])
@@ -135,7 +159,13 @@ class FakeSandboxHandle:
         self.calls: list[tuple[str, tuple[Any, ...]]] = []
 
     def _next(self, queue: list[Any]) -> Any:
-        """Return the next configured result, repeating the last one."""
+        """Return the next configured result, repeating the last one.
+
+        :returns: The next entry, or ``None`` when nothing is
+            configured; the callers substitute their defaults.
+        """
+        if not queue:
+            return None
         result = queue[0]
         if len(queue) > 1:
             queue.pop(0)
@@ -148,6 +178,8 @@ class FakeSandboxHandle:
         self.calls.append(("exec", (cmd, args)))
         self.exec_calls.append(((cmd, args), kwargs))
         result = self._next(self.exec_results)
+        if result is None:
+            result = FakeExecOutput()
         if isinstance(result, Exception):
             raise result
         return result
@@ -159,6 +191,8 @@ class FakeSandboxHandle:
         self.calls.append(("exec_stream", (cmd, args)))
         self.exec_calls.append(((cmd, args), kwargs))
         result = self._next(self.stream_handles)
+        if result is None:
+            result = FakeExecHandle()
         if isinstance(result, Exception):
             raise result
         return result
@@ -1091,6 +1125,92 @@ class TestExecPassThrough:
 
         with pytest.raises(ValueError, match="empty"):
             run_async(gateway.exec_pass_through("a", []))
+
+
+class TestCopyFile:
+    def test_copy_creates_the_parent_then_copies(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        sdk = make_fake_sdk()
+        handle = FakeSandboxHandle(sandbox_info("a", "running"))
+        sdk.sandboxes["a"] = handle
+        gateway = make_gateway(monkeypatch, sdk)
+
+        run_async(gateway.copy_file("a", "/host/file", "/root/.config/app.conf"))
+
+        assert handle.exec_calls[0][0] == ("mkdir", ["-p", "/root/.config"])
+        assert handle.fs.copy_calls == [("/host/file", "/root/.config/app.conf")]
+
+    def test_copy_retries_once_after_removing_a_stale_symlink(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """An earlier binary msb copy leaves a symlink; remove and retry."""
+
+        class FailOnceFsOps(FakeFsOps):
+            """Copy calls that fail once, then succeed."""
+
+            def __init__(self) -> None:
+                super().__init__()
+                self.failed = False
+
+            async def copy_from_host(self, host_path: str, guest_path: str) -> None:
+                self.copy_calls.append((host_path, guest_path))
+                if not self.failed:
+                    self.failed = True
+                    raise FakeError("open: File exists")
+
+        sdk = make_fake_sdk()
+        handle = FakeSandboxHandle(sandbox_info("a", "running"), fs=FailOnceFsOps())
+        sdk.sandboxes["a"] = handle
+        gateway = make_gateway(monkeypatch, sdk)
+
+        run_async(gateway.copy_file("a", "/host/link-target", "/root/x"))
+
+        # Flatten the recorded (cmd, args) pairs into command lists.
+        commands = [[cmd, *args] for (cmd, args), _kwargs in handle.exec_calls]
+        assert commands[0] == ["mkdir", "-p", "/root"]
+        assert commands[1] == remove_guest_symlink_command("/root/x")
+        assert len(handle.fs.copy_calls) == 2
+
+    def test_copy_raises_after_the_second_failure(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        sdk = make_fake_sdk()
+        handle = FakeSandboxHandle(
+            sandbox_info("a", "running"),
+            fs=FakeFsOps(errors=[FakeError("first"), FakeError("second")]),
+        )
+        sdk.sandboxes["a"] = handle
+        gateway = make_gateway(monkeypatch, sdk)
+
+        with pytest.raises(MsbCommandError, match="msb copy failed"):
+            run_async(gateway.copy_file("a", "/host/f", "/root/f"))
+
+        assert len(handle.fs.copy_calls) == 2
+
+    def test_copy_continues_when_the_parent_mkdir_fails(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        sdk = make_fake_sdk()
+        handle = FakeSandboxHandle(
+            sandbox_info("a", "running"),
+            exec_results=[FakeError("mkdir refused")],
+        )
+        sdk.sandboxes["a"] = handle
+        gateway = make_gateway(monkeypatch, sdk)
+
+        run_async(gateway.copy_file("a", "/host/f", "/root/f"))
+
+        assert handle.fs.copy_calls == [("/host/f", "/root/f")]
+
+    def test_copy_maps_a_sandbox_get_failure(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        sdk = make_fake_sdk()
+        gateway = make_gateway(monkeypatch, sdk)
+
+        with pytest.raises(MsbCommandError, match="msb copy failed"):
+            run_async(gateway.copy_file("missing", "/host/f", "/root/f"))
 
 
 class TestVolumesAndImages:
