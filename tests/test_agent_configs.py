@@ -5,6 +5,7 @@ config file copies (claude-code, pi, opencode), the Claude Code folder
 trust merge, and the corresponding mount-drift warning.
 """
 
+import asyncio
 import json
 import logging
 import shutil
@@ -228,8 +229,13 @@ def test_ensure_agent_config_copies_copies_existing_files(tmp_path, isolated_hom
     opencode.write_text("{}")
 
     invoker = RecordingInvoker()
-    _ensure_agent_config_copies(
-        cast(MsbInvoker, invoker), "agents-demo", _selection(tmp_path)
+    asyncio.run(
+        _ensure_agent_config_copies(
+            cast(MsbInvoker, invoker),
+            None,
+            "agents-demo",
+            _selection(tmp_path),
+        )
     )
 
     destinations = [call[3] for call in invoker.calls if call[0] == "copy"]
@@ -243,8 +249,13 @@ def test_ensure_agent_config_copies_copies_existing_files(tmp_path, isolated_hom
 
 def test_ensure_agent_config_copies_skips_missing_host_files(tmp_path, isolated_home):
     invoker = RecordingInvoker()
-    _ensure_agent_config_copies(
-        cast(MsbInvoker, invoker), "agents-demo", _selection(tmp_path)
+    asyncio.run(
+        _ensure_agent_config_copies(
+            cast(MsbInvoker, invoker),
+            None,
+            "agents-demo",
+            _selection(tmp_path),
+        )
     )
     assert invoker.calls == []
 
@@ -258,8 +269,13 @@ def test_ensure_agent_config_copies_warns_and_survives_failure(
 
     invoker = RecordingInvoker(fail_copy=True)
     with caplog.at_level(logging.WARNING):
-        _ensure_agent_config_copies(
-            cast(MsbInvoker, invoker), "agents-demo", _selection(tmp_path)
+        asyncio.run(
+            _ensure_agent_config_copies(
+                cast(MsbInvoker, invoker),
+                None,
+                "agents-demo",
+                _selection(tmp_path),
+            )
         )
 
     assert invoker.calls  # the copy was attempted
@@ -273,8 +289,13 @@ def test_ensure_agent_config_copies_copies_symlink_target(tmp_path, isolated_hom
     (isolated_home / ".claude.json").symlink_to(target)
 
     invoker = RecordingInvoker()
-    _ensure_agent_config_copies(
-        cast(MsbInvoker, invoker), "agents-demo", _selection(tmp_path)
+    asyncio.run(
+        _ensure_agent_config_copies(
+            cast(MsbInvoker, invoker),
+            None,
+            "agents-demo",
+            _selection(tmp_path),
+        )
     )
 
     copies = [call for call in invoker.calls if call[0] == "copy"]
@@ -290,8 +311,13 @@ def test_ensure_agent_config_copies_repairs_stale_guest_symlink(
 
     invoker = RecordingInvoker(fail_copy_times=1)
     with caplog.at_level(logging.WARNING):
-        _ensure_agent_config_copies(
-            cast(MsbInvoker, invoker), "agents-demo", _selection(tmp_path)
+        asyncio.run(
+            _ensure_agent_config_copies(
+                cast(MsbInvoker, invoker),
+                None,
+                "agents-demo",
+                _selection(tmp_path),
+            )
         )
 
     relevant = [call for call in invoker.calls if call[0] in ("copy", "exec")]
@@ -314,8 +340,13 @@ def test_ensure_agent_config_copies_warns_when_retry_fails(
 
     invoker = RecordingInvoker(fail_copy=True)
     with caplog.at_level(logging.WARNING):
-        _ensure_agent_config_copies(
-            cast(MsbInvoker, invoker), "agents-demo", _selection(tmp_path)
+        asyncio.run(
+            _ensure_agent_config_copies(
+                cast(MsbInvoker, invoker),
+                None,
+                "agents-demo",
+                _selection(tmp_path),
+            )
         )
 
     assert [call[0] for call in invoker.calls] == ["copy", "exec", "exec", "copy"]
@@ -337,8 +368,13 @@ def test_ensure_agent_config_copies_creates_missing_guest_folder(
 
     invoker = RecordingInvoker(fail_copy_for=("opencode.json",), fail_copy_times=1)
     with caplog.at_level(logging.WARNING):
-        _ensure_agent_config_copies(
-            cast(MsbInvoker, invoker), "agents-demo", _selection(tmp_path)
+        asyncio.run(
+            _ensure_agent_config_copies(
+                cast(MsbInvoker, invoker),
+                None,
+                "agents-demo",
+                _selection(tmp_path),
+            )
         )
 
     relevant = [call for call in invoker.calls if call[0] in ("copy", "exec")]
@@ -626,11 +662,14 @@ def _config_with_additional_dir() -> AgentCircusConfig:
 def test_ensure_claude_trust_trusts_workdir_and_additional_dirs():
     invoker = RecordingInvoker()
 
-    _ensure_claude_trust(
-        cast(MsbInvoker, invoker),
-        _config_with_additional_dir(),
-        "agents-demo",
-        Path("/host/ws"),
+    guest_exec = cli_module._guest_exec("agents-demo", cast(MsbInvoker, invoker), None)
+    asyncio.run(
+        _ensure_claude_trust(
+            guest_exec,
+            _config_with_additional_dir(),
+            "agents-demo",
+            Path("/host/ws"),
+        )
     )
 
     assert invoker.calls == [
@@ -644,11 +683,16 @@ def test_ensure_claude_trust_warns_on_failure(caplog):
             return SimpleNamespace(returncode=1, stdout="", stderr="node: not found")
 
     with caplog.at_level(logging.WARNING):
-        _ensure_claude_trust(
-            cast(MsbInvoker, FailingInvoker()),
-            AgentCircusConfig(),
-            "agents-demo",
-            Path("/host/ws"),
+        guest_exec = cli_module._guest_exec(
+            "agents-demo", cast(MsbInvoker, FailingInvoker()), None
+        )
+        asyncio.run(
+            _ensure_claude_trust(
+                guest_exec,
+                AgentCircusConfig(),
+                "agents-demo",
+                Path("/host/ws"),
+            )
         )
 
     assert "Could not pre-trust" in caplog.text

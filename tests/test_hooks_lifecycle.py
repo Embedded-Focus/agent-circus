@@ -1,5 +1,6 @@
 """Tests for project hooks during the agent-circus lifecycle commands."""
 
+import asyncio
 import contextlib
 import json
 import logging
@@ -357,19 +358,22 @@ def test_hooks_show_output_unless_quiet(tmp_path):
     for quiet, expected in ((False, False), (True, True)):
         FakeInvoker.behavior = {"check_stdout": "provision new\n"}
         invoker = cast(MsbInvoker, FakeInvoker(Path("/fake")))
-        ok = cli_module._ensure_hooks(
-            invoker,
-            config,
-            "sbx",
-            tmp_path,
-            builtin_selection(tmp_path),
-            run_provision=True,
-            quiet=quiet,
+        ok = asyncio.run(
+            cli_module._ensure_hooks(
+                cli_module._guest_exec("sbx", invoker, None),
+                cli_module._guest_exec_pass_through("sbx", invoker, None),
+                config,
+                "sbx",
+                tmp_path,
+                builtin_selection(tmp_path),
+                run_provision=True,
+                quiet=quiet,
+            )
         )
         assert ok
         ((hook, mode, kwargs),) = FakeInvoker.behavior["hook_runs"]
         assert (hook, mode) == ("provision", "ensure")
-        assert kwargs["capture_output"] is expected
+        assert kwargs["capture_output"] is quiet
 
 
 def test_required_provision_failure_skips_startup_and_daemons_and_exits_1(

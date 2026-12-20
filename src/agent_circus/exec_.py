@@ -471,6 +471,42 @@ def build_env_exports(shell_env: Mapping[str, str]) -> str:
     return "".join(lines)
 
 
+def exec_command_with_env(
+    command: list[str],
+    *,
+    env: Mapping[str, str] | None = None,
+    shell_env: Mapping[str, str] | None = None,
+) -> tuple[list[str], dict[str, str]]:
+    """Return the guest command and env overrides for one exec call.
+
+    Mirrors the command wrapping of :func:`build_exec_args`: guest shell
+    words (``$`` references) are exported by a ``sh -c`` wrapper around
+    the command, and the wrapper's keys are removed from the literal
+    env overrides (the wrapper's exports win). Use the returned pair for
+    a gateway exec call; :func:`build_exec_args` produces the same argv
+    from them for the binary invoker.
+
+    :param command: Command and arguments.
+    :param env: Literal per-execution env overrides.
+    :param shell_env: Per-execution overrides that are guest shell words.
+    :returns: The (possibly wrapped) command list and the filtered
+        literal env overrides.
+    :raises ValueError: If a shell env key is not a valid POSIX variable
+        name.
+    """
+    env_map = dict(env or {})
+    if shell_env:
+        env_map = {k: v for k, v in env_map.items() if k not in shell_env}
+        command = [
+            "sh",
+            "-c",
+            build_env_exports(shell_env) + 'exec "$@"',
+            "sh",
+            *command,
+        ]
+    return command, env_map
+
+
 def build_exec_args(
     name: str,
     command: list[str],

@@ -5,6 +5,7 @@ level, and with one caller on each side (a lifecycle helper and a doctor
 check) so a future rule change fails tests for both command paths.
 """
 
+import asyncio
 import json
 import logging
 from collections.abc import Callable
@@ -364,7 +365,8 @@ def test_disk_rule_agrees_across_both_callers():
 
 
 def test_host_cas_rule_agrees_across_both_callers():
-    from agent_circus.cli import _warn_on_trust_host_cas_drift
+
+    from agent_circus.cli import _guest_exec, _warn_on_trust_host_cas_drift
     from agent_circus.doctor import check_sandbox_host_cas
 
     config = parse_config({"msb": {"network": {"trust_host_cas": True}}})
@@ -381,7 +383,10 @@ def test_host_cas_rule_agrees_across_both_callers():
         probe = cast("MsbInvoker", ProbeInvoker(answer))
 
         def call(probe=probe) -> None:
-            _warn_on_trust_host_cas_drift(probe, config, "agents-x")
+            guest_exec = _guest_exec("agents-x", probe, None)
+            asyncio.run(
+                _warn_on_trust_host_cas_drift(guest_exec, probe, config, "agents-x")
+            )
 
         records = captured_cli_warnings(call)
         assert bool(records) is drifted

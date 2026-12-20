@@ -488,9 +488,9 @@ def test_up_sdk_backend_boots_through_the_gateway(tmp_path, fake_msb, monkeypatc
         p for p in boot["ports"] if p[2] == ROUTER_GUEST_PORT and p[3] == "tcp"
     ]
     assert len(router_forward) == 1
-    # Post-boot provisioning still runs on the binary invoker (Phase 4):
-    # the ssh/git/router/daemon setup goes through guest exec calls.
-    assert [c[0] for c in fake_msb["calls"] if c[0] == "exec"]
+    # Post-boot provisioning runs through the gateway exec too (Phase 4):
+    # the trust/copy/hosts/ssh/git setup are guest exec calls.
+    assert gateway.exec_calls
 
 
 def test_up_reports_reused_project_and_next_step(tmp_path, fake_msb):
