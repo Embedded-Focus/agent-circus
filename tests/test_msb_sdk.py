@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
@@ -228,6 +229,7 @@ class FakeSdkModule:
             owned=real.Volume.owned,
         )
         self.VolumeKind = real.VolumeKind
+        self.SandboxStillRunningError = real.SandboxStillRunningError
 
         async def image_list_static() -> list[Any]:
             return self.images
@@ -664,10 +666,43 @@ class TestLifecycle:
     def test_start_passes_detached(self, monkeypatch: pytest.MonkeyPatch) -> None:
         sdk = make_fake_sdk()
         gateway = make_gateway(monkeypatch, sdk)
-
         run_async(gateway.start("a"))
-
         assert sdk.start_calls == [(("a",), {"detached": True})]
+
+    def test_start_treats_an_already_running_sandbox_as_success(
+        self, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """msb start is a no-op when running; the SDK errors instead.
+
+        up and start rely on the no-op, so the gateway maps the SDK's
+        SandboxStillRunningError to a logged success.
+        """
+        sdk = make_fake_sdk()
+
+        async def failing_start(name: str, *, detached: bool = False) -> None:
+            raise sdk.SandboxStillRunningError(
+                "sandbox still running: cannot start sandbox 'a': already running"
+            )
+
+        sdk.Sandbox.__dict__["start"] = failing_start
+        gateway = make_gateway(monkeypatch, sdk)
+
+        with caplog.at_level(logging.INFO, logger="agent_circus.msb_sdk"):
+            run_async(gateway.start("a"))
+
+        assert any("already running" in r.message for r in caplog.records)
+
+    def test_start_maps_other_sdk_errors(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        sdk = make_fake_sdk()
+
+        async def failing_start(name: str, *, detached: bool = False) -> None:
+            raise FakeError("start refused")
+
+        sdk.Sandbox.__dict__["start"] = failing_start
+        gateway = make_gateway(monkeypatch, sdk)
+
+        with pytest.raises(MsbCommandError, match="msb start failed"):
+            run_async(gateway.start("a"))
 
     def test_stop_graceful_calls_stop_with_timeout(
         self, monkeypatch: pytest.MonkeyPatch

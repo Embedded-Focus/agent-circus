@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import os
 from collections.abc import Coroutine, Mapping, Sequence
 from pathlib import Path
@@ -36,6 +37,8 @@ from .exceptions import ConfigurationError, MsbCommandError
 from .images import ImageEntry
 from .msb import remediation_hint, resolve_msb_binary
 from .sandbox import SandboxInfo, SandboxMetrics, VolumeInfo
+
+logger = logging.getLogger(__name__)
 
 #: Values the backend switch accepts during the migration.
 BackendName = Literal["sdk", "cli"]
@@ -540,11 +543,20 @@ class MsbSdkGateway:
     async def start(self, name: str) -> None:
         """Start a stopped sandbox, detached so it outlives the command.
 
+        A sandbox that is already running counts as success, like the
+        binary ``msb start`` no-op that the ``start`` and ``up``
+        commands rely on when a concurrent process started it first.
+
         :param name: Sandbox name.
         :raises MsbCommandError: If an SDK call fails.
         """
         try:
             await _sdk().Sandbox.start(name, detached=True)
+        except _sdk().SandboxStillRunningError:
+            # Already running counts as success, like the binary msb
+            # start no-op that up and start rely on.
+            logger.info("Sandbox %s is already running; reusing it.", name)
+            return
         except MicrosandboxError as e:
             raise _map_error("start", e) from e
 
