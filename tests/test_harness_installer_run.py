@@ -10,11 +10,13 @@ from pathlib import Path
 from typing import Any, cast
 
 import pytest
+from fake_gateway import FakeGateway
 from harness_helpers import FakeInvoker, builtin_selection
 
 from agent_circus.config import AgentCircusConfig
 from agent_circus.exceptions import MsbCommandError
 from agent_circus.harness_installer import (
+    INSTALL_TIMEOUT_SECONDS,
     INSTALLER_SANDBOX_NAME,
     LayerJob,
     harness_installer_lock_path,
@@ -462,3 +464,74 @@ def test_installer_lock_path_uses_state_home(tmp_path: Path) -> None:
     assert harness_installer_lock_path(_installer_environ(tmp_path)) == (
         tmp_path / "state" / "agent-circus" / "harness-installer.lock"
     )
+
+
+def test_run_sdk_backend_boots_and_installs_through_the_gateway(
+    builtins, cache, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """On the sdk backend, boot, exec, and removal go through the gateway."""
+    import agent_circus.harness_installer as installer_module
+    from agent_circus.msb_sdk import ExecOutcome
+
+    key = _key_for(cache, builtins, "pi")
+    gateway = FakeGateway()
+    gateway.exec_results = [
+        # The install exec; the guest writes the layer on success.
+        ExecOutcome(exit_code=0, stdout="", stderr="")
+    ]
+
+    class FakeSdkGatewayFactory:
+        """Stand-in for create_gateway that hands out one fake."""
+
+        def __init__(self) -> None:
+            self.calls: list[Any] = []
+
+        def __call__(self, *_args: Any, **_kwargs: Any) -> FakeGateway:
+            self.calls.append((_args, _kwargs))
+            return gateway
+
+    factory = FakeSdkGatewayFactory()
+    monkeypatch.setenv("AGENT_CIRCUS_MSB_BACKEND", "sdk")
+    monkeypatch.setattr(installer_module, "create_gateway", factory)
+    # FakeGateway.remove does not write the layer; the install must
+    # succeed before the removal, so simulate the guest side on exec.
+    original_exec = gateway.exec
+
+    async def exec_with_layer(name, command, **kwargs):
+        outcome = await original_exec(name, command, **kwargs)
+        _write_layer(cache, key, {"pi": "1.9.0", "pi-acp": "0.0.36"})
+        return outcome
+
+    monkeypatch.setattr(gateway, "exec", exec_with_layer)
+
+    records = run_harness_installer(
+        cast(MsbInvoker, FakeInvoker([])),
+        AgentCircusConfig(),
+        "localhost/agent-circus-base:abc",
+        "amd64",
+        1,
+        [_job(builtins, "pi", key)],
+        cache,
+        environ=_installer_environ(tmp_path),
+    )
+
+    assert len(records) == 1
+    boot = gateway.boot_calls[0]
+    assert boot["name"] == INSTALLER_SANDBOX_NAME
+    assert boot["image"] == "localhost/agent-circus-base:abc"
+    assert boot["memory_mib"] == 4096
+    assert boot["cpus"] == 2
+    assert boot["root_disk_kind"] == "managed"
+    assert boot["root_disk_size_mib"] == 16384
+    assert (str(cache.staging_dir), "/harness-input", True) in boot["mounts"]
+    assert (str(cache.incoming_dir), "/harness-output", False) in boot["mounts"]
+    exec_call = gateway.exec_calls[0]
+    assert exec_call["name"] == INSTALLER_SANDBOX_NAME
+    assert exec_call["command"] == ["sh", "-c", gateway_exec_script_marker(exec_call)]
+    assert exec_call["timeout"] == pytest.approx(INSTALL_TIMEOUT_SECONDS)
+    assert gateway.remove_calls == [INSTALLER_SANDBOX_NAME]
+
+
+def gateway_exec_script_marker(exec_call: dict[str, Any]) -> str:
+    """Return the guest script of an install exec call (for assertions)."""
+    return exec_call["command"][2]

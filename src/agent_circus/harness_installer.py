@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import os
 import shlex
@@ -16,6 +17,7 @@ from agent_circus.base_image import StoredBase, ensure_base_loaded
 from agent_circus.config import INIT_NONE, AgentCircusConfig
 from agent_circus.exceptions import (
     AgentCircusError,
+    ConfigurationError,
     HarnessError,
     HarnessInstallError,
     MsbCommandError,
@@ -24,17 +26,43 @@ from agent_circus.exec_ import build_exec_args
 from agent_circus.harness import HarnessDefinition, SelectedHarness
 from agent_circus.layers import LayerCache, LayerRecord, compute_layer_key
 from agent_circus.msb import MsbInvoker
+from agent_circus.msb_sdk import (
+    ExecOutcome,
+    MsbGateway,
+    create_gateway,
+    run_async,
+    sdk_backend_selected,
+)
 from agent_circus.oci.blobs import BlobCache
 from agent_circus.sandbox import (
     build_list_args,
     build_remove_args,
     build_run_args,
+    parse_root_disk_spec,
     parse_sandbox_list_output,
+    parse_size_mib,
 )
 from agent_circus.skills_installer import InstallerError, installer_lock
 from agent_circus.utils import image_tar_dir
 
 logger = logging.getLogger(__name__)
+
+
+def _exec_outcome(result: Any) -> ExecOutcome:
+    """Convert an invoker run result into the gateway outcome shape.
+
+    A ``capture_output=True`` result carries ``str`` streams; ``None``
+    streams read as empty text.
+
+    :param result: Completed invoker run.
+    :returns: Exit code and output text.
+    """
+    return ExecOutcome(
+        exit_code=result.returncode,
+        stdout=result.stdout or "",
+        stderr=result.stderr or "",
+    )
+
 
 #: Name of the installer sandbox.
 INSTALLER_SANDBOX_NAME = "circus-harness-installer"
@@ -238,7 +266,9 @@ def run_harness_installer(
     guest script (see :func:`build_install_script`); a failed harness
     stops the run with its log, and layers that finished before it stay
     in the cache. The sandbox is removed when the run ends, also after a
-    failure.
+    failure. On the sdk backend the boot, the list, the removal, and the
+    install execs go through the gateway in one event loop; the cli
+    backend keeps the binary invoker in worker threads.
 
     :param invoker: Invoker bound to the resolved msb binary.
     :param config: Resolved agent-circus configuration.
@@ -261,23 +291,142 @@ def run_harness_installer(
     lock_path = harness_installer_lock_path(environ)
     try:
         with installer_lock(lock_path, description="agent-circus harness install"):
-            return _run_locked(
-                invoker,
-                config,
-                base_tag,
-                arch,
-                image_api_major,
-                jobs,
-                cache,
-                on_start=on_start,
-                on_done=on_done,
+            gateway = create_gateway() if sdk_backend_selected() else None
+            return run_async(
+                _run_locked(
+                    invoker,
+                    gateway,
+                    config,
+                    base_tag,
+                    arch,
+                    image_api_major,
+                    jobs,
+                    cache,
+                    on_start=on_start,
+                    on_done=on_done,
+                )
             )
     except InstallerError as error:
         raise HarnessInstallError(str(error)) from error
 
 
-def _run_locked(
+async def _boot_installer_sandbox(
     invoker: MsbInvoker,
+    gateway: MsbGateway | None,
+    config: AgentCircusConfig,
+    cache: LayerCache,
+    base_tag: str,
+) -> None:
+    """Boot the installer sandbox on the selected backend.
+
+    :param invoker: Invoker bound to the resolved msb binary (cli
+        backend).
+    :param gateway: SDK gateway, or ``None`` on the cli backend.
+    :param config: Resolved agent-circus configuration.
+    :param cache: The layer cache; provides the staged mounts.
+    :param base_tag: msb tag of the stored base image.
+    :raises HarnessInstallError: When the boot fails.
+    """
+    if gateway is not None:
+        installer = config.harnesses.installer
+        memory_mib = parse_size_mib(installer.memory)
+        if memory_mib is None:
+            raise HarnessInstallError(
+                f"cannot parse the installer memory {installer.memory!r} as a size"
+            )
+        root_disk_kind, root_disk_size_mib = (
+            parse_root_disk_spec(installer.root_disk)
+            if installer.root_disk
+            else (None, None)
+        )
+        try:
+            await gateway.boot(
+                INSTALLER_SANDBOX_NAME,
+                image=base_tag,
+                memory_mib=memory_mib,
+                cpus=installer.cpus,
+                mounts=[
+                    (str(cache.staging_dir), GUEST_INPUT_DIR, True),
+                    (str(cache.incoming_dir), GUEST_OUTPUT_DIR, False),
+                ],
+                network_mode=config.network.mode,
+                init=None if config.sandbox.init == INIT_NONE else config.sandbox.init,
+                root_disk_kind=root_disk_kind,
+                root_disk_size_mib=root_disk_size_mib,
+                trust_host_cas=config.network.trust_host_cas,
+                workdir="/root",
+            )
+            return
+        except ConfigurationError as error:
+            raise HarnessInstallError(str(error)) from error
+        except AgentCircusError as error:
+            raise HarnessInstallError(
+                f"cannot boot the installer sandbox {INSTALLER_SANDBOX_NAME}: {error}"
+            ) from error
+    try:
+        await asyncio.to_thread(
+            invoker.run,
+            build_run_args(
+                name=INSTALLER_SANDBOX_NAME,
+                image=base_tag,
+                memory=config.harnesses.installer.memory,
+                cpus=config.harnesses.installer.cpus,
+                root_disk=config.harnesses.installer.root_disk,
+                mounts=[
+                    (str(cache.staging_dir), f"{GUEST_INPUT_DIR}:ro"),
+                    (str(cache.incoming_dir), GUEST_OUTPUT_DIR),
+                ],
+                net=config.network.mode,
+                init=(
+                    None if config.sandbox.init == INIT_NONE else config.sandbox.init
+                ),
+                trust_host_cas=config.network.trust_host_cas,
+                workdir="/root",
+            ),
+        )
+    except AgentCircusError as error:
+        raise HarnessInstallError(
+            f"cannot boot the installer sandbox {INSTALLER_SANDBOX_NAME}: {error}"
+        ) from error
+
+
+async def _remove_installer_sandbox(
+    invoker: MsbInvoker, gateway: MsbGateway | None, *, check: bool = True
+) -> None:
+    """Remove the installer sandbox on the selected backend.
+
+    :param invoker: Invoker bound to the resolved msb binary (cli
+        backend).
+    :param gateway: SDK gateway, or ``None`` on the cli backend.
+    :param check: Raise on failure instead of logging it.
+    :raises HarnessInstallError: When *check* is set and the removal
+        fails.
+    """
+    try:
+        if gateway is not None:
+            await gateway.remove(INSTALLER_SANDBOX_NAME, force=True)
+        else:
+            await asyncio.to_thread(
+                invoker.run,
+                build_remove_args(INSTALLER_SANDBOX_NAME, force=True),
+                check=check,
+            )
+    except AgentCircusError as error:
+        if not check:
+            logger.debug(
+                "Removing the installer sandbox %s failed: %s",
+                INSTALLER_SANDBOX_NAME,
+                error,
+            )
+            return
+        raise HarnessInstallError(
+            f"cannot remove the installer sandbox {INSTALLER_SANDBOX_NAME}: {error}"
+        ) from error
+
+
+async def _run_locked(
+    invoker: MsbInvoker,
+    gateway: MsbGateway | None,
     config: AgentCircusConfig,
     base_tag: str,
     arch: str,
@@ -288,7 +437,27 @@ def _run_locked(
     on_start: Callable[[LayerJob], None] | None,
     on_done: Callable[[LayerRecord], None] | None,
 ) -> list[LayerRecord]:
-    """Run the installs while the host lock is held."""
+    """Run the installs while the host lock is held.
+
+    The boot, the list, the removal, and the install execs go through
+    the gateway on the sdk backend and through the binary invoker in
+    worker threads on the cli backend.
+
+    :param invoker: Invoker bound to the resolved msb binary (cli
+        backend).
+    :param gateway: SDK gateway, or ``None`` on the cli backend.
+    :param config: Resolved agent-circus configuration.
+    :param base_tag: msb tag of the stored base image.
+    :param arch: CPU architecture of the base.
+    :param image_api_major: Image-api major of the base.
+    :param jobs: Layers to build, in order.
+    :param cache: The layer cache; also provides the work folders.
+    :param on_start: Called before each harness install.
+    :param on_done: Called with the record of each finished layer.
+    :returns: The records of the finished layers, in job order.
+    :raises HarnessInstallError: When a definition changes during the
+        run, the sandbox cannot be booted, or a harness install fails.
+    """
     cache.reset_work_dirs()
     try:
         # The key is computed again from the staged folder: a definition
@@ -308,33 +477,8 @@ def _run_locked(
                     f"The harness definition {job.harness.name} changed during "
                     "the install. Run the command again."
                 )
-        _remove_leftover_sandbox(invoker)
-        try:
-            invoker.run(
-                build_run_args(
-                    name=INSTALLER_SANDBOX_NAME,
-                    image=base_tag,
-                    memory=config.harnesses.installer.memory,
-                    cpus=config.harnesses.installer.cpus,
-                    root_disk=config.harnesses.installer.root_disk,
-                    mounts=[
-                        (str(cache.staging_dir), f"{GUEST_INPUT_DIR}:ro"),
-                        (str(cache.incoming_dir), GUEST_OUTPUT_DIR),
-                    ],
-                    net=config.network.mode,
-                    init=(
-                        None
-                        if config.sandbox.init == INIT_NONE
-                        else config.sandbox.init
-                    ),
-                    trust_host_cas=config.network.trust_host_cas,
-                    workdir="/root",
-                )
-            )
-        except AgentCircusError as error:
-            raise HarnessInstallError(
-                f"cannot boot the installer sandbox {INSTALLER_SANDBOX_NAME}: {error}"
-            ) from error
+        await _remove_leftover_sandbox(invoker, gateway)
+        await _boot_installer_sandbox(invoker, gateway, config, cache, base_tag)
         records: list[LayerRecord] = []
         try:
             for job in jobs:
@@ -343,20 +487,32 @@ def _run_locked(
                 started = time.monotonic()
                 script = build_install_script(job.harness, job.key, arch)
                 try:
-                    result = invoker.run(
-                        build_exec_args(
+                    if gateway is not None:
+                        outcome = await gateway.exec(
                             INSTALLER_SANDBOX_NAME,
                             ["sh", "-c", script],
                             workdir="/root",
-                            tty=None,
-                        ),
-                        timeout=INSTALL_TIMEOUT_SECONDS,
-                        check=False,
-                    )
+                            timeout=INSTALL_TIMEOUT_SECONDS,
+                            check=False,
+                        )
+                    else:
+                        outcome = _exec_outcome(
+                            await asyncio.to_thread(
+                                invoker.run,
+                                build_exec_args(
+                                    INSTALLER_SANDBOX_NAME,
+                                    ["sh", "-c", script],
+                                    workdir="/root",
+                                    tty=None,
+                                ),
+                                timeout=INSTALL_TIMEOUT_SECONDS,
+                                check=False,
+                            )
+                        )
                 except MsbCommandError as error:
                     raise _install_failed(job, cache, None, error) from error
-                if result.returncode != 0:
-                    raise _install_failed(job, cache, result, None)
+                if outcome.exit_code != 0:
+                    raise _install_failed(job, cache, outcome, None)
                 seconds = time.monotonic() - started
                 record = cache.accept(
                     job.key,
@@ -374,10 +530,8 @@ def _run_locked(
         return records
     finally:
         try:
-            invoker.run(
-                build_remove_args(INSTALLER_SANDBOX_NAME, force=True), check=False
-            )
-        except AgentCircusError as error:
+            await _remove_installer_sandbox(invoker, gateway, check=False)
+        except HarnessInstallError as error:
             logger.debug(
                 "Removing the installer sandbox %s failed: %s",
                 INSTALLER_SANDBOX_NAME,
@@ -385,25 +539,37 @@ def _run_locked(
             )
 
 
-def _remove_leftover_sandbox(invoker: MsbInvoker) -> None:
+async def _remove_leftover_sandbox(
+    invoker: MsbInvoker, gateway: MsbGateway | None
+) -> None:
     """Remove an installer sandbox left behind by a dead run.
 
     The caller holds the installer lock, so a leftover sandbox cannot
     belong to a live run.
 
-    :param invoker: Invoker bound to the resolved msb binary.
+    :param invoker: Invoker bound to the resolved msb binary (cli
+        backend).
+    :param gateway: SDK gateway, or ``None`` on the cli backend.
     :raises HarnessInstallError: When the sandbox list or the removal
         fails.
     """
-    try:
-        result = invoker.run(build_list_args(running_only=False))
+    if gateway is not None:
+        try:
+            sandboxes = await gateway.list_sandboxes(running_only=False)
+        except AgentCircusError as error:
+            raise HarnessInstallError(str(error)) from error
+    else:
+        try:
+            result = await asyncio.to_thread(
+                invoker.run, build_list_args(running_only=False)
+            )
+        except AgentCircusError as error:
+            raise HarnessInstallError(str(error)) from error
         sandboxes = parse_sandbox_list_output(result.stdout)
-    except AgentCircusError as error:
-        raise HarnessInstallError(str(error)) from error
     if not any(s.name == INSTALLER_SANDBOX_NAME for s in sandboxes):
         return
     try:
-        invoker.run(build_remove_args(INSTALLER_SANDBOX_NAME, force=True))
+        await _remove_installer_sandbox(invoker, gateway, check=True)
     except AgentCircusError as error:
         raise HarnessInstallError(
             f"cannot remove the leftover installer sandbox "
@@ -429,7 +595,11 @@ def _install_failed(
     :param error: The raised msb error, or ``None``.
     :returns: The error to raise.
     """
-    code = result.returncode if result is not None else None
+    code = (
+        (result.exit_code if isinstance(result, ExecOutcome) else result.returncode)
+        if result is not None
+        else None
+    )
     incoming_log = cache.incoming_dir / f"{job.key}.log"
     log_path: Path | None = None
     detail = ""
