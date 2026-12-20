@@ -6224,22 +6224,24 @@ def daemons_list(
         raise typer.Exit(code=1) from e
     name = target.identity.sandbox_name
     _require_running_sandbox(invoker, name)
+    gateway = create_gateway(config.binary) if sdk_backend_selected() else None
     try:
-        result = invoker.run(
-            build_exec_args(name, ["sh", "-c", build_status_script()], tty=None),
-            check=False,
+        result = run_async(
+            _guest_exec(name, invoker, gateway)(
+                ["sh", "-c", build_status_script()], check=False
+            )
         )
     except MsbCommandError as e:
         typer.echo(f"Error: {e}", err=True)
         raise typer.Exit(code=1) from e
-    if result.returncode != 0:
+    if result.exit_code != 0:
         typer.echo(
-            f"Error: the daemon status check failed (exit code {result.returncode}): "
-            f"{(result.stderr or '').strip()}",
+            f"Error: the daemon status check failed (exit code {result.exit_code}): "
+            f"{result.stderr.strip()}",
             err=True,
         )
         raise typer.Exit(code=1)
-    statuses = parse_status_output(result.stdout or "")
+    statuses = parse_status_output(result.stdout)
     if not config.daemons and not statuses:
         typer.echo(
             "No daemons configured. Add them under [[daemons]] "
@@ -6527,22 +6529,24 @@ def hooks_list(
         raise typer.Exit(code=1) from e
     name = target.identity.sandbox_name
     _require_running_sandbox(invoker, name)
+    gateway = create_gateway(config.binary) if sdk_backend_selected() else None
     try:
-        result = invoker.run(
-            build_exec_args(name, ["sh", "-c", build_hook_status_script()], tty=None),
-            check=False,
+        result = run_async(
+            _guest_exec(name, invoker, gateway)(
+                ["sh", "-c", build_hook_status_script()], check=False
+            )
         )
     except MsbCommandError as e:
         typer.echo(f"Error: {e}", err=True)
         raise typer.Exit(code=1) from e
-    if result.returncode != 0:
+    if result.exit_code != 0:
         typer.echo(
-            f"Error: the hook status check failed (exit code {result.returncode}): "
-            f"{(result.stderr or '').strip()}",
+            f"Error: the hook status check failed (exit code {result.exit_code}): "
+            f"{result.stderr.strip()}",
             err=True,
         )
         raise typer.Exit(code=1)
-    boot, statuses = parse_hook_status_output(result.stdout or "")
+    boot, statuses = parse_hook_status_output(result.stdout)
     rows = [["HOOK", "STATE", "LAST EXIT", "FINISHED"]]
     for hook_name in HOOK_NAMES:
         hook = getattr(config.hooks, hook_name)
