@@ -216,6 +216,7 @@ from .msb_sdk import (
     ExecOutcome,
     MsbGateway,
     create_gateway,
+    exec_outcome_from_completed,
     run_async,
     sdk_backend_selected,
 )
@@ -2202,23 +2203,6 @@ def skills(ctx: typer.Context) -> None:
 GuestExec = Callable[..., Coroutine[Any, Any, ExecOutcome]]
 
 
-def _exec_outcome(result: subprocess.CompletedProcess[str]) -> ExecOutcome:
-    """Convert an invoker result into the gateway outcome shape.
-
-    A ``capture_output=False`` result carries ``None`` streams; they
-    read as empty text here (passthrough callers use
-    :meth:`MsbGateway.exec_pass_through` instead).
-
-    :param result: Completed invoker run.
-    :returns: Exit code and output text.
-    """
-    return ExecOutcome(
-        exit_code=result.returncode,
-        stdout=result.stdout or "",
-        stderr=result.stderr or "",
-    )
-
-
 def _guest_exec(
     name: str,
     invoker: MsbInvoker,
@@ -2267,7 +2251,7 @@ def _guest_exec(
             timeout=timeout,
             check=check,
         )
-        return _exec_outcome(result)
+        return exec_outcome_from_completed(result)
 
     return run
 

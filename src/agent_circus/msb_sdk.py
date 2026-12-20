@@ -175,6 +175,25 @@ def _image_reference(image: Any) -> str | None:
     return None
 
 
+def exec_outcome_from_completed(result: Any) -> ExecOutcome:
+    """Convert a completed binary-invoker run into an :class:`ExecOutcome`.
+
+    Call sites that keep the binary invoker on the cli backend convert
+    its ``subprocess.CompletedProcess`` into the same shape the gateway
+    ``exec`` returns, so a caller can handle both backends with one
+    outcome type.
+
+    :param result: Completed invoker run (``capture_output=True``).
+    :returns: Exit code and output text; ``None`` streams read as empty
+        text.
+    """
+    return ExecOutcome(
+        exit_code=result.returncode,
+        stdout=result.stdout or "",
+        stderr=result.stderr or "",
+    )
+
+
 def _sdk() -> Any:
     """Return the SDK module.
 

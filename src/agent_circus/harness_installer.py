@@ -30,6 +30,7 @@ from agent_circus.msb_sdk import (
     ExecOutcome,
     MsbGateway,
     create_gateway,
+    exec_outcome_from_completed,
     run_async,
     sdk_backend_selected,
 )
@@ -46,22 +47,6 @@ from agent_circus.skills_installer import InstallerError, installer_lock
 from agent_circus.utils import image_tar_dir
 
 logger = logging.getLogger(__name__)
-
-
-def _exec_outcome(result: Any) -> ExecOutcome:
-    """Convert an invoker run result into the gateway outcome shape.
-
-    A ``capture_output=True`` result carries ``str`` streams; ``None``
-    streams read as empty text.
-
-    :param result: Completed invoker run.
-    :returns: Exit code and output text.
-    """
-    return ExecOutcome(
-        exit_code=result.returncode,
-        stdout=result.stdout or "",
-        stderr=result.stderr or "",
-    )
 
 
 #: Name of the installer sandbox.
@@ -496,7 +481,7 @@ async def _run_locked(
                             check=False,
                         )
                     else:
-                        outcome = _exec_outcome(
+                        outcome = exec_outcome_from_completed(
                             await asyncio.to_thread(
                                 invoker.run,
                                 build_exec_args(
