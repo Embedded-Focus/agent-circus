@@ -6132,12 +6132,18 @@ def _require_hook(config: AgentCircusConfig, hook_name: str) -> HookConfig:
     return hook
 
 
-def _run_daemon_script(
-    invoker: MsbInvoker, name: str, daemon_name: str, script: str
+async def _run_daemon_script(
+    invoker: MsbInvoker,
+    gateway: MsbGateway | None,
+    name: str,
+    daemon_name: str,
+    script: str,
 ) -> None:
     """Run a daemon control script in the sandbox or exit with an error.
 
-    :param invoker: Invoker bound to the resolved msb binary.
+    :param invoker: Invoker bound to the resolved msb binary (cli
+        backend).
+    :param gateway: SDK gateway, or ``None`` on the cli backend.
     :param name: Sandbox name.
     :param daemon_name: Daemon the script acts on (for error messages).
     :param script: Shell script text to run in the guest.
@@ -6145,23 +6151,23 @@ def _run_daemon_script(
         not registered (script exit code 4), or the script fails.
     """
     try:
-        result = invoker.run(
-            build_exec_args(name, ["sh", "-c", script], tty=None), check=False
+        result = await _guest_exec(name, invoker, gateway)(
+            ["sh", "-c", script], check=False
         )
     except MsbCommandError as e:
         typer.echo(f"Error: {e}", err=True)
         raise typer.Exit(code=1) from e
-    if result.returncode == 4:
+    if result.exit_code == 4:
         typer.echo(
             f"Error: daemon {daemon_name} is not registered in {name}. "
             "Register it with: agent-circus up",
             err=True,
         )
         raise typer.Exit(code=1)
-    if result.returncode != 0:
+    if result.exit_code != 0:
         typer.echo(
-            f"Error: the daemon command failed (exit code {result.returncode}): "
-            f"{(result.stderr or '').strip()}",
+            f"Error: the daemon command failed (exit code {result.exit_code}): "
+            f"{result.stderr.strip()}",
             err=True,
         )
         raise typer.Exit(code=1)
@@ -6599,17 +6605,33 @@ def daemon_start(
     daemon = _require_daemon(config, daemon_name)
     _require_running_sandbox(invoker, name)
     _ensure_shadow_masks(invoker, config, name, workspace, running=True)
-    _run_daemon_script(invoker, name, daemon_name, build_start_script(daemon_name))
-    print(f"✓ Started daemon {daemon_name}")
-    run_async(
-        _print_daemon_ready(
-            invoker,
-            create_gateway(config.binary) if sdk_backend_selected() else None,
-            config,
-            name,
-            daemon,
-        )
+    gateway = create_gateway(config.binary) if sdk_backend_selected() else None
+    run_async(_daemon_start_steps(invoker, gateway, name, daemon_name, config, daemon))
+
+
+async def _daemon_start_steps(
+    invoker: MsbInvoker,
+    gateway: MsbGateway | None,
+    name: str,
+    daemon_name: str,
+    config: AgentCircusConfig,
+    daemon: DaemonConfig,
+) -> None:
+    """Run the start script, then wait for the daemon port.
+
+    :param invoker: Invoker bound to the resolved msb binary (cli
+        backend).
+    :param gateway: SDK gateway, or ``None`` on the cli backend.
+    :param name: Sandbox name.
+    :param daemon_name: Daemon that was started.
+    :param config: Resolved agent-circus configuration.
+    :param daemon: Daemon that was started.
+    """
+    await _run_daemon_script(
+        invoker, gateway, name, daemon_name, build_start_script(daemon_name)
     )
+    print(f"✓ Started daemon {daemon_name}")
+    await _print_daemon_ready(invoker, gateway, config, name, daemon)
 
 
 @daemon_app.command(name="stop")
@@ -6639,7 +6661,15 @@ def daemon_stop(
     name = target.identity.sandbox_name
     _require_daemon(config, daemon_name)
     _require_running_sandbox(invoker, name)
-    _run_daemon_script(invoker, name, daemon_name, build_stop_script(daemon_name))
+    run_async(
+        _run_daemon_script(
+            invoker,
+            create_gateway(config.binary) if sdk_backend_selected() else None,
+            name,
+            daemon_name,
+            build_stop_script(daemon_name),
+        )
+    )
     print(f"✓ Stopped daemon {daemon_name}")
 
 
@@ -6673,17 +6703,35 @@ def daemon_restart(
     daemon = _require_daemon(config, daemon_name)
     _require_running_sandbox(invoker, name)
     _ensure_shadow_masks(invoker, config, name, workspace, running=True)
-    _run_daemon_script(invoker, name, daemon_name, build_restart_script(daemon_name))
-    print(f"✓ Restarted daemon {daemon_name}")
+    gateway = create_gateway(config.binary) if sdk_backend_selected() else None
     run_async(
-        _print_daemon_ready(
-            invoker,
-            create_gateway(config.binary) if sdk_backend_selected() else None,
-            config,
-            name,
-            daemon,
-        )
+        _daemon_restart_steps(invoker, gateway, name, daemon_name, config, daemon)
     )
+
+
+async def _daemon_restart_steps(
+    invoker: MsbInvoker,
+    gateway: MsbGateway | None,
+    name: str,
+    daemon_name: str,
+    config: AgentCircusConfig,
+    daemon: DaemonConfig,
+) -> None:
+    """Run the restart script, then wait for the daemon port.
+
+    :param invoker: Invoker bound to the resolved msb binary (cli
+        backend).
+    :param gateway: SDK gateway, or ``None`` on the cli backend.
+    :param name: Sandbox name.
+    :param daemon_name: Daemon that was restarted.
+    :param config: Resolved agent-circus configuration.
+    :param daemon: Daemon that was restarted.
+    """
+    await _run_daemon_script(
+        invoker, gateway, name, daemon_name, build_restart_script(daemon_name)
+    )
+    print(f"✓ Restarted daemon {daemon_name}")
+    await _print_daemon_ready(invoker, gateway, config, name, daemon)
 
 
 @daemon_app.command(name="logs")
