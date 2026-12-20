@@ -82,9 +82,21 @@ def build_write_hosts_args(name: str, block: str) -> list[str]:
         :func:`agent_circus.hosts.render_host_block`.
     :returns: Argv list for :class:`agent_circus.msb.MsbInvoker`.
     """
-    return build_exec_args(
-        name, ["sh", "-c", _hosts_script(GUEST_HOSTS_FILE), "sh", block], tty=None
-    )
+    return build_exec_args(name, write_hosts_command(block), tty=None)
+
+
+def write_hosts_command(block: str) -> list[str]:
+    """Return the guest command replacing the managed hosts block.
+
+    The command part of :func:`build_write_hosts_args`, for callers
+    that hand commands to the SDK gateway instead of argv to the
+    invoker.
+
+    :param block: Rendered host lines.
+    :returns: Command list for
+        :meth:`agent_circus.msb_sdk.MsbGateway.exec`.
+    """
+    return ["sh", "-c", _hosts_script(GUEST_HOSTS_FILE), "sh", block]
 
 
 def build_write_trust_args(name: str, dirs: Sequence[str]) -> list[str]:
@@ -103,6 +115,22 @@ def build_write_trust_args(name: str, dirs: Sequence[str]) -> list[str]:
     """
     if not dirs:
         raise ValueError("at least one directory is required")
+    return build_exec_args(name, write_trust_command(dirs), tty=None)
+
+
+def write_trust_command(dirs: Sequence[str]) -> list[str]:
+    """Return the guest command writing the pi trust file.
+
+    The command part of :func:`build_write_trust_args`, for gateway
+    callers.
+
+    :param dirs: Guest directories to trust (non-empty).
+    :returns: Command list for
+        :meth:`agent_circus.msb_sdk.MsbGateway.exec`.
+    :raises ValueError: If *dirs* is empty.
+    """
+    if not dirs:
+        raise ValueError("at least one directory is required")
     payload = json.dumps(dict.fromkeys(dirs, True))
     script = (
         'mkdir -p "$HOME/.pi/agent" && '
@@ -111,7 +139,7 @@ def build_write_trust_args(name: str, dirs: Sequence[str]) -> list[str]:
         f"{payload}\n"
         f"{_TRUST_HEREDOC_DELIMITER}"
     )
-    return build_exec_args(name, ["sh", "-c", script], tty=None)
+    return ["sh", "-c", script]
 
 
 #: Node.js script merging Claude Code folder trust into the guest state file.
@@ -156,10 +184,26 @@ def build_write_claude_trust_args(name: str, dirs: Sequence[str]) -> list[str]:
     """
     if not dirs:
         raise ValueError("at least one directory is required")
+    return build_exec_args(name, write_claude_trust_command(dirs), tty=None)
+
+
+def write_claude_trust_command(dirs: Sequence[str]) -> list[str]:
+    """Return the guest command pre-trusting dirs for Claude Code.
+
+    The command part of :func:`build_write_claude_trust_args`, for
+    gateway callers.
+
+    :param dirs: Guest directories to trust (non-empty).
+    :returns: Command list for
+        :meth:`agent_circus.msb_sdk.MsbGateway.exec`.
+    :raises ValueError: If *dirs* is empty.
+    """
+    if not dirs:
+        raise ValueError("at least one directory is required")
     script = _CLAUDE_TRUST_SCRIPT.replace(
         "__DIRS__", json.dumps(list(dict.fromkeys(dirs)))
     )
-    return build_exec_args(name, ["node", "-e", script], tty=None)
+    return ["node", "-e", script]
 
 
 def build_repair_codex_daemon_args(name: str) -> list[str]:
@@ -181,6 +225,18 @@ def build_repair_codex_daemon_args(name: str) -> list[str]:
     :param name: Sandbox name.
     :returns: Argv list for :class:`agent_circus.msb.MsbInvoker`.
     """
+    return build_exec_args(name, repair_codex_daemon_command(), tty=None)
+
+
+def repair_codex_daemon_command() -> list[str]:
+    """Return the guest command repairing the codex daemon install.
+
+    The command part of :func:`build_repair_codex_daemon_args`, for
+    gateway callers.
+
+    :returns: Command list for
+        :meth:`agent_circus.msb_sdk.MsbGateway.exec`.
+    """
     script = (
         'd="$HOME/.codex/packages/app-server-daemon"\n'
         'if [ -L "$d/current" ]; then\n'
@@ -192,7 +248,7 @@ def build_repair_codex_daemon_args(name: str) -> list[str]:
         's="$HOME/.codex/app-server-control/app-server-control.sock"\n'
         'if [ -L "$s" ] && [ ! -e "$s" ]; then rm -f "$s"; fi'
     )
-    return build_exec_args(name, ["sh", "-c", script], tty=None)
+    return ["sh", "-c", script]
 
 
 def build_prepare_ssh_dir_args(name: str) -> list[str]:
@@ -201,8 +257,20 @@ def build_prepare_ssh_dir_args(name: str) -> list[str]:
     :param name: Sandbox name.
     :returns: Argv list for :class:`agent_circus.msb.MsbInvoker`.
     """
+    return build_exec_args(name, prepare_ssh_dir_command(), tty=None)
+
+
+def prepare_ssh_dir_command() -> list[str]:
+    """Return the guest command creating the SSH directory.
+
+    The command part of :func:`build_prepare_ssh_dir_args`, for gateway
+    callers.
+
+    :returns: Command list for
+        :meth:`agent_circus.msb_sdk.MsbGateway.exec`.
+    """
     script = f"mkdir -p {SSH_GUEST_DIR} && chmod 700 {SSH_GUEST_DIR}"
-    return build_exec_args(name, ["sh", "-c", script], tty=None)
+    return ["sh", "-c", script]
 
 
 def build_remove_guest_symlink_args(name: str, guest_path: str) -> list[str]:
@@ -249,8 +317,20 @@ def build_host_cas_probe_args(name: str) -> list[str]:
     :param name: Sandbox name.
     :returns: Argv list for :class:`agent_circus.msb.MsbInvoker`.
     """
+    return build_exec_args(name, host_cas_probe_command(), tty=None)
+
+
+def host_cas_probe_command() -> list[str]:
+    """Return the guest command reporting the host CA bundle presence.
+
+    The command part of :func:`build_host_cas_probe_args`, for gateway
+    callers.
+
+    :returns: Command list for
+        :meth:`agent_circus.msb_sdk.MsbGateway.exec`.
+    """
     script = f"if [ -s {HOST_CAS_GUEST_PATH} ]; then echo present; else echo absent; fi"
-    return build_exec_args(name, ["sh", "-c", script], tty=None)
+    return ["sh", "-c", script]
 
 
 def build_ssh_agent_probe_args(name: str) -> list[str]:
@@ -263,11 +343,25 @@ def build_ssh_agent_probe_args(name: str) -> list[str]:
     :returns: Argv list for :class:`agent_circus.msb.MsbInvoker`.
     """
     return build_exec_args(
-        name,
-        ["ssh-add", "-l"],
-        env={"SSH_AUTH_SOCK": SSH_AGENT_GUEST_SOCKET},
-        tty=None,
+        name, ssh_agent_probe_command(), env=SSH_AGENT_PROBE_ENV, tty=None
     )
+
+
+#: Environment of the SSH agent probe (see
+#: :func:`build_ssh_agent_probe_args`).
+SSH_AGENT_PROBE_ENV: dict[str, str] = {"SSH_AUTH_SOCK": SSH_AGENT_GUEST_SOCKET}
+
+
+def ssh_agent_probe_command() -> list[str]:
+    """Return the guest command listing the forwarded agent's keys.
+
+    The command part of :func:`build_ssh_agent_probe_args`, for gateway
+    callers.
+
+    :returns: Command list for
+        :meth:`agent_circus.msb_sdk.MsbGateway.exec`.
+    """
+    return ["ssh-add", "-l"]
 
 
 def _gitconfig_script() -> str:
@@ -308,19 +402,28 @@ def build_write_gitconfig_args(name: str, content: str) -> list[str]:
         :func:`agent_circus.gitconfig.render_managed_gitconfig`.
     :returns: Argv list for :class:`agent_circus.msb.MsbInvoker`.
     """
-    return build_exec_args(
-        name,
-        [
-            "sh",
-            "-c",
-            _gitconfig_script(),
-            "sh",
-            content,
-            GIT_GUEST_MANAGED_CONFIG,
-            GIT_GUEST_GLOBAL_CONFIG,
-        ],
-        tty=None,
-    )
+    return build_exec_args(name, write_gitconfig_command(content), tty=None)
+
+
+def write_gitconfig_command(content: str) -> list[str]:
+    """Return the guest command writing the managed git config.
+
+    The command part of :func:`build_write_gitconfig_args`, for gateway
+    callers.
+
+    :param content: Managed file text.
+    :returns: Command list for
+        :meth:`agent_circus.msb_sdk.MsbGateway.exec`.
+    """
+    return [
+        "sh",
+        "-c",
+        _gitconfig_script(),
+        "sh",
+        content,
+        GIT_GUEST_MANAGED_CONFIG,
+        GIT_GUEST_GLOBAL_CONFIG,
+    ]
 
 
 def build_pid1_probe_args(name: str) -> list[str]:
@@ -639,8 +742,18 @@ def build_install_executable_args(name: str, content: str, path: str) -> list[st
     :param path: Absolute guest destination path.
     :returns: Argv list for :class:`agent_circus.msb.MsbInvoker`.
     """
-    return build_exec_args(
-        name,
-        ["sh", "-c", _INSTALL_EXECUTABLE_SCRIPT, "sh", content, path],
-        tty=None,
-    )
+    return build_exec_args(name, install_executable_command(content, path), tty=None)
+
+
+def install_executable_command(content: str, path: str) -> list[str]:
+    """Return the guest command writing an executable file atomically.
+
+    The command part of :func:`build_install_executable_args`, for
+    gateway callers.
+
+    :param content: File content.
+    :param path: Absolute guest destination path.
+    :returns: Command list for
+        :meth:`agent_circus.msb_sdk.MsbGateway.exec`.
+    """
+    return ["sh", "-c", _INSTALL_EXECUTABLE_SCRIPT, "sh", content, path]
