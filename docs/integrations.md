@@ -1,21 +1,12 @@
 # Integrations
 
-## Plannotator with Pi
+## Plannotator sandbox setup
 
-Review Pi's plans in your host browser and send feedback to the same Pi session.
-Use Pi in the sandbox for this example. If you limit `[harnesses].enabled`,
-include `pi`.
+Plannotator shows plans in a review page in your host browser. The agent
+session runs in the sandbox, so you forward the review server port to the
+host. The review page has no login, so keep the host port on `127.0.0.1`.
 
-Add the package to `.pi/settings.json` in your project.
-
-```json
-{
-  "packages": ["npm:@plannotator/pi-extension@0.29.47"]
-}
-```
-
-Merge the following into `.agent-circus/config.toml`. Keep the host port on
-`127.0.0.1` because the review page has no login.
+Merge the following into `.agent-circus/config.toml`:
 
 ```toml
 [env]
@@ -36,12 +27,83 @@ existing sandbox, see [Port Forwarding](networking.md#port-forwarding).
 
 ```sh
 agent-circus up
+```
+
+## Plannotator with Pi
+
+Review Pi's plans in your host browser and send feedback to the same Pi
+session. Use Pi in the sandbox for this example. If you limit
+`[harnesses].enabled`, include `pi`.
+
+Add the package to `.pi/settings.json` in your project.
+
+```json
+{
+  "packages": ["npm:@plannotator/pi-extension@0.29.47"]
+}
+```
+
+Start the sandbox as shown in
+[Plannotator sandbox setup](#plannotator-sandbox-setup), then run Pi:
+
+```sh
 agent-circus exec -- pi
 ```
 
 Trust the project in Pi to load the extension. Run `/plannotator` in Pi and ask
 it to draft a plan. When Pi submits the plan, open
 <http://127.0.0.1:19432> in your host browser and send feedback.
+
+## Plannotator with OpenCode
+
+Review OpenCode's plans in your host browser and send feedback to the same
+OpenCode session. Use OpenCode in the sandbox for this example. If you limit
+`[harnesses].enabled`, include `opencode`.
+
+agent-circus copies `~/.config/opencode/opencode.json` from your host into the
+guest after every boot or start. Edit the file on the host, then start or
+restart the sandbox. See [Agents and Editors](agents.md) for details.
+
+Add the plugin to `opencode.json` in your project.
+
+```json
+{
+  "$schema": "https://opencode.ai/config.json",
+  "plugin": ["@plannotator/opencode@0.29.47"]
+}
+```
+
+The example pins the version for a repeatable setup. Use `@latest` to follow
+new releases. The default `plan-agent` workflow exposes the `submit_plan` tool
+to OpenCode's built-in `plan` agent only. To use other planning agents, keep
+the options inside the same plugin entry:
+
+```json
+{
+  "$schema": "https://opencode.ai/config.json",
+  "plugin": [
+    ["@plannotator/opencode@0.29.47", { "planningAgents": ["plan", "sisyphus"] }]
+  ]
+}
+```
+
+Start the sandbox as shown in
+[Plannotator sandbox setup](#plannotator-sandbox-setup), then run OpenCode:
+
+```sh
+agent-circus exec -- opencode
+```
+
+Run the `plan` agent in OpenCode and ask it to draft a plan. When OpenCode
+calls `submit_plan`, open <http://127.0.0.1:19432> in your host browser and
+send feedback. Approval lets the agent continue. Feedback returns structured
+annotations for a revision.
+
+If the plugin cannot run its embedded server, it falls back to the
+`plannotator` command. Install that command with the provision hook from
+[Standalone Plannotator commands](#standalone-plannotator-commands). The slash
+commands `/plannotator-review`, `/plannotator-annotate`, and
+`/plannotator-last` need the command too.
 
 ### Standalone Plannotator commands
 
