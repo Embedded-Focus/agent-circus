@@ -306,6 +306,24 @@ class FakeGateway:
                 self.copy_errors.pop(0)
             raise result
 
+    async def read_log(
+        self, name: str, command: Sequence[str], *, timeout: float
+    ) -> ExecOutcome:
+        """Record the call and return the next configured outcome."""
+        self.exec_calls.append(
+            {
+                "name": name,
+                "command": list(command),
+                "env": {},
+                "workdir": None,
+                "user": None,
+                "stdin_bytes": None,
+                "timeout": timeout,
+                "check": False,
+            }
+        )
+        return self._next_exec_result()
+
     async def list_volumes(self) -> list[VolumeInfo]:
         """Return the configured volumes."""
         return list(self.volumes)

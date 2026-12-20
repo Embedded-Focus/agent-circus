@@ -540,6 +540,10 @@ class MsbGateway(Protocol):
 
     async def copy_file(self, name: str, host_path: str, guest_path: str) -> None: ...
 
+    async def read_log(
+        self, name: str, command: Sequence[str], *, timeout: float
+    ) -> ExecOutcome: ...
+
     async def list_volumes(self) -> list[VolumeInfo]: ...
 
     async def list_images(self) -> list[ImageEntry]: ...
@@ -965,9 +969,25 @@ class MsbSdkGateway:
         except MicrosandboxError as e:
             raise _map_error("exec", e) from e
 
+    async def read_log(
+        self, name: str, command: Sequence[str], *, timeout: float
+    ) -> ExecOutcome:
+        """Run one captured guest command and collect its output.
+
+        The dashboard log reader's view of :meth:`exec`; the method
+        exists so the dashboard backend protocol covers both backends
+        with one shape.
+
+        :param name: Sandbox name.
+        :param command: Command and arguments.
+        :param timeout: Seconds the SDK waits for the command.
+        :returns: Exit code and output text.
+        :raises MsbCommandError: If the SDK call fails.
+        """
+        return await self.exec(name, command, timeout=timeout, check=False)
+
     async def copy_file(self, name: str, host_path: str, guest_path: str) -> None:
         """Copy one host file into the guest, the ``msb copy`` analogue.
-
         Host-verified facts (spike G4): ``fs.copy_from_host`` transfers
         single files only (a host directory raises ``IoError: io error:
         Is a directory``), does not create the guest parent (a missing

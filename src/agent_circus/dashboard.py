@@ -17,7 +17,7 @@ import logging
 import re
 import shlex
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any, Literal, Protocol
 
@@ -31,6 +31,8 @@ from .config import (
 from .daemons import parse_status_output
 from .dashboard_history import ResourceHistory
 from .exceptions import ConfigurationError, MsbCommandError
+from .exec_ import build_exec_args
+from .msb_sdk import ExecOutcome
 from .projects import classify_project_sandbox, project_root_mount_sources
 from .sandbox import (
     DOCKER_DATA_GUEST_PATH,
@@ -74,6 +76,10 @@ class DashboardBackend(Protocol):
         self, *, timeout: float | None = None
     ) -> dict[str, SandboxMetrics]: ...
 
+    async def read_log(
+        self, name: str, command: Sequence[str], *, timeout: float
+    ) -> ExecOutcome: ...
+
 
 class InvokerDashboardBackend:
     """CLI-backend adapter: run the msb calls in worker threads.
@@ -91,6 +97,29 @@ class InvokerDashboardBackend:
         :param invoker: Invoker bound to the resolved msb binary.
         """
         self._invoker = invoker
+
+    async def read_log(
+        self, name: str, command: Sequence[str], *, timeout: float
+    ) -> ExecOutcome:
+        """Run one captured guest command and collect its output.
+
+        :param name: Sandbox name.
+        :param command: Command and arguments.
+        :param timeout: Seconds to wait for the command.
+        :returns: Exit code and output text.
+        :raises MsbCommandError: If the command cannot run.
+        """
+        result = await asyncio.to_thread(
+            self._invoker.run,
+            build_exec_args(name, list(command), tty=None),
+            check=False,
+            timeout=timeout,
+        )
+        return ExecOutcome(
+            exit_code=result.returncode,
+            stdout=result.stdout or "",
+            stderr=result.stderr or "",
+        )
 
     async def list_sandboxes(self) -> list[SandboxInfo]:
         """Run ``msb list --format json`` and parse the entries.
@@ -923,14 +952,12 @@ class DashboardCollector:
             sandbox in the last views or the daemon is unknown.
         """
         from .daemons import build_logs_command
-        from .exec_ import build_exec_args
+        from .router import ROUTER_LOG_DIR
 
         view = await self.running_managed_view(sandbox)
         if view is None:
             raise KeyError(f"no running managed sandbox named {sandbox!r}")
         if daemon == "_router":
-            from .router import ROUTER_LOG_DIR
-
             command = ["tail", "-n", str(lines), f"{ROUTER_LOG_DIR}/current"]
         else:
             if not _DAEMON_NAME.fullmatch(daemon) or not any(
@@ -938,11 +965,8 @@ class DashboardCollector:
             ):
                 raise KeyError(f"no daemon named {daemon!r} in sandbox {sandbox!r}")
             command = build_logs_command(daemon, lines, follow=False)
-        args = build_exec_args(sandbox, command, tty=None)
-        result = await asyncio.to_thread(
-            self._invoker.run, args, check=False, timeout=10
-        )
-        text = result.stdout or ""
-        if result.returncode != 0 and result.stderr:
+        result = await self._backend.read_log(sandbox, command, timeout=10)
+        text = result.stdout
+        if result.exit_code != 0 and result.stderr:
             text += "\n--- stderr ---\n" + result.stderr
         return text
