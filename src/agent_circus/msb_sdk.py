@@ -126,7 +126,13 @@ def _volumes_from_specs(
     if docker_disk_mib is not None:
         if docker_volume is not None:
             volumes[_docker_guest_path()] = _sdk().Volume.named(
-                docker_volume, kind=_sdk().VolumeKind.DISK, size_mib=docker_disk_mib
+                docker_volume,
+                # Without a mode the SDK requires an existing volume and
+                # the first up fails with "volume not found"; the binary
+                # --mount-named creates the volume instead.
+                mode=_sdk().NamedVolumeMode.ENSURE_EXISTS,
+                kind=_sdk().VolumeKind.DISK,
+                size_mib=docker_disk_mib,
             )
         else:
             volumes[_docker_guest_path()] = _sdk().Volume.owned(

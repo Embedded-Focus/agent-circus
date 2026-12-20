@@ -171,8 +171,13 @@ class FakeSdkModule:
 
     def __getattr__(self, name: str) -> Any:
         # Only reached when the attribute is not set: fall back to the
-        # real module for the pure builders.
-        return getattr(msb_sdk.microsandbox, name)
+        # real module for the pure builders. The real module is read
+        # through sys.modules because monkeypatching msb_sdk.microsandbox
+        # (the usual seam) would make this fallback recursive.
+        import sys
+
+        real = sys.modules["microsandbox"]
+        return getattr(real, name)
 
     def _page_for(self, cursor: str | None) -> FakePage:
         if cursor is None:
@@ -928,6 +933,10 @@ class TestBoot:
         assert spec["named"] == "agents-demo-docker"
         assert spec["named_kind"] == "disk"
         assert spec["size_mib"] == 10240
+        # The mode must ensure the volume exists (the binary
+        # --mount-named creates it too); without it the first up fails
+        # with "volume not found".
+        assert spec["named_mode"] == "ensure-exists"
 
     def test_boot_maps_an_owned_docker_disk(
         self, monkeypatch: pytest.MonkeyPatch
