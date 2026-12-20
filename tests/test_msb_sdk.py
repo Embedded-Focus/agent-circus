@@ -1419,6 +1419,220 @@ class TestOpenShell:
         assert shell_handle.killed
 
 
+class FakeAcpHandle:
+    """A fake SDK ``ExecHandle`` for the ACP pump tests.
+
+    Feeds the configured events to the async iteration, records the
+    sink writes, and answers ``wait()`` immediately.
+
+    :param events: ``(event_type, data)`` pairs for the output pump.
+    :param wait_result: The ``(exit_code, success)`` pair for ``wait()``.
+    """
+
+    def __init__(
+        self,
+        events: list[tuple[str, bytes | None]] | None = None,
+        wait_result: tuple[int, bool] = (0, True),
+    ) -> None:
+        self.events = list(events or [])
+        self.wait_result = wait_result
+        self.sink = FakeExecSink()
+        self.killed = False
+        self.calls: list[tuple[tuple[Any, ...], dict[str, Any]]] = []
+
+    def take_stdin(self) -> FakeExecSink:
+        return self.sink
+
+    async def kill(self) -> None:
+        self.killed = True
+
+    def __aiter__(self) -> Any:
+        return self._iterate()
+
+    async def _iterate(self) -> Any:
+        for event_type, data in self.events:
+            yield SimpleNamespace(event_type=event_type, data=data)
+
+    async def wait(self) -> tuple[int, bool]:
+        return self.wait_result
+
+
+def acp_sdk(
+    monkeypatch: pytest.MonkeyPatch,
+    events: list[tuple[str, bytes | None]],
+    wait_result: tuple[int, bool] = (0, True),
+) -> tuple[MsbSdkGateway, FakeAcpHandle, FakeSandboxHandle]:
+    """Build a gateway whose sandbox streams the given ACP events.
+
+    :param monkeypatch: Pytest monkeypatch helper.
+    :param events: Events the fake handle emits.
+    :param wait_result: The handle's ``wait()`` result.
+    :returns: The gateway, the fake exec handle, and the sandbox handle.
+    """
+    sdk = make_fake_sdk()
+    acp_handle = FakeAcpHandle(events, wait_result)
+
+    class Handle2(FakeSandboxHandle):
+        async def exec_stream(self, cmd, args=None, **kwargs):
+            self.calls.append(("exec_stream", (cmd, args)))
+            self.exec_calls.append(((cmd, args), kwargs))
+            return acp_handle
+
+    handle = Handle2(sandbox_info("a", "running"))
+    sdk.sandboxes["a"] = handle
+    gateway = make_gateway(monkeypatch, sdk)
+    return gateway, acp_handle, handle
+
+
+class TestAcpStream:
+    def test_acp_stream_is_byte_exact_and_separates_stderr(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        gateway, _acp, sandbox = acp_sdk(
+            monkeypatch,
+            [("stdout", b'{"jsonrpc":"2.0"}\n'), ("stderr", b"noise\n")],
+        )
+        out = io.BytesIO()
+        err = io.BytesIO()
+
+        code = run_async(
+            gateway.acp_stream(
+                "a", ["agent", "--acp"], stdin=io.BytesIO(b""), stdout=out, stderr=err
+            )
+        )
+
+        assert code == 0
+        assert out.getvalue() == b'{"jsonrpc":"2.0"}\n'
+        assert err.getvalue() == b"noise\n"
+        # The stream opens with a piped stdin.
+        ((_, kwargs),) = [(a, k) for a, k in sandbox.exec_calls]
+        assert kwargs["stdin"] == microsandbox.Stdin.pipe()
+
+    def test_acp_stream_forwards_host_stdin_to_the_guest(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        gateway, acp_handle, _sandbox = acp_sdk(monkeypatch, [])
+        payload = b'{"id":1}\n' * 3
+
+        code = run_async(
+            gateway.acp_stream(
+                "a",
+                ["agent", "--acp"],
+                stdin=io.BytesIO(payload),
+                stdout=io.BytesIO(),
+                stderr=io.BytesIO(),
+            )
+        )
+
+        assert code == 0
+        assert acp_handle.sink.written == [payload]
+        assert acp_handle.sink.closed
+
+    def test_acp_stream_reports_the_guest_exit_code(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        gateway, _acp, _sandbox = acp_sdk(
+            monkeypatch, [("stdout", b"x\n")], wait_result=(3, False)
+        )
+
+        code = run_async(
+            gateway.acp_stream(
+                "a",
+                ["agent"],
+                stdin=io.BytesIO(b""),
+                stdout=io.BytesIO(),
+                stderr=io.BytesIO(),
+            )
+        )
+
+        assert code == 3
+
+    def test_acp_stream_calls_the_observer_per_direction(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        gateway, _acp, _sandbox = acp_sdk(
+            monkeypatch, [("stdout", b"OUT"), ("stderr", b"ERR")]
+        )
+        seen: list[tuple[str, bytes]] = []
+
+        run_async(
+            gateway.acp_stream(
+                "a",
+                ["agent"],
+                stdin=io.BytesIO(b"IN"),
+                stdout=io.BytesIO(),
+                stderr=io.BytesIO(),
+                observer=lambda d, c: seen.append((d, c)),
+            )
+        )
+
+        assert ("client-to-agent", b"IN") in seen
+        assert ("agent-to-client", b"OUT") in seen
+        assert ("agent-stderr", b"ERR") in seen
+
+    def test_acp_stream_discards_stderr_without_a_sink(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        gateway, _acp, _sandbox = acp_sdk(monkeypatch, [("stderr", b"noise\n")])
+
+        code = run_async(
+            gateway.acp_stream(
+                "a", ["agent"], stdin=io.BytesIO(b""), stdout=io.BytesIO()
+            )
+        )
+
+        assert code == 0
+
+    def test_acp_stream_returns_zero_when_the_host_stdout_breaks(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        class BrokenOut:
+            def write(self, data: bytes) -> None:
+                raise OSError("broken pipe")
+
+            def flush(self) -> None:
+                pass
+
+        gateway, acp_handle, _sandbox = acp_sdk(
+            monkeypatch, [("stdout", b"x\n")], wait_result=(5, True)
+        )
+
+        code = run_async(
+            gateway.acp_stream(
+                "a", ["agent"], stdin=io.BytesIO(b""), stdout=BrokenOut()
+            )
+        )
+
+        assert code == 0
+        assert acp_handle.killed
+
+    def test_acp_stream_maps_sdk_errors(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        sdk = make_fake_sdk()
+        handle = FakeSandboxHandle(
+            sandbox_info("a", "running"), stream_handles=[FakeError("no stream")]
+        )
+        sdk.sandboxes["a"] = handle
+        gateway = make_gateway(monkeypatch, sdk)
+
+        with pytest.raises(MsbCommandError, match="msb exec --stream failed"):
+            run_async(
+                gateway.acp_stream(
+                    "a", ["agent"], stdin=io.BytesIO(b""), stdout=io.BytesIO()
+                )
+            )
+
+    def test_acp_stream_rejects_an_empty_command(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        sdk = make_fake_sdk()
+        gateway = make_gateway(monkeypatch, sdk)
+
+        with pytest.raises(ValueError, match="empty"):
+            run_async(
+                gateway.acp_stream("a", [], stdin=io.BytesIO(b""), stdout=io.BytesIO())
+            )
+
+
 class TestVolumesAndImages:
     def test_volumes_convert_to_agent_circus_volume_info(
         self, monkeypatch: pytest.MonkeyPatch

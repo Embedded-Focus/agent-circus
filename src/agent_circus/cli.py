@@ -388,6 +388,21 @@ def _configure_acp_logging(settings: object) -> None:
     setup_logging(level=str(level), log_file=Path(log_file), to_stderr=False)
 
 
+def _acp_stderr_log_path(settings: object) -> Path:
+    """Return the log file that receives guest stderr in ACP mode.
+
+    The same file the ACP logging writes: the guest's stderr events
+    join the agent-circus log lines, and the terminal stays clean (the
+    ACP backend treats stderr as an error channel).
+
+    :param settings: Value of ``ctx.obj`` as set by the ``main``
+        callback.
+    :returns: The log file path.
+    """
+    options = settings if isinstance(settings, dict) else {}
+    return Path(options.get("log_file") or DEFAULT_ACP_LOG_FILE)
+
+
 @app.callback()
 def main(
     ctx: typer.Context,
@@ -6003,7 +6018,35 @@ def exec_(
     returncode = 1
     try:
         if acp:
-            if trace_session is None:
+            if gateway is not None:
+                # The SDK exec_stream pump (G13): byte-exact stdout,
+                # stderr events routed to the ACP log file, piped host
+                # stdin. The trace observer records the same directions
+                # as the binary pump.
+                if trace_session is not None:
+                    trace_session.start_collectors(invoker.binary, name)
+                command, literal_env = exec_command_with_env(
+                    cmd, env=env_map or None, shell_env=shell_env or None
+                )
+                with open(_acp_stderr_log_path(ctx.obj), "ab") as acp_log_file:
+                    returncode = run_async(
+                        gateway.acp_stream(
+                            name,
+                            command,
+                            env=literal_env or None,
+                            workdir=guest_workdir,
+                            user=user,
+                            stdin=sys.stdin.buffer,
+                            stdout=sys.stdout.buffer,
+                            stderr=acp_log_file,
+                            observer=(
+                                trace_session.record_stream
+                                if trace_session is not None
+                                else None
+                            ),
+                        )
+                    )
+            elif trace_session is None:
                 returncode = run_acp_stream(argv)
             else:
                 returncode = run_acp_stream(

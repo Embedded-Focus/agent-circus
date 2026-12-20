@@ -22,7 +22,10 @@ S6_PID1_COMM = "s6-svscan"
 ACP_FLAGS: tuple[str, ...] = ("--stream", "--quiet")
 INTERACTIVE_FLAGS: tuple[str, ...] = ("--tty",)
 
-_COPY_CHUNK = 65536
+#: Chunk size for byte-faithful stream copies (ACP pump, gateway stdin
+#: pump). Shared so both pumps forward a partially filled pipe at the
+#: same granularity.
+COPY_CHUNK = 65536
 
 logger = logging.getLogger(__name__)
 
@@ -606,7 +609,7 @@ def _copy_bytes(
     try:
         read = getattr(src, "read1", None) or src.read
         while True:
-            chunk = read(_COPY_CHUNK)
+            chunk = read(COPY_CHUNK)
             if not chunk:
                 return True
             if observer is not None:

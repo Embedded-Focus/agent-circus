@@ -26,7 +26,8 @@ import json
 import logging
 import os
 import sys
-from collections.abc import Coroutine, Mapping, Sequence
+import threading
+from collections.abc import Callable, Coroutine, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import Any, Literal, Protocol, TypeVar
@@ -36,7 +37,7 @@ from microsandbox_core._native import set_runtime_msb_path
 from microsandbox_core.errors import MicrosandboxError, SandboxNotFoundError
 
 from .exceptions import ConfigurationError, MsbCommandError
-from .exec_ import remove_guest_symlink_command
+from .exec_ import COPY_CHUNK, remove_guest_symlink_command
 from .images import ImageEntry
 from .msb import remediation_hint, resolve_msb_binary
 from .sandbox import SandboxInfo, SandboxMetrics, VolumeInfo
@@ -203,6 +204,62 @@ def _sdk() -> Any:
     whose ``Any`` return type keeps the dynamic surface in one place.
     """
     return microsandbox
+
+
+async def _wait_exit_code(handle: Any) -> int:
+    """Wait for an ``ExecHandle`` and return its exit code.
+
+    :param handle: SDK ``ExecHandle``.
+    :returns: The guest exit code.
+    :raises MicrosandboxError: If the wait fails.
+    """
+    code, _success = await handle.wait()
+    return int(code)
+
+
+def _queue_chunk(
+    loop: asyncio.AbstractEventLoop,
+    chunks: asyncio.Queue[bytes | None],
+    host_gone: asyncio.Event,
+    chunk: bytes | None,
+) -> None:
+    """Queue a chunk from the reader thread; ignore a closed loop.
+
+    The reader thread can outlive the session (the pumps are cancelled
+    as soon as one side ends), so a chunk queued after the loop closed
+    is dropped instead of raising in the thread.
+
+    :param loop: The session's event loop.
+    :param chunks: Queue the stdin pump reads.
+    :param host_gone: Event set when the host side went away.
+    :param chunk: The chunk, or ``None`` for EOF.
+    """
+    try:
+        loop.call_soon_threadsafe(chunks.put_nowait, chunk)
+    except RuntimeError:
+        # The loop closed while the thread was still reading; the
+        # session is over either way.
+        host_gone.set()
+
+
+async def _close_sink_best_effort(sink: Any) -> None:
+    if sink is None:
+        return
+    try:
+        await sink.close()
+    except Exception as e:  # noqa: BLE001 - the guest side is ending anyway
+        logger.debug("ACP stdin sink close failed: %s", e)
+
+
+async def _kill_best_effort(handle: Any) -> None:
+    """Kill an ``ExecHandle``; a failing kill only logs.
+
+    :param handle: SDK ``ExecHandle``.
+    """
+    try:
+        await handle.kill()
+    except Exception as e:  # noqa: BLE001 - the guest may have ended already
+        logger.debug("ACP stream kill failed (already ended?): %s", e)
 
 
 class ShellSession:
@@ -698,6 +755,21 @@ class MsbGateway(Protocol):
         cols: int = 80,
         rows: int = 24,
     ) -> Any: ...
+
+    async def acp_stream(
+        self,
+        name: str,
+        command: Sequence[str],
+        *,
+        env: Mapping[str, str] | None = None,
+        workdir: str | None = None,
+        user: str | None = None,
+        stdin: Any = None,
+        stdout: Any = None,
+        stderr: Any = None,
+        observer: Callable[[str, bytes], None] | None = None,
+        grace_seconds: float = 5.0,
+    ) -> int: ...
 
     async def copy_file(self, name: str, host_path: str, guest_path: str) -> None: ...
 
@@ -1231,6 +1303,167 @@ class MsbSdkGateway:
         except MicrosandboxError as e:
             raise _map_error("exec --tty", e) from e
         return ShellSession(handle, cols, rows)
+
+    async def acp_stream(
+        self,
+        name: str,
+        command: Sequence[str],
+        *,
+        env: Mapping[str, str] | None = None,
+        workdir: str | None = None,
+        user: str | None = None,
+        stdin: Any = None,
+        stdout: Any = None,
+        stderr: Any = None,
+        observer: Callable[[str, bytes], None] | None = None,
+        grace_seconds: float = 5.0,
+    ) -> int:
+        """Run a bidirectional, byte-faithful ACP session (G13).
+
+        The ``msb exec --stream --quiet`` replacement: ``exec_stream``
+        with ``Stdin.pipe()``. Host stdin is forwarded verbatim to the
+        guest, guest stdout is written to *stdout* chunk by chunk (never
+        buffered or re-framed), and guest stderr events go to *stderr* --
+        the ACP log file, never the terminal, because the ACP backend
+        treats stderr as an error channel.
+
+        The session ends when the guest command exits, the host stdin
+        reaches EOF (the guest gets the grace period, then a kill), or
+        a stream write fails (the editor went away: kill and return 0).
+        Genuine exit codes propagate unchanged.
+
+        :param name: Sandbox name.
+        :param command: Command and arguments.
+        :param env: Per-execution guest environment overrides.
+        :param workdir: Guest working directory.
+        :param user: Guest user.
+        :param stdin: Host stdin (binary); defaults to
+            :data:`sys.stdin.buffer`.
+        :param stdout: Host stdout (binary); defaults to
+            :data:`sys.stdout.buffer`.
+        :param stderr: Sink for guest stderr chunks (binary); defaults
+            to discarding them.
+        :param observer: Optional callback for exact stream chunks,
+            called with the direction (``client-to-agent``,
+            ``agent-to-client``, ``agent-stderr``).
+        :param grace_seconds: Grace period after stdin EOF before the
+            guest command is killed.
+        :returns: The guest exit code; 0 when the host side vanished.
+        :raises MsbCommandError: If the SDK call fails.
+        """
+        if not command:
+            raise ValueError("command must not be empty")
+        host_stdin = sys.stdin.buffer if stdin is None else stdin
+        host_stdout = sys.stdout.buffer if stdout is None else stdout
+        loop = asyncio.get_running_loop()
+        try:
+            sb: Any = await _sdk().Sandbox.get(name)
+            handle: Any = await sb.exec_stream(
+                command[0],
+                list(command[1:]),
+                cwd=workdir,
+                user=user,
+                env=dict(env) if env else None,
+                stdin=_sdk().Stdin.pipe(),
+            )
+        except MicrosandboxError as e:
+            raise _map_error("exec --stream", e) from e
+        sink = handle.take_stdin()
+        host_gone = asyncio.Event()
+        chunks: asyncio.Queue[bytes | None] = asyncio.Queue()
+
+        def _read_host_stdin() -> None:
+            """Read the host stdin in a thread; queue chunks for the pump."""
+            try:
+                read = getattr(host_stdin, "read1", None) or host_stdin.read
+                while True:
+                    chunk = read(COPY_CHUNK)
+                    if not chunk:
+                        break
+                    _queue_chunk(loop, chunks, host_gone, chunk)
+            except (OSError, ValueError):
+                loop.call_soon_threadsafe(host_gone.set)
+            finally:
+                _queue_chunk(loop, chunks, host_gone, None)
+
+        reader = threading.Thread(
+            target=_read_host_stdin, name="acp-stdin", daemon=True
+        )
+        reader.start()
+
+        async def pump_stdin() -> None:
+            """Forward queued host chunks to the guest sink."""
+            while True:
+                chunk = await chunks.get()
+                if chunk is None or host_gone.is_set():
+                    break
+                if observer is not None:
+                    observer("client-to-agent", chunk)
+                await sink.write(chunk)
+            await sink.close()
+
+        async def pump_output() -> None:
+            """Write guest stdout out and route stderr to the sink."""
+            async for event in handle:
+                if not event.data:
+                    continue
+                data = bytes(event.data)
+                if event.event_type == "stdout":
+                    if observer is not None:
+                        observer("agent-to-client", data)
+                    try:
+                        host_stdout.write(data)
+                        host_stdout.flush()
+                    except (OSError, ValueError):
+                        loop.call_soon_threadsafe(host_gone.set)
+                        return
+                elif event.event_type == "stderr":
+                    if observer is not None:
+                        observer("agent-stderr", data)
+                    if stderr is not None:
+                        try:
+                            stderr.write(data)
+                            stderr.flush()
+                        except (OSError, ValueError):
+                            pass
+
+        stdin_task = asyncio.create_task(pump_stdin())
+        output_task = asyncio.create_task(pump_output())
+        wait_task = asyncio.create_task(_wait_exit_code(handle))
+        done, _pending = await asyncio.wait(
+            {stdin_task, output_task}, return_when=asyncio.FIRST_COMPLETED
+        )
+        for task in (stdin_task, output_task):
+            if task not in done:
+                task.cancel()
+        await asyncio.gather(stdin_task, output_task, return_exceptions=True)
+        if output_task in done and output_task.exception() is None:
+            # The guest output ended or the host went away: close the
+            # sink so a still-running guest sees EOF.
+            await _close_sink_best_effort(sink)
+        if host_gone.is_set():
+            # The editor went away: stop the guest, report 0.
+            await _kill_best_effort(handle)
+            return 0
+        # The guest ended its output or stdin hit EOF: give it the grace
+        # period to exit on its own, then kill. asyncio.wait never
+        # cancels the waiter, so the native wait stays usable.
+        killed = False
+        await asyncio.wait({wait_task}, timeout=grace_seconds)
+        if not wait_task.done():
+            killed = True
+            await _kill_best_effort(handle)
+            await asyncio.wait({wait_task}, timeout=grace_seconds)
+        if killed:
+            return 0
+        if wait_task.cancelled():
+            return 0
+        exc = wait_task.exception()
+        if isinstance(exc, MicrosandboxError):
+            raise _map_error("exec --stream", exc)
+        if exc is not None:
+            return 0
+        return wait_task.result()
 
     async def copy_file(self, name: str, host_path: str, guest_path: str) -> None:
         """Copy one host file into the guest, the ``msb copy`` analogue.
