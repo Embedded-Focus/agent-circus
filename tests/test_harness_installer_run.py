@@ -479,6 +479,7 @@ def test_run_sdk_backend_boots_and_installs_through_the_gateway(
         # The install exec; the guest writes the layer on success.
         ExecOutcome(exit_code=0, stdout="", stderr="")
     ]
+    invoker = FakeInvoker([], binary=Path("/fake/msb"))
 
     class FakeSdkGatewayFactory:
         """Stand-in for create_gateway that hands out one fake."""
@@ -493,8 +494,6 @@ def test_run_sdk_backend_boots_and_installs_through_the_gateway(
     factory = FakeSdkGatewayFactory()
     monkeypatch.setenv("AGENT_CIRCUS_MSB_BACKEND", "sdk")
     monkeypatch.setattr(installer_module, "create_gateway", factory)
-    # FakeGateway.remove does not write the layer; the install must
-    # succeed before the removal, so simulate the guest side on exec.
     original_exec = gateway.exec
 
     async def exec_with_layer(name, command, **kwargs):
@@ -505,7 +504,7 @@ def test_run_sdk_backend_boots_and_installs_through_the_gateway(
     monkeypatch.setattr(gateway, "exec", exec_with_layer)
 
     records = run_harness_installer(
-        cast(MsbInvoker, FakeInvoker([])),
+        cast(MsbInvoker, invoker),
         AgentCircusConfig(),
         "localhost/agent-circus-base:abc",
         "amd64",
@@ -516,6 +515,9 @@ def test_run_sdk_backend_boots_and_installs_through_the_gateway(
     )
 
     assert len(records) == 1
+    # The gateway is pinned to the invoker's binary, so the SDK runtime
+    # and the cli-backend binary calls share one runtime home.
+    assert factory.calls == [(("/fake/msb",), {})]
     boot = gateway.boot_calls[0]
     assert boot["name"] == INSTALLER_SANDBOX_NAME
     assert boot["image"] == "localhost/agent-circus-base:abc"

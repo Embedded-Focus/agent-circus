@@ -386,13 +386,23 @@ def test_installer_sdk_backend_boots_and_removes_through_the_gateway(
     behavior, config, store = installer
     gateway = FakeGateway()
     monkeypatch.setenv("AGENT_CIRCUS_MSB_BACKEND", "sdk")
-    monkeypatch.setattr(skills_module, "create_gateway", lambda *_a, **_k: gateway)
+
+    captured_binaries: list[str | None] = []
+
+    def fake_create_gateway(binary: str | None = None) -> FakeGateway:
+        captured_binaries.append(binary)
+        return gateway
+
+    monkeypatch.setattr(skills_module, "create_gateway", fake_create_gateway)
 
     rc = run_skills_installer(
         cast(MsbInvoker, FakeInvoker(Path("/fake"))), config, ["add", "owner/repo"]
     )
 
     assert rc == 0
+    # The gateway is pinned to the invoker's binary, so the SDK runtime
+    # and the interactive binary exec share one runtime home.
+    assert captured_binaries == ["/fake"]
     boot = gateway.boot_calls[0]
     assert boot["name"] == "circus-skills"
     assert boot["image"] == "localhost/agent-circus-base:abababababab"

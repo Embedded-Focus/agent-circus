@@ -276,7 +276,12 @@ def run_harness_installer(
     lock_path = harness_installer_lock_path(environ)
     try:
         with installer_lock(lock_path, description="agent-circus harness install"):
-            gateway = create_gateway() if sdk_backend_selected() else None
+            # Pin the same binary the invoker uses, so the SDK runtime
+            # and the cli-backend binary calls share one runtime home
+            # ([msb] binary, MSB_PATH, or the wheel bundle).
+            gateway = (
+                create_gateway(str(invoker.binary)) if sdk_backend_selected() else None
+            )
             return run_async(
                 _run_locked(
                     invoker,
