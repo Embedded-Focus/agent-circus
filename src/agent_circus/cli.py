@@ -5373,29 +5373,30 @@ def logs(
         raise typer.Exit(code=1) from e
     name = target.identity.sandbox_name
     _require_running_sandbox(invoker, name)
+    gateway = create_gateway(_config.binary) if sdk_backend_selected() else None
     if follow:
-        _logs_follow(invoker, name, selected, lines, labels, timestamps)
+        run_async(
+            _logs_follow(invoker, gateway, name, selected, lines, labels, timestamps)
+        )
         return
     try:
-        result = invoker.run(
-            build_exec_args(
-                name,
+        result = run_async(
+            _guest_exec(name, invoker, gateway)(
                 ["sh", "-c", build_logs_script(selected, lines, labels=labels)],
-                tty=None,
-            ),
-            check=False,
+                check=False,
+            )
         )
     except MsbCommandError as e:
         typer.echo(f"Error: {e}", err=True)
         raise typer.Exit(code=1) from e
-    if result.returncode != 0:
+    if result.exit_code != 0:
         typer.echo(
             f"Error: reading the logs of {name} failed "
-            f"(exit code {result.returncode}): {(result.stderr or '').strip()}",
+            f"(exit code {result.exit_code}): {result.stderr.strip()}",
             err=True,
         )
         raise typer.Exit(code=1)
-    output = result.stdout or ""
+    output = result.stdout
     if not output.strip():
         typer.echo(
             f"No log output found in {name}. The log files appear once the "
@@ -5470,8 +5471,44 @@ def _stream_logs(argv: list[str], transform: Callable[[str], str]) -> int:
     return proc.wait()
 
 
-def _logs_follow(
+class _LineTransformStream:
+    """Write adapter that transforms complete lines of a byte stream.
+
+    Buffers incoming bytes, splits them at newlines, decodes each line,
+    applies the transform, and writes the result to the terminal. Used
+    as the ``stdout`` stream of a gateway pass-through exec so the log
+    normalizer (``--timestamps``) also works on the sdk backend.
+
+    Shortcoming: a trailing chunk without a final newline stays in the
+    buffer until the next line arrives; ``tail -F`` output always ends
+    with a newline, so a follower does not hit this.
+
+    :param transform: Applied to every line (without its newline).
+    """
+
+    def __init__(self, transform: Callable[[str], str]) -> None:
+        self._transform = transform
+        self._buffer = b""
+
+    def write(self, data: bytes) -> None:
+        """Buffer *data* and write out every complete line.
+
+        :param data: Next raw bytes of the guest output.
+        """
+        self._buffer += data
+        while b"\n" in self._buffer:
+            line, self._buffer = self._buffer.split(b"\n", 1)
+            sys.stdout.write(self._transform(line.decode(errors="replace")) + "\n")
+        sys.stdout.flush()
+
+    def flush(self) -> None:
+        """Flush the terminal stream (the buffer stays for more input)."""
+        sys.stdout.flush()
+
+
+async def _logs_follow(
     invoker: MsbInvoker,
+    gateway: MsbGateway | None,
     name: str,
     selected: tuple[LogSource, ...],
     lines: int,
@@ -5481,7 +5518,7 @@ def _logs_follow(
     """Follow the selected log sources of a sandbox.
 
     Discovers the existing files first (so ``tail -F`` never retries a
-    missing path), then streams through one ``msb exec``. With labels,
+    missing path), then streams through one exec. With labels,
     one labeled ``tail -F`` pipeline per file runs in the guest (see
     :func:`agent_circus.logs.build_follow_logs_script`); without labels,
     a single plain ``tail -F`` follows every file — and the two-stage
@@ -5490,7 +5527,12 @@ def _logs_follow(
     kernel is selected. Order is preserved within each source; the
     concurrent pipelines interleave sources by arrival.
 
-    :param invoker: Invoker bound to the resolved msb binary.
+    On the sdk backend the discovery exec and the follower stream go
+    through the gateway; the cli backend keeps the binary invoker.
+
+    :param invoker: Invoker bound to the resolved msb binary (cli
+        backend).
+    :param gateway: SDK gateway, or ``None`` on the cli backend.
     :param name: Sandbox name.
     :param selected: Sources to follow; the kernel follows via a
         snapshot plus ``dmesg --follow-new``.
@@ -5501,24 +5543,22 @@ def _logs_follow(
     """
     file_sources = [source for source in selected if source.pattern is not None]
     kernel_selected = any(source.pattern is None for source in selected)
+    guest_exec = _guest_exec(name, invoker, gateway)
     try:
-        result = invoker.run(
-            build_exec_args(
-                name, ["sh", "-c", build_log_files_script(file_sources)], tty=None
-            ),
-            check=False,
+        result = await guest_exec(
+            ["sh", "-c", build_log_files_script(file_sources)], check=False
         )
     except MsbCommandError as e:
         typer.echo(f"Error: {e}", err=True)
         raise typer.Exit(code=1) from e
-    if result.returncode != 0:
+    if result.exit_code != 0:
         typer.echo(
             f"Error: discovering the log files of {name} failed "
-            f"(exit code {result.returncode}): {(result.stderr or '').strip()}",
+            f"(exit code {result.exit_code}): {result.stderr.strip()}",
             err=True,
         )
         raise typer.Exit(code=1)
-    files = parse_log_files_output(result.stdout or "")
+    files = parse_log_files_output(result.stdout)
     if not files and not kernel_selected:
         typer.echo(f"No log files exist yet in {name}.")
         return
@@ -5541,15 +5581,28 @@ def _logs_follow(
         ]
     else:
         follow_argv = ["tail", "-F", "-n", str(max(lines, 1)), "--", *files]
-    exec_argv = build_exec_args(name, follow_argv, tty=None)
     try:
         if timestamps:
-            returncode = _stream_logs(
-                [str(invoker.binary), *exec_argv], normalize_log_line
-            )
+            # The transform runs on the host; on the sdk backend it
+            # rides a line-splitting write adapter in front of the
+            # gateway stream, and on the cli backend the line reader of
+            # _stream_logs.
+            if gateway is not None:
+                returncode = await gateway.exec_pass_through(
+                    name, follow_argv, stdout=_LineTransformStream(normalize_log_line)
+                )
+            else:
+                returncode = _stream_logs(
+                    [
+                        str(invoker.binary),
+                        *build_exec_args(name, follow_argv, tty=None),
+                    ],
+                    normalize_log_line,
+                )
         else:
-            tail = invoker.run(exec_argv, check=False, capture_output=False)
-            returncode = tail.returncode
+            returncode = await _guest_exec_pass_through(name, invoker, gateway)(
+                follow_argv
+            )
     except KeyboardInterrupt:
         raise typer.Exit(code=130) from None
     except MsbCommandError as e:
@@ -6668,21 +6721,20 @@ def daemon_logs(
     name = target.identity.sandbox_name
     _require_daemon(config, daemon_name)
     _require_running_sandbox(invoker, name)
+    gateway = create_gateway(config.binary) if sdk_backend_selected() else None
     try:
-        result = invoker.run(
-            build_exec_args(
-                name, build_logs_command(daemon_name, lines, follow), tty=None
-            ),
-            check=False,
-            capture_output=False,
+        returncode = run_async(
+            _guest_exec_pass_through(name, invoker, gateway)(
+                build_logs_command(daemon_name, lines, follow)
+            )
         )
     except KeyboardInterrupt:
         raise typer.Exit(code=130) from None
     except MsbCommandError as e:
         typer.echo(f"Error: {e}", err=True)
         raise typer.Exit(code=1) from e
-    if result.returncode != 0:
-        raise typer.Exit(code=result.returncode)
+    if returncode != 0:
+        raise typer.Exit(code=returncode)
 
 
 @hook_app.command(name="run")
@@ -6779,21 +6831,20 @@ def hook_logs(
     name = target.identity.sandbox_name
     _require_hook(config, hook_name)
     _require_running_sandbox(invoker, name)
+    gateway = create_gateway(config.binary) if sdk_backend_selected() else None
     try:
-        result = invoker.run(
-            build_exec_args(
-                name, build_hook_logs_command(hook_name, lines, follow), tty=None
-            ),
-            check=False,
-            capture_output=False,
+        returncode = run_async(
+            _guest_exec_pass_through(name, invoker, gateway)(
+                build_hook_logs_command(hook_name, lines, follow)
+            )
         )
     except KeyboardInterrupt:
         raise typer.Exit(code=130) from None
     except MsbCommandError as e:
         typer.echo(f"Error: {e}", err=True)
         raise typer.Exit(code=1) from e
-    if result.returncode != 0:
-        raise typer.Exit(code=result.returncode)
+    if returncode != 0:
+        raise typer.Exit(code=returncode)
 
 
 @app.command(name="proxy")
