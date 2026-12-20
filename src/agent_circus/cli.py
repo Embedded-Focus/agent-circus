@@ -295,7 +295,11 @@ from .tracing import TraceSession
 from .utils import setup_logging
 from .volumes import format_capacity, format_volume_json, format_volume_table
 from .webshell import (
+    SHELL_SCRIPT,
+    PtyProcess,
+    ShellLaunch,
     ShellManager,
+    ShellProcess,
     build_shell_argv,
     load_or_create_shell_token,
     read_shell_token,
@@ -7041,8 +7045,13 @@ def proxy(
     else:
         token = None
 
-    def shell_argv(sandbox: str, workspace: str | None) -> list[str]:
-        """Build the shell exec argv for one sandbox.
+    # The shell sessions need the backend gateway; the dashboard
+    # collector shares it (one gateway per process, see the plan's
+    # backend rules).
+    backend = _dashboard_backend(_config)
+
+    def _shell_launch(sandbox: str, workspace: str | None) -> ShellLaunch:
+        """Load the launch spec and verify the shadow masks.
 
         Uses the proxy's own msb binary (resolved at start), never the
         workspace config's ``binary``: the workspace is writable from
@@ -7060,11 +7069,41 @@ def proxy(
                 workspace_path,
                 running=True,
             )
-        return build_shell_argv(invoker.binary, sandbox, launch)
+        return launch
+
+    async def spawn_shell(
+        sandbox: str, workspace: str | None, cols: int, rows: int
+    ) -> ShellProcess:
+        """Start one shell session on the selected backend.
+
+        On the sdk backend the session runs through the gateway's
+        ``exec_stream`` with ``tty=True`` (G13); on the cli backend the
+        msb binary runs behind a host PTY. Both carry the same guest
+        environment and workdir (mirrors ``agent-circus exec``).
+        """
+        launch = await asyncio.to_thread(_shell_launch, sandbox, workspace)
+        if backend is not None:
+            shell_env = {k: launch.env[k] for k in launch.shell_env} or None
+            command, literal_env = exec_command_with_env(
+                ["sh", "-c", SHELL_SCRIPT],
+                env=launch.env or None,
+                shell_env=shell_env,
+            )
+            return await backend.open_shell(
+                sandbox,
+                command,
+                env=literal_env or None,
+                workdir=launch.workdir,
+                cols=cols,
+                rows=rows,
+            )
+        return await PtyProcess.spawn(
+            build_shell_argv(invoker.binary, sandbox, launch), cols, rows
+        )
 
     shells = ShellManager(
         token=token,
-        argv_factory=shell_argv,
+        spawn=spawn_shell,
         # Audit lines go through the logger so they carry a level, like
         # every other proxy log line.
         notify=logger.info,
@@ -7084,7 +7123,6 @@ def proxy(
         typer.echo("Shell: off (start with --shell to enable)")
     try:
         tracker = ConnectionTracker()
-        backend = _dashboard_backend(_config)
         collector = DashboardCollector(invoker, resolved_port, backend=backend)
         dashboard = DashboardApp(
             collector, tracker, resolved_port, shells=shells, public_url=public

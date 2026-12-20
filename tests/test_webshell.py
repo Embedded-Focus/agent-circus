@@ -189,7 +189,7 @@ def test_pty_process_echoes_input(tmp_path):
         )
         proc = await PtyProcess.spawn(argv, 80, 24)
         await asyncio.sleep(0.2)
-        proc.write(b"ping\n")
+        await proc.write(b"ping\n")
         while True:
             data = await asyncio.wait_for(proc.read(), 5)
             if b"PING" in data:
@@ -260,7 +260,7 @@ def test_pty_process_resize_sends_sigwinch(tmp_path):
         data = b""
         while b"ready" not in data:
             data += await asyncio.wait_for(proc.read(), 5)
-        proc.resize(111, 33)
+        await proc.resize(111, 33)
         while b"WINCH" not in data:
             chunk = await asyncio.wait_for(proc.read(), 5)
             if not chunk:
@@ -472,6 +472,30 @@ ECHO_CHILD = (
 SLEEP_CHILD = "import time; print('up', flush=True); time.sleep(30)"
 
 
+def _sleep_spawn():
+    """Return a spawn factory that starts the 30 s sleeper child."""
+    argv = [sys.executable, "-c", SLEEP_CHILD]
+
+    async def spawn(sandbox, workspace, cols, rows):
+        return await PtyProcess.spawn(list(argv), cols, rows)
+
+    return spawn
+
+
+def _env_spawn(name: str, value: str):
+    """Return a spawn factory whose child prints one env value."""
+    argv = [
+        sys.executable,
+        "-c",
+        f"import os; print(os.environ.get({name!r}, '{value}'), flush=True)",
+    ]
+
+    async def spawn(sandbox, workspace, cols, rows):
+        return await PtyProcess.spawn(list(argv), cols, rows)
+
+    return spawn
+
+
 class RecordingManager:
     """A ShellManager wrapped with recording of its calls."""
 
@@ -481,13 +505,15 @@ class RecordingManager:
         self.spawns_allowed = True
         argv = [sys.executable, "-c", ECHO_CHILD]
 
-        def factory(sandbox, workspace):
+        async def spawn(sandbox, workspace, cols, rows):
             self.factory_calls.append((sandbox, workspace))
-            return list(argv)
+            if not self.spawns_allowed:
+                raise RuntimeError("spawns are off")
+            return await PtyProcess.spawn(list(argv), cols, rows)
 
         options: dict[str, Any] = {
             "token": "secret-token",
-            "argv_factory": factory,
+            "spawn": spawn,
             "notify": self.notify_lines.append,
         }
         options.update(kwargs)
@@ -691,7 +717,7 @@ def test_rejected_version_leaves_factory_and_spawn_untouched():
 
     def setup():
         rec = RecordingManager(
-            argv_factory=lambda s, w: [sys.executable, "-c", SLEEP_CHILD]
+            spawn=_sleep_spawn(),
         )
         rec_holder["rec"] = rec
         return rec
@@ -763,10 +789,10 @@ def test_session_config_error_closes_with_4422_and_spawns_nothing():
     def setup():
         rec = RecordingManager()
 
-        def factory(sandbox, workspace):
+        async def spawn(sandbox, workspace, cols, rows):
             raise ConfigurationError("The workspace config cannot be used")
 
-        rec.manager._argv_factory = factory
+        rec.manager._spawn = spawn
         return rec
 
     message, code = _run_ws_test(setup, client)
@@ -802,11 +828,7 @@ def test_notify_lines_contain_no_env_values():
 
     def setup():
         rec = RecordingManager(
-            argv_factory=lambda s, w: [
-                sys.executable,
-                "-c",
-                f"import os; print(os.environ.get('SECRET', '{secret}'), flush=True)",
-            ]
+            spawn=_env_spawn("SECRET", secret),
         )
         # Pretend the env carried a secret via the child.
         return rec
@@ -874,7 +896,7 @@ def test_client_close_terminates_process():
 
     def setup():
         rec = RecordingManager(
-            argv_factory=lambda s, w: [sys.executable, "-c", SLEEP_CHILD]
+            spawn=_sleep_spawn(),
         )
         return rec
 
@@ -904,7 +926,7 @@ def test_notify_lines_for_open_and_close():
 def test_close_all_terminates_every_session():
     async def scenario():
         rec = RecordingManager(
-            argv_factory=lambda s, w: [sys.executable, "-c", SLEEP_CHILD]
+            spawn=_sleep_spawn(),
         )
         server = WsServer()
         await server.start(

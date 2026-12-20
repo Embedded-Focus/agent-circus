@@ -374,6 +374,35 @@ class FakeGateway:
         )
         return None
 
+    async def acp_stream(
+        self,
+        name: str,
+        command: Sequence[str],
+        *,
+        env: Mapping[str, str] | None = None,
+        workdir: str | None = None,
+        user: str | None = None,
+        stdin: Any = None,
+        stdout: Any = None,
+        stderr: Any = None,
+        observer: Any = None,
+        grace_seconds: float = 5.0,
+    ) -> int:
+        """Record the call and return the configured exit code."""
+        self.exec_calls.append(
+            {
+                "name": name,
+                "command": list(command),
+                "env": dict(env or {}),
+                "workdir": workdir,
+                "user": user,
+                "stdin_bytes": None,
+                "timeout": None,
+                "check": False,
+            }
+        )
+        return self.pass_through_code
+
     async def list_volumes(self) -> list[VolumeInfo]:
         """Return the configured volumes."""
         return list(self.volumes)

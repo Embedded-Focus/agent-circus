@@ -30,7 +30,7 @@ import time
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Protocol
 
 from .browser_protocol import (
     BROWSER_PROTOCOL_VERSION,
@@ -159,6 +159,36 @@ def build_shell_argv(binary: Path, sandbox: str, launch: ShellLaunch) -> list[st
     ]
 
 
+class ShellProcess(Protocol):
+    """One running browser shell session, backend-independent.
+
+    The cli backend runs a :class:`PtyProcess` (the msb binary behind a
+    host PTY); the sdk backend runs the gateway's :class:`ShellSession`
+    (an SDK ``exec_stream`` with ``tty=True``). The shell manager drives
+    both through this protocol.
+    """
+
+    async def read(self) -> bytes:
+        """Return the next output chunk, or ``b""`` at the end."""
+        ...
+
+    async def write(self, data: bytes) -> None:
+        """Send browser input to the session."""
+        ...
+
+    async def resize(self, cols: int, rows: int) -> None:
+        """Resize the guest terminal."""
+        ...
+
+    async def wait(self) -> int | None:
+        """Return the exit code, or ``None`` when signalled."""
+        ...
+
+    async def terminate(self) -> None:
+        """End the session. Idempotent, best effort."""
+        ...
+
+
 class PtyProcess:
     """A child process whose stdin, stdout and stderr are a new PTY.
 
@@ -217,7 +247,7 @@ class PtyProcess:
         instance._write_transport = write_transport
         return instance
 
-    def resize(self, cols: int, rows: int) -> None:
+    async def resize(self, cols: int, rows: int) -> None:
         """Set the PTY size and signal the child's process group.
 
         :param cols: Terminal columns (1..1000).
@@ -249,7 +279,7 @@ class PtyProcess:
                 return b""
             raise
 
-    def write(self, data: bytes) -> None:
+    async def write(self, data: bytes) -> None:
         """Write *data* to the PTY input (non-blocking, buffered).
 
         Writes after the transport closed are ignored.
@@ -464,28 +494,30 @@ class ShellManager:
         self,
         *,
         token: str | None,
-        argv_factory: Callable[[str, str | None], list[str]],
+        spawn: Callable[[str, str | None, int, int], Awaitable[ShellProcess]],
         notify: Callable[[str], None],
         clock: Callable[[], float] = time.time,
         max_sessions: int = SHELL_MAX_SESSIONS,
     ) -> None:
-        """Store the token, the argv factory and the audit callback.
+        """Store the token, the spawn factory and the audit callback.
 
         :param token: The shell token, or ``None`` to disable the shell.
-        :param argv_factory: ``factory(sandbox, workspace) -> argv``; may
-            raise :class:`ConfigurationError`.
+        :param spawn: ``spawn(sandbox, workspace, cols, rows)``; starts
+            one shell session and returns the running
+            :class:`ShellProcess`. May raise
+            :class:`ConfigurationError`.
         :param notify: Audit callback (one line per open/close).
         :param clock: Epoch-seconds callable (injected for tests).
         :param max_sessions: Maximum number of open sessions.
         """
         self._token = token
-        self._argv_factory = argv_factory
+        self._spawn = spawn
         self._notify = notify
         self._clock = clock
         self._max_sessions = max_sessions
         self._next_id = 1
         self._sessions: dict[int, ShellInfo] = {}
-        self._processes: dict[int, PtyProcess] = {}
+        self._processes: dict[int, ShellProcess] = {}
 
     @property
     def enabled(self) -> bool:
@@ -617,14 +649,10 @@ class ShellManager:
             )
             return
         try:
-            argv = await asyncio.to_thread(
-                self._argv_factory, sandbox, view.get("workspace")
-            )
+            proc = await self._spawn(sandbox, view.get("workspace"), cols, rows)
         except ConfigurationError as e:
             await self._error_and_close(ws, 4422, str(e))
             return
-        try:
-            proc = await PtyProcess.spawn(argv, cols, rows)
         except OSError as e:
             await self._error_and_close(ws, 1011, f"Could not start the shell: {e}")
             return
@@ -700,11 +728,11 @@ class ShellManager:
             return None
         return cols, rows, token
 
-    async def _pump(self, ws: WebSocket, proc: PtyProcess) -> bool:
-        """Forward PTY output and WebSocket input until one side ends.
+    async def _pump(self, ws: WebSocket, proc: ShellProcess) -> bool:
+        """Forward session output and WebSocket input until one side ends.
 
         :param ws: The WebSocket connection.
-        :param proc: The PTY process.
+        :param proc: The running shell session.
         :returns: ``True`` when the shell exited (output hit EOF);
             ``False`` when the WebSocket ended first.
         """
@@ -723,7 +751,7 @@ class ShellManager:
                 except WebSocketClosed:
                     return
                 if frame_type == OP_BINARY:
-                    proc.write(payload)
+                    await proc.write(payload)
                     continue
                 try:
                     data = json.loads(payload)
@@ -739,7 +767,7 @@ class ShellManager:
                     and 1 <= data["cols"] <= 1000
                     and 1 <= data["rows"] <= 500
                 ):
-                    proc.resize(data["cols"], data["rows"])
+                    await proc.resize(data["cols"], data["rows"])
 
         output_task = asyncio.create_task(pump_output())
         input_task = asyncio.create_task(pump_input())
