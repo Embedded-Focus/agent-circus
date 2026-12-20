@@ -5999,6 +5999,7 @@ def exec_(
             user=user,
         ),
     ]
+    gateway = create_gateway(config.binary) if sdk_backend_selected() else None
     returncode = 1
     try:
         if acp:
@@ -6012,6 +6013,25 @@ def exec_(
                         invoker.binary, name
                     ),
                 )
+        elif gateway is not None:
+            # The SDK attach (G13): the native call connects the host
+            # terminal to a guest PTY and returns the exit code. The
+            # trace collectors are host-side processes and start the
+            # same way.
+            if trace_session is not None:
+                trace_session.start_collectors(invoker.binary, name)
+            command, literal_env = exec_command_with_env(
+                cmd, env=env_map or None, shell_env=shell_env or None
+            )
+            returncode = run_async(
+                gateway.attach(
+                    name,
+                    command,
+                    env=literal_env or None,
+                    workdir=guest_workdir,
+                    user=user,
+                )
+            )
         else:
             if trace_session is None:
                 returncode = subprocess.run(argv, check=False).returncode

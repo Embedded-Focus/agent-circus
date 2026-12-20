@@ -324,6 +324,56 @@ class FakeGateway:
         )
         return self._next_exec_result()
 
+    async def attach(
+        self,
+        name: str,
+        command: Sequence[str],
+        *,
+        env: Mapping[str, str] | None = None,
+        workdir: str | None = None,
+        user: str | None = None,
+    ) -> int:
+        """Record the call and return the configured exit code."""
+        self.exec_calls.append(
+            {
+                "name": name,
+                "command": list(command),
+                "env": dict(env or {}),
+                "workdir": workdir,
+                "user": user,
+                "stdin_bytes": None,
+                "timeout": None,
+                "check": False,
+            }
+        )
+        return 0
+
+    async def open_shell(
+        self,
+        name: str,
+        command: Sequence[str],
+        *,
+        env: Mapping[str, str] | None = None,
+        workdir: str | None = None,
+        user: str | None = None,
+        cols: int = 80,
+        rows: int = 24,
+    ) -> Any:
+        """Record the call and return ``None`` (sessions are not faked)."""
+        self.exec_calls.append(
+            {
+                "name": name,
+                "command": list(command),
+                "env": dict(env or {}),
+                "workdir": workdir,
+                "user": user,
+                "stdin_bytes": None,
+                "timeout": None,
+                "check": False,
+            }
+        )
+        return None
+
     async def list_volumes(self) -> list[VolumeInfo]:
         """Return the configured volumes."""
         return list(self.volumes)

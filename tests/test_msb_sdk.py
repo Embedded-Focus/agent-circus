@@ -75,6 +75,20 @@ class FakeExecOutput:
         self.stderr_text = stderr_text
 
 
+class FakeExecSink:
+    """A fake SDK ``ExecSink`` recording writes."""
+
+    def __init__(self) -> None:
+        self.written: list[bytes] = []
+        self.closed = False
+
+    async def write(self, data: bytes) -> None:
+        self.written.append(data)
+
+    async def close(self) -> None:
+        self.closed = True
+
+
 class FakeExecHandle:
     """A fake SDK ``ExecHandle``: events in order, then ``wait()``.
 
@@ -92,6 +106,18 @@ class FakeExecHandle:
     ) -> None:
         self.events = list(events or [])
         self.wait_result = wait_result
+        self.sink = FakeExecSink()
+        self.resizes: list[tuple[int, int]] = []
+        self.killed = False
+
+    def take_stdin(self) -> FakeExecSink:
+        return self.sink
+
+    async def resize(self, rows: int, cols: int) -> None:
+        self.resizes.append((rows, cols))
+
+    async def kill(self) -> None:
+        self.killed = True
 
     def __aiter__(self) -> Any:
         return self._iterate()
@@ -156,6 +182,8 @@ class FakeSandboxHandle:
         #: Handles (or exceptions) for successive ``exec_stream()``
         #: calls; the last entry repeats when the queue runs empty.
         self.stream_handles = list(stream_handles or [])
+        #: Exit codes (or exceptions) for successive ``attach()`` calls.
+        self.attach_codes: list[int | Exception] = []
         self.exec_calls: list[tuple[tuple[Any, ...], dict[str, Any]]] = []
         self.calls: list[tuple[str, tuple[Any, ...]]] = []
 
@@ -194,6 +222,19 @@ class FakeSandboxHandle:
         result = self._next(self.stream_handles)
         if result is None:
             result = FakeExecHandle()
+        if isinstance(result, Exception):
+            raise result
+        return result
+
+    async def attach(
+        self, cmd: str, args: list[str] | None = None, **kwargs: Any
+    ) -> int:
+        """Record the call and return the configured exit code."""
+        self.calls.append(("attach", (cmd, args)))
+        self.exec_calls.append(((cmd, args), kwargs))
+        result = self._next(self.attach_codes)
+        if result is None:
+            return 0
         if isinstance(result, Exception):
             raise result
         return result
@@ -1243,6 +1284,139 @@ class TestCopyFile:
 
         with pytest.raises(MsbCommandError, match="msb copy failed"):
             run_async(gateway.copy_file("missing", "/host/f", "/root/f"))
+
+
+class TestAttach:
+    def test_attach_passes_the_command_and_returns_the_exit_code(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        sdk = make_fake_sdk()
+        handle = FakeSandboxHandle(sandbox_info("a", "running"))
+        handle.attach_codes = [7]
+        sdk.sandboxes["a"] = handle
+        gateway = make_gateway(monkeypatch, sdk)
+
+        code = run_async(gateway.attach("a", ["bash"]))
+
+        assert code == 7
+        assert handle.calls == [("attach", ("bash", []))]
+
+    def test_attach_passes_env_workdir_and_user(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        sdk = make_fake_sdk()
+        handle = FakeSandboxHandle(sandbox_info("a", "running"))
+        sdk.sandboxes["a"] = handle
+        gateway = make_gateway(monkeypatch, sdk)
+
+        run_async(
+            gateway.attach(
+                "a", ["bash"], env={"TERM": "xterm"}, workdir="/tmp", user="node"
+            )
+        )
+
+        ((_, kwargs),) = [(args, kw) for args, kw in handle.exec_calls]
+        assert kwargs["env"] == {"TERM": "xterm"}
+        assert kwargs["cwd"] == "/tmp"
+        assert kwargs["user"] == "node"
+
+    def test_attach_maps_sdk_errors(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        sdk = make_fake_sdk()
+        handle = FakeSandboxHandle(sandbox_info("a", "running"))
+        handle.attach_codes = [FakeError("attach refused")]
+        sdk.sandboxes["a"] = handle
+        gateway = make_gateway(monkeypatch, sdk)
+
+        with pytest.raises(MsbCommandError, match="msb exec --tty failed"):
+            run_async(gateway.attach("a", ["bash"]))
+
+    def test_attach_rejects_an_empty_command(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        sdk = make_fake_sdk()
+        gateway = make_gateway(monkeypatch, sdk)
+
+        with pytest.raises(ValueError, match="empty"):
+            run_async(gateway.attach("a", []))
+
+
+class TestOpenShell:
+    def test_open_shell_streams_tty_with_piped_stdin(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        sdk = make_fake_sdk()
+        shell_handle = FakeExecHandle([("stdout", b"ready")], wait_result=(0, True))
+        handle = FakeSandboxHandle(
+            sandbox_info("a", "running"), stream_handles=[shell_handle]
+        )
+        sdk.sandboxes["a"] = handle
+        gateway = make_gateway(monkeypatch, sdk)
+
+        session = run_async(
+            gateway.open_shell("a", ["sh", "-c", "exec bash"], cols=120, rows=40)
+        )
+
+        ((args, kwargs),) = [(args, kw) for args, kw in handle.exec_calls]
+        assert args == ("sh", ["-c", "exec bash"])
+        assert kwargs["tty"] is True
+        assert kwargs["stdin"] == microsandbox.Stdin.pipe()
+        # The session streams the output and applies the initial size.
+        assert run_async(session.read()) == b"ready"
+        assert shell_handle.resizes == [(40, 120)]
+
+    def test_shell_session_write_resize_wait_terminate(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        sdk = make_fake_sdk()
+        shell_handle = FakeExecHandle([("stdout", b"out1")], wait_result=(5, False))
+        handle = FakeSandboxHandle(
+            sandbox_info("a", "running"), stream_handles=[shell_handle]
+        )
+        sdk.sandboxes["a"] = handle
+        gateway = make_gateway(monkeypatch, sdk)
+        session = run_async(gateway.open_shell("a", ["sh", "-c", "exec bash"]))
+
+        run_async(session.write(b"ls\r"))
+        run_async(session.resize(100, 30))
+        assert shell_handle.sink.written == [b"ls\r"]
+        # The default size first, then the browser resize.
+        assert shell_handle.resizes == [(24, 80), (30, 100)]
+        assert run_async(session.read()) == b"out1"
+        assert run_async(session.read()) == b""  # events exhausted
+        assert run_async(session.wait()) == 5
+        run_async(session.terminate())
+        assert shell_handle.killed
+
+    def test_shell_session_read_ends_at_the_exited_event(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        sdk = make_fake_sdk()
+        shell_handle = FakeExecHandle([("exited", b"")], wait_result=(0, True))
+        handle = FakeSandboxHandle(
+            sandbox_info("a", "running"), stream_handles=[shell_handle]
+        )
+        sdk.sandboxes["a"] = handle
+        gateway = make_gateway(monkeypatch, sdk)
+        session = run_async(gateway.open_shell("a", ["sh", "-c", "exec bash"]))
+
+        assert run_async(session.read()) == b""
+
+    def test_shell_session_terminate_is_idempotent(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        sdk = make_fake_sdk()
+        shell_handle = FakeExecHandle([], wait_result=(0, True))
+        handle = FakeSandboxHandle(
+            sandbox_info("a", "running"), stream_handles=[shell_handle]
+        )
+        sdk.sandboxes["a"] = handle
+        gateway = make_gateway(monkeypatch, sdk)
+        session = run_async(gateway.open_shell("a", ["sh", "-c", "exec bash"]))
+
+        run_async(session.terminate())
+        run_async(session.terminate())
+
+        assert shell_handle.killed
 
 
 class TestVolumesAndImages:

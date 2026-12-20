@@ -205,6 +205,120 @@ def _sdk() -> Any:
     return microsandbox
 
 
+class ShellSession:
+    """One browser shell session over the SDK ``exec_stream``.
+
+    Wraps an ``ExecHandle`` opened with ``tty=True`` and a piped stdin
+    (G13): output events stream the PTY, the sink takes browser input,
+    and ``resize`` resizes the guest terminal. One session per object;
+    the caller (the shell manager) owns the lifetime and ends it with
+    :meth:`terminate`.
+    """
+
+    def __init__(self, handle: Any, cols: int, rows: int) -> None:
+        """Store the handle and apply the initial terminal size.
+
+        :param handle: SDK ``ExecHandle`` of the ``tty=True`` stream.
+        :param cols: Initial terminal columns.
+        :param rows: Initial terminal rows.
+        """
+        self._handle = handle
+        self._sink: Any = None
+        self._events: Any = None
+        self._terminated = False
+        self._initial_cols = cols
+        self._initial_rows = rows
+
+    async def _ensure_started(self) -> None:
+        """Take the stdin sink and apply the initial terminal size.
+
+        Idempotent: the first read, write, or resize triggers it, so a
+        session that never writes still gets its size.
+        """
+        if self._events is None:
+            self._events = aiter(self._handle)
+            self._sink = self._handle.take_stdin()
+            await self._handle.resize(self._initial_rows, self._initial_cols)
+
+    async def read(self) -> bytes:
+        """Return the next PTY output chunk, or ``b""`` at the end.
+
+        With ``tty=True`` the guest merges stderr into the PTY, so
+        every ``stdout`` event is terminal output.
+
+        :returns: Output bytes; ``b""`` when the session ended.
+        :raises MsbCommandError: If the stream fails.
+        """
+        await self._ensure_started()
+        try:
+            event = await anext(self._events)
+        except StopAsyncIteration:
+            return b""
+        except MicrosandboxError as e:
+            raise _map_error("exec --tty", e) from e
+        if event.event_type == "stdout" and event.data:
+            return bytes(event.data)
+        if event.event_type in ("exited", "failed"):
+            return b""
+        return await self.read()
+
+    async def write(self, data: bytes) -> None:
+        """Send browser input to the guest PTY.
+
+        Writes after the session ended are ignored.
+
+        :param data: Raw input bytes.
+        """
+        await self._ensure_started()
+        if self._terminated or self._sink is None:
+            return
+        try:
+            await self._sink.write(data)
+        except MicrosandboxError as e:
+            raise _map_error("exec --tty", e) from e
+
+    async def resize(self, cols: int, rows: int) -> None:
+        """Resize the guest terminal.
+
+        :param cols: Terminal columns (1..1000).
+        :param rows: Terminal rows (1..500).
+        """
+        await self._ensure_started()
+        if self._terminated:
+            return
+        try:
+            await self._handle.resize(rows, cols)
+        except MicrosandboxError as e:
+            raise _map_error("exec --tty", e) from e
+
+    async def wait(self) -> int | None:
+        """Return the session's exit code.
+
+        :returns: The exit code, or ``None`` when the session failed
+            without one.
+        """
+        try:
+            code, _success = await self._handle.wait()
+            return int(code)
+        except MicrosandboxError:
+            return None
+
+    async def terminate(self) -> None:
+        """End the session. Idempotent, best effort.
+
+        Kills the guest process; a session that already ended is
+        ignored, and a failing kill only logs (the browser side is
+        gone anyway).
+        """
+        if self._terminated:
+            return
+        self._terminated = True
+        try:
+            await self._handle.kill()
+        except Exception as e:  # noqa: BLE001 - the browser side is gone anyway
+            logger.debug("Shell session kill failed (already ended?): %s", e)
+
+
 #: Guest path of the system CA bundle the ``trust_host_cas`` patch
 #: appends to (host-verified in spike G6b; msb appends too).
 GUEST_CA_BUNDLE = "/etc/ssl/certs/ca-certificates.crt"
@@ -562,6 +676,28 @@ class MsbGateway(Protocol):
         stdout: Any = None,
         stderr: Any = None,
     ) -> int: ...
+
+    async def attach(
+        self,
+        name: str,
+        command: Sequence[str],
+        *,
+        env: Mapping[str, str] | None = None,
+        workdir: str | None = None,
+        user: str | None = None,
+    ) -> int: ...
+
+    async def open_shell(
+        self,
+        name: str,
+        command: Sequence[str],
+        *,
+        env: Mapping[str, str] | None = None,
+        workdir: str | None = None,
+        user: str | None = None,
+        cols: int = 80,
+        rows: int = 24,
+    ) -> Any: ...
 
     async def copy_file(self, name: str, host_path: str, guest_path: str) -> None: ...
 
@@ -1010,6 +1146,91 @@ class MsbSdkGateway:
         :raises MsbCommandError: If the SDK call fails.
         """
         return await self.exec(name, command, timeout=timeout, check=False)
+
+    async def attach(
+        self,
+        name: str,
+        command: Sequence[str],
+        *,
+        env: Mapping[str, str] | None = None,
+        workdir: str | None = None,
+        user: str | None = None,
+    ) -> int:
+        """Run an interactive guest command on the host terminal.
+
+        The ``msb exec --tty`` analogue (G13): the SDK connects the
+        host terminal to a guest PTY, the user interacts, and the call
+        returns the guest exit code when the command ends. The host
+        stdin and terminal belong to the session, so this method must
+        not run inside a command that still needs its own stdin.
+
+        :param name: Sandbox name.
+        :param command: Command and arguments.
+        :param env: Per-execution guest environment overrides.
+        :param workdir: Guest working directory.
+        :param user: Guest user.
+        :returns: The guest command's exit code.
+        :raises MsbCommandError: If the SDK call fails.
+        """
+        if not command:
+            raise ValueError("command must not be empty")
+        try:
+            sb: Any = await _sdk().Sandbox.get(name)
+            code: int = await sb.attach(
+                command[0],
+                list(command[1:]),
+                cwd=workdir,
+                user=user,
+                env=dict(env) if env else None,
+            )
+            return int(code)
+        except MicrosandboxError as e:
+            raise _map_error("exec --tty", e) from e
+
+    async def open_shell(
+        self,
+        name: str,
+        command: Sequence[str],
+        *,
+        env: Mapping[str, str] | None = None,
+        workdir: str | None = None,
+        user: str | None = None,
+        cols: int = 80,
+        rows: int = 24,
+    ) -> ShellSession:
+        """Open a browser shell session in the sandbox (G13).
+
+        The webshell PTY proxy replacement: ``exec_stream(tty=True)``
+        with a piped stdin. The returned :class:`ShellSession` streams
+        the PTY output, takes browser input, resizes the guest
+        terminal, and reports the exit code.
+
+        :param name: Sandbox name.
+        :param command: Command and arguments (the shell script).
+        :param env: Per-execution guest environment overrides.
+        :param workdir: Guest working directory.
+        :param user: Guest user.
+        :param cols: Initial terminal columns (1..1000).
+        :param rows: Initial terminal rows (1..500).
+        :returns: The running shell session.
+        :raises MsbCommandError: If the SDK call fails.
+        """
+        if not command:
+            raise ValueError("command must not be empty")
+        try:
+            sb: Any = await _sdk().Sandbox.get(name)
+            handle: Any = await sb.exec_stream(
+                command[0],
+                list(command[1:]),
+                cwd=workdir,
+                user=user,
+                env=dict(env) if env else None,
+                tty=True,
+                stdin=_sdk().Stdin.pipe(),
+            )
+        except MicrosandboxError as e:
+            raise _map_error("exec --tty", e) from e
+        return ShellSession(handle, cols, rows)
 
     async def copy_file(self, name: str, host_path: str, guest_path: str) -> None:
         """Copy one host file into the guest, the ``msb copy`` analogue.
