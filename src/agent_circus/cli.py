@@ -14,7 +14,7 @@ import tempfile
 import time
 import urllib.parse
 import webbrowser
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Awaitable, Callable, Coroutine, Mapping, Sequence
 from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath
@@ -116,9 +116,7 @@ from .exec_ import (
     S6_PID1_COMM,
     build_exec_args,
     build_host_cas_probe_args,
-    build_init_shutdown_args,
     build_install_executable_args,
-    build_pid1_probe_args,
     build_prepare_ssh_dir_args,
     build_remove_guest_symlink_args,
     build_repair_codex_daemon_args,
@@ -213,6 +211,7 @@ from .msb import (
 )
 from .msb_sdk import (
     TRUST_HOST_CAS_LABEL,
+    ExecOutcome,
     MsbGateway,
     create_gateway,
     run_async,
@@ -2193,6 +2192,77 @@ def skills(ctx: typer.Context) -> None:
         raise typer.Exit(code=e.exit_code) from e
     if returncode != 0:
         raise typer.Exit(code=returncode)
+
+
+#: Async runner for one captured guest command, built by
+#: :func:`_guest_exec`. Takes the command list (what the argv builders
+#: carry after the ``--`` separator) and returns the outcome.
+GuestExec = Callable[..., Coroutine[Any, Any, ExecOutcome]]
+
+
+def _exec_outcome(result: subprocess.CompletedProcess[str]) -> ExecOutcome:
+    """Convert an invoker result into the gateway outcome shape.
+
+    A ``capture_output=False`` result carries ``None`` streams; they
+    read as empty text here (passthrough callers use
+    :meth:`MsbGateway.exec_pass_through` instead).
+
+    :param result: Completed invoker run.
+    :returns: Exit code and output text.
+    """
+    return ExecOutcome(
+        exit_code=result.returncode,
+        stdout=result.stdout or "",
+        stderr=result.stderr or "",
+    )
+
+
+def _guest_exec(
+    name: str,
+    invoker: MsbInvoker,
+    gateway: MsbGateway | None,
+) -> GuestExec:
+    """Return an async runner for one captured guest command.
+
+    On the sdk backend the command runs through
+    :meth:`agent_circus.msb_sdk.MsbGateway.exec`; on the cli backend it
+    runs through the binary invoker in a worker thread and the result
+    is converted to the same outcome shape. Both paths keep the host
+    stdin isolated from the guest command and bound the run with the
+    given timeout. ``check=True`` raises :class:`MsbCommandError` on a
+    non-zero exit, with the same message shape on both backends.
+
+    :param name: Sandbox name.
+    :param invoker: Invoker bound to the resolved msb binary (cli
+        backend).
+    :param gateway: SDK gateway, or ``None`` on the cli backend.
+    :returns: The runner; it takes the command list and the ``check``,
+        ``env``, and ``timeout`` keyword arguments.
+    """
+
+    async def run(
+        command: Sequence[str],
+        *,
+        check: bool = True,
+        env: Mapping[str, str] | None = None,
+        timeout: float | None = None,
+    ) -> ExecOutcome:
+        if gateway is not None:
+            return await gateway.exec(
+                name, command, env=env, timeout=timeout, check=check
+            )
+        result = await asyncio.to_thread(
+            invoker.run,
+            build_exec_args(
+                name, list(command), env=dict(env) if env else None, tty=None
+            ),
+            capture_output=True,
+            timeout=timeout,
+            check=check,
+        )
+        return _exec_outcome(result)
+
+    return run
 
 
 def _probe_dockerd(
@@ -4808,6 +4878,7 @@ def _stop_sandbox(invoker: MsbInvoker, config: AgentCircusConfig, name: str) -> 
     :raises MsbCommandError: If the plain or forced stop fails.
     """
     gateway = create_gateway(config.binary) if sdk_backend_selected() else None
+    guest_exec = _guest_exec(name, invoker, gateway)
 
     async def listed() -> list[SandboxInfo]:
         """Read all sandboxes; failures read as empty (debug-logged)."""
@@ -4835,16 +4906,16 @@ def _stop_sandbox(invoker: MsbInvoker, config: AgentCircusConfig, name: str) -> 
         else:
             await asyncio.to_thread(invoker.run, build_stop_args(name, force=True))
 
-    run_async(_run_stop_steps(invoker, config, name, listed, plain_stop, force_stop))
+    run_async(_run_stop_steps(config, name, listed, plain_stop, force_stop, guest_exec))
 
 
 async def _run_stop_steps(
-    invoker: MsbInvoker,
     config: AgentCircusConfig,
     name: str,
     listed: Callable[[], Awaitable[list[SandboxInfo]]],
     plain_stop: Callable[[], Awaitable[None]],
     force_stop: Callable[[], Awaitable[None]],
+    guest_exec: GuestExec,
 ) -> None:
     """Run the shared s6 stop steps with async reads.
 
@@ -4852,30 +4923,31 @@ async def _run_stop_steps(
     stop; an s6 init whose PID 1 probe fails or is not s6 gets a plain
     stop too; otherwise the daemons stop first, the guest init shuts
     the sandbox down, and a poll waits for the stopped status before a
-    forced stop at the deadline. The exec calls keep the binary
-    invoker (exec moves with Phase 4) and run through worker threads.
+    forced stop at the deadline. The stop calls and the poll go through
+    the gateway on the sdk backend, and the guest commands (PID 1
+    probe, daemon stop, sync, init shutdown) through *guest_exec*,
+    which reaches the gateway on the sdk backend and the binary
+    invoker on the cli backend.
 
-    :param invoker: Invoker bound to the resolved msb binary.
     :param config: Resolved agent-circus configuration.
     :param name: Sandbox name.
     :param listed: Async read of all sandboxes.
     :param plain_stop: Async graceful stop.
     :param force_stop: Async forced stop.
+    :param guest_exec: Async runner for one captured guest command.
     :raises MsbCommandError: If a stop call fails.
     """
     if config.sandbox.init == INIT_NONE:
         await plain_stop()
         return
     try:
-        result = await asyncio.to_thread(
-            invoker.run, build_pid1_probe_args(name), check=False
-        )
+        result = await guest_exec(["cat", "/proc/1/comm"], check=False)
     except MsbCommandError:
         result = None
     if (
         result is None
-        or result.returncode != 0
-        or ((result.stdout or "").strip() != S6_PID1_COMM)
+        or result.exit_code != 0
+        or (result.stdout.strip() != S6_PID1_COMM)
     ):
         await plain_stop()
         return
@@ -4883,11 +4955,7 @@ async def _run_stop_steps(
     if config.daemons:
         logger.info("Stopping the daemons in %s...", name)
         try:
-            await asyncio.to_thread(
-                invoker.run,
-                build_exec_args(name, ["sh", "-c", build_stop_all_script()], tty=None),
-                check=False,
-            )
+            await guest_exec(["sh", "-c", build_stop_all_script()], check=False)
         except MsbCommandError as e:
             logger.debug("Stopping the daemons in %s failed: %s", name, e)
     # Flush the guest page cache before the init shutdown: ext4 likely
@@ -4895,22 +4963,15 @@ async def _run_stop_steps(
     # without a sync the file comes back empty after the next start
     # (M10 finding, both backends; confirmed once M10 passes on the new
     # build). Best effort: a failed sync must not block the stop, and
-    # the forced stop would lose the data anyway. The timeout goes to
-    # invoker.run, which kills the process on expiry; a wait_for around
-    # the thread would leave both running.
+    # the forced stop would lose the data anyway. The timeout goes into
+    # the runner (the invoker kills the process; the SDK bounds the
+    # exec natively), so the work really stops.
     try:
-        await asyncio.to_thread(
-            invoker.run,
-            build_exec_args(name, ["sync"], tty=None),
-            check=False,
-            timeout=STOP_SYNC_TIMEOUT_S,
-        )
+        await guest_exec(["sync"], check=False, timeout=STOP_SYNC_TIMEOUT_S)
     except MsbCommandError as e:
         logger.debug("Guest sync before stop of %s failed: %s", name, e)
     try:
-        await asyncio.to_thread(
-            invoker.run, build_init_shutdown_args(name), check=False
-        )
+        await guest_exec(["sh", "-c", "kill -TERM 1"], check=False)
     except MsbCommandError as e:
         logger.debug("Init shutdown exec in %s failed: %s", name, e)
     deadline = _monotonic() + config.sandbox.stop_timeout

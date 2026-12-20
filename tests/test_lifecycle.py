@@ -1688,8 +1688,9 @@ def test_stop_sdk_backend_stops_through_the_gateway(tmp_path, fake_msb, monkeypa
     assert f"✓ Stopped project {name.removeprefix('agents-')}" in result.output
     assert gateway.stop_calls == [(name, False, None)]
     assert not [c for c in fake_msb["calls"] if c[0] == "stop"]
-    # The PID 1 probe keeps its exec call (exec moves with Phase 4).
-    assert any(c[-2:] == ["cat", "/proc/1/comm"] for c in fake_msb["calls"])
+    # The PID 1 probe runs through the gateway exec (Phase 4), not the
+    # binary invoker.
+    assert any(c["command"] == ["cat", "/proc/1/comm"] for c in gateway.exec_calls)
 
 
 def test_stop_sdk_backend_forces_when_s6_shutdown_times_out(
@@ -1707,6 +1708,11 @@ def test_stop_sdk_backend_forces_when_s6_shutdown_times_out(
     )
     fake_msb["pid1"] = "s6-svscan\n"
     gateway.sandboxes = [sandbox_entry(name, "Running")]
+    # The PID 1 probe reads through the gateway exec (Phase 4) and
+    # reports s6, so the shared flow shuts the guest init down.
+    from agent_circus.msb_sdk import ExecOutcome
+
+    gateway.exec_results = [ExecOutcome(exit_code=0, stdout="s6-svscan\n", stderr="")]
     fake_msb["list_output"] = json.dumps([{"name": name, "status": "Running"}])
     clock = {"now": 0.0}
 
@@ -1720,9 +1726,9 @@ def test_stop_sdk_backend_forces_when_s6_shutdown_times_out(
 
     assert result.exit_code == 0
     assert "did not stop within" in result.output
-    # The guest init shutdown ran (exec, Phase 4), and the gateway
-    # forced the stop; no binary stop call.
-    assert any(c[-3:] == ["sh", "-c", "kill -TERM 1"] for c in fake_msb["calls"])
+    # The guest init shutdown ran through the gateway exec, and the
+    # gateway forced the stop; no binary stop call.
+    assert any(c["command"] == ["sh", "-c", "kill -TERM 1"] for c in gateway.exec_calls)
     assert (name, True, None) in gateway.stop_calls
     assert not [c for c in fake_msb["calls"] if c[0] == "stop"]
 
