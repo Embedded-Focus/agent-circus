@@ -2571,6 +2571,61 @@ def test_stop_stops_daemons_before_init_shutdown(tmp_path, fake_msb):
     assert stop_all[0] < kill[0]
 
 
+def test_stop_syncs_the_guest_before_the_init_shutdown(tmp_path, fake_msb):
+    """Files written just before the stop must survive: sync, then shutdown.
+
+    M10 showed files written seconds before agent-circus stop coming
+    back with 0 bytes after start: ext4 kept the inode, the data was
+    never flushed. The shared stop flow runs a best-effort sync before
+    it asks the init to shut the sandbox down.
+    """
+    existing_workspace_project(fake_msb, tmp_path, status="Running")
+    name = sandbox_name_for_workspace(tmp_path)
+    fake_msb["pid1"] = "s6-svscan\n"
+    fake_msb["list_outputs"] = [
+        json.dumps([{"name": name, "status": "Running"}]),
+        json.dumps([{"name": name, "status": "Stopped"}]),
+    ]
+
+    result = runner.invoke(app, ["stop", "--workspace", str(tmp_path)])
+
+    assert result.exit_code == 0
+    calls = fake_msb["calls"]
+    sync = [i for i, c in enumerate(calls) if c[0] == "exec" and c[-1:] == ["sync"]]
+    kill = [i for i, c in enumerate(calls) if c[-3:] == ["sh", "-c", "kill -TERM 1"]]
+    assert sync and kill
+    assert sync[0] < kill[0]
+
+
+def test_stop_sync_failure_does_not_block_the_stop(tmp_path, fake_msb):
+    """A failed or hanging sync is logged, and the shutdown still runs."""
+    existing_workspace_project(fake_msb, tmp_path, status="Running")
+    name = sandbox_name_for_workspace(tmp_path)
+    fake_msb["pid1"] = "s6-svscan\n"
+    fake_msb["list_outputs"] = [
+        json.dumps([{"name": name, "status": "Running"}]),
+        json.dumps([{"name": name, "status": "Stopped"}]),
+    ]
+    original_run = cli_module.MsbInvoker.run
+
+    def run_without_sync(self, args, **kwargs):
+        if args[0] == "exec" and args[-1:] == ["sync"]:
+            raise MsbCommandError("exec failed", returncode=1)
+        return original_run(self, args, **kwargs)
+
+    monkeypatch = pytest.MonkeyPatch()
+    monkeypatch.setattr(cli_module.MsbInvoker, "run", run_without_sync)
+    try:
+        result = runner.invoke(app, ["stop", "--workspace", str(tmp_path)])
+    finally:
+        monkeypatch.undo()
+
+    assert result.exit_code == 0
+    calls = fake_msb["calls"]
+    kill = [i for i, c in enumerate(calls) if c[-3:] == ["sh", "-c", "kill -TERM 1"]]
+    assert kill
+
+
 def test_daemon_url_maps_wildcard_host_to_loopback():
     config = parse_config(
         {"port_forwards": [{"guest_port": 4096, "host_port": 14096, "host": "0.0.0.0"}]}

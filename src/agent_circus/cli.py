@@ -346,6 +346,10 @@ SSH_AGENT_PROBE_DELAY = 0.5
 #: Seconds between ``msb list`` polls while waiting for an s6 shutdown.
 STOP_POLL_INTERVAL = 0.5
 
+#: Seconds the best-effort guest ``sync`` before a stop may take. Short,
+#: so a stuck guest delays the stop by at most this.
+STOP_SYNC_TIMEOUT_S = 5.0
+
 #: Seconds agent-circus waits for an autostarted daemon's port to open.
 DAEMON_READY_TIMEOUT = 30
 
@@ -4886,6 +4890,22 @@ async def _run_stop_steps(
             )
         except MsbCommandError as e:
             logger.debug("Stopping the daemons in %s failed: %s", name, e)
+    # Flush the guest page cache before the init shutdown: ext4 keeps
+    # the inode of a file written seconds before the stop, so without a
+    # sync the file comes back empty after the next start (M10 finding,
+    # both backends). Best effort: a failed sync must not block the
+    # stop, and the forced stop would lose the data anyway.
+    try:
+        await asyncio.wait_for(
+            asyncio.to_thread(
+                invoker.run,
+                build_exec_args(name, ["sync"], tty=None),
+                check=False,
+            ),
+            STOP_SYNC_TIMEOUT_S,
+        )
+    except (MsbCommandError, OSError, TimeoutError) as e:
+        logger.debug("Guest sync before stop of %s failed: %s", name, e)
     try:
         await asyncio.to_thread(
             invoker.run, build_init_shutdown_args(name), check=False
