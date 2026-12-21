@@ -32,8 +32,6 @@ ALLOWED_SPAWNERS = frozenset(
     {
         "msb.py",
         "msb_sdk.py",
-        "exec_.py",
-        "webshell.py",
         "cli.py",
     }
 )
@@ -47,14 +45,6 @@ SPAWNER_REASONS: dict[str, str] = {
         "the ``msb`` passthrough command replaces the process with msb "
         "(``os.execv``); the SDK cannot hand over the terminal, the "
         "signals, and the exit code"
-    ),
-    "exec_.py": (
-        "keeps the shared exec helpers (argv builders, stdin pump "
-        "chunks); the binary exec pumps were removed in Phase 6"
-    ),
-    "webshell.py": (
-        "keeps the ShellProcess protocol glue after the PTY proxy "
-        "removal; it spawns no host process itself"
     ),
 }
 
@@ -172,10 +162,9 @@ def test_spawn_sources_are_limited_to_the_allowed_modules():
     """Only the allowed modules may spawn processes at all.
 
     The SDK runtime spawns the msb binary from the gateway, the reduced
-    invoker in msb.py runs it for the remaining calls, exec_.py carries
-    the ACP/interactive subprocess helpers of the skills run, and
-    webshell.py may spawn host-side helper processes. Every other
-    module must go through the gateway.
+    invoker in msb.py runs it for the remaining calls, and cli.py
+    replaces its process with msb for the passthrough command. Every
+    other module must go through the gateway.
     """
     for name, tree in _modules().items():
         if name in ALLOWED_SPAWNERS:
