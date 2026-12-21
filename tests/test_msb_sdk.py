@@ -6,6 +6,7 @@ import asyncio
 import io
 import json
 import logging
+import time
 from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
@@ -1519,6 +1520,56 @@ class EofReplyHandle:
         return (self.code, True)
 
 
+class BrokenStdout:
+    """A host stdout that raises on the first write."""
+
+    def __init__(self) -> None:
+        self.writes = 0
+
+    def write(self, data: bytes) -> None:
+        self.writes += 1
+        raise BrokenPipeError("the editor went away")
+
+    def flush(self) -> None:
+        pass
+
+
+class SlowStdoutHandle:
+    """A fake SDK handle that breaks the host stdout during the grace loop.
+
+    The output event is emitted only after the stdin sink closed (the
+    guest replies after EOF), and ``wait()`` stays pending for a long
+    time, so the host stdout write fails while the grace loop runs and
+    the guest is still alive.
+    """
+
+    def __init__(self) -> None:
+        self.sink = FakeExecSink()
+        self.killed = False
+
+    def take_stdin(self) -> FakeExecSink:
+        return self.sink
+
+    async def kill(self) -> None:
+        self.killed = True
+
+    def __aiter__(self) -> Any:
+        return self._iterate()
+
+    async def _iterate(self) -> Any:
+        while not self.sink.closed:
+            await asyncio.sleep(0.005)
+        # The write of this event raises BrokenPipeError in the host
+        # stdout, during the grace loop.
+        yield SimpleNamespace(event_type="stdout", data=b"late\n")
+        yield SimpleNamespace(event_type="exited", data=b"")
+
+    async def wait(self) -> tuple[int, bool]:
+        # The guest never exits on its own within the test horizon.
+        await asyncio.sleep(300)
+        return (0, True)
+
+
 class TestAcpStream:
     def test_acp_stream_is_byte_exact_and_separates_stderr(
         self, monkeypatch: pytest.MonkeyPatch
@@ -1704,6 +1755,87 @@ class TestAcpStream:
         assert out.getvalue() == b"late reply\n"
         assert acp_handle.sink.closed
         assert not acp_handle.killed
+
+    def test_acp_stream_kills_the_guest_when_stdout_breaks_after_eof(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A stdout break during the grace loop stops the guest at once.
+
+        stdin hits EOF, the guest keeps running, and the host stdout
+        write fails when the next output event arrives. The session must
+        kill the guest (the binary pump does), return 0, and leave no
+        pending task behind for the loop close to destroy.
+        """
+        sdk = make_fake_sdk()
+        acp_handle = SlowStdoutHandle()
+
+        class Handle2(FakeSandboxHandle):
+            async def exec_stream(self, cmd, args=None, **kwargs):
+                self.calls.append(("exec_stream", (cmd, args)))
+                self.exec_calls.append(((cmd, args), kwargs))
+                return acp_handle
+
+        handle = Handle2(sandbox_info("a", "running"))
+        sdk.sandboxes["a"] = handle
+        gateway = make_gateway(monkeypatch, sdk)
+
+        code = run_async(
+            gateway.acp_stream(
+                "a",
+                ["agent"],
+                grace_seconds=10.0,
+                stdin=io.BytesIO(b"request\n"),
+                stdout=BrokenStdout(),
+                stderr=io.BytesIO(),
+            )
+        )
+
+        assert code == 0
+        assert acp_handle.killed
+
+    def test_acp_stream_kills_quickly_when_stdout_breaks_after_eof(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The kill must not wait for the full grace period.
+
+        Same scenario with a long grace period: the host_gone event
+        wakes the grace loop, so the session ends well below the grace
+        period instead of stretching to it.
+        """
+        sdk = make_fake_sdk()
+        acp_handle = SlowStdoutHandle()
+
+        class Handle2(FakeSandboxHandle):
+            async def exec_stream(self, cmd, args=None, **kwargs):
+                self.calls.append(("exec_stream", (cmd, args)))
+                self.exec_calls.append(((cmd, args), kwargs))
+                return acp_handle
+
+        handle = Handle2(sandbox_info("a", "running"))
+        sdk.sandboxes["a"] = handle
+        gateway = make_gateway(monkeypatch, sdk)
+
+        loop = asyncio.new_event_loop()
+        started = time.monotonic()
+        try:
+            loop.run_until_complete(
+                gateway.acp_stream(
+                    "a",
+                    ["agent"],
+                    grace_seconds=60.0,
+                    stdin=io.BytesIO(b"request\n"),
+                    stdout=BrokenStdout(),
+                    stderr=io.BytesIO(),
+                )
+            )
+        finally:
+            loop.close()
+        elapsed = time.monotonic() - started
+
+        assert acp_handle.killed
+        # Without the wake-on-host-gone, the session would sit out the
+        # full 60 s grace period.
+        assert elapsed < 30.0, f"session took {elapsed:.1f}s of a 60 s grace"
 
 
 class TestVolumesAndImages:
