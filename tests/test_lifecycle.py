@@ -10,7 +10,7 @@ from typing import ClassVar
 
 import pytest
 from conftest import CallsGateway
-from fake_gateway import FakeGateway, sandbox_entry
+from fake_gateway import FakeGateway
 from typer.testing import CliRunner
 
 import agent_circus.cli as cli_module
@@ -241,6 +241,7 @@ def fake_msb(monkeypatch, tmp_path):
     fake_gateway = CallsGateway(FakeInvoker(Path("/fake")).run, FakeInvoker.behavior)
     monkeypatch.setattr(cli_module, "create_gateway", lambda b: fake_gateway)
     FakeInvoker.behavior["gateway"] = fake_gateway
+    FakeInvoker.behavior["calls"] = FakeInvoker.behavior.setdefault("calls", [])
     return FakeInvoker.behavior
 
 
@@ -658,21 +659,21 @@ def test_up_starts_stopped_sandbox(tmp_path, fake_msb):
     assert not [c for c in fake_msb["calls"] if c[0] == "run"]
 
 
-def test_up_sdk_backend_starts_stopped_sandbox_through_the_gateway(
-    tmp_path, fake_msb, monkeypatch
-):
+def test_up_starts_stopped_sandbox_through_the_gateway(tmp_path, fake_msb):
     """An existing stopped sandbox starts through the gateway, like start."""
-    gateway = FakeGateway()
-    monkeypatch.setattr(cli_module, "create_gateway", lambda b: gateway)
     name = sandbox_name_for_workspace(tmp_path)
     fake_msb["list_output"] = json.dumps([{"name": name, "status": "Stopped"}])
 
     result = runner.invoke(app, ["up", "--workspace", str(tmp_path)])
 
     assert result.exit_code == 0
+    gateway = fake_msb["gateway"]
     assert gateway.start_calls == [name]
     assert gateway.boot_calls == []
-    assert not [c for c in fake_msb["calls"] if c[0] in ("run", "start")]
+    # The start argv the gateway fake replayed is the only one.
+    assert [c for c in fake_msb["calls"] if c[0] in ("run", "start")] == [
+        ["start", name]
+    ]
 
 
 def test_up_passes_trust_host_cas_when_configured(tmp_path, fake_msb):
@@ -1617,6 +1618,7 @@ def test_stop_shuts_down_s6_sandbox_via_init(tmp_path, fake_msb):
 
 
 def test_stop_forces_when_s6_shutdown_times_out(tmp_path, fake_msb, monkeypatch):
+    """The s6 workaround polls the gateway's list, then forces the stop."""
     name = sandbox_name_for_workspace(tmp_path)
     config_dir = tmp_path / ".agent-circus"
     config_dir.mkdir()
@@ -1659,10 +1661,8 @@ def test_stop_skips_probe_when_init_none(tmp_path, fake_msb):
     assert not [c for c in fake_msb["calls"] if c[-2:] == ["cat", "/proc/1/comm"]]
 
 
-def test_stop_sdk_backend_stops_through_the_gateway(tmp_path, fake_msb, monkeypatch):
-    """Without s6 as PID 1, the sdk stop is one graceful gateway call."""
-    gateway = FakeGateway()
-    monkeypatch.setattr(cli_module, "create_gateway", lambda b: gateway)
+def test_stop_stops_through_the_gateway(tmp_path, fake_msb):
+    """Without s6 as PID 1, the stop is one graceful gateway call."""
     existing_workspace_project(fake_msb, tmp_path, status="Running")
     name = sandbox_name_for_workspace(tmp_path)
 
@@ -1670,50 +1670,13 @@ def test_stop_sdk_backend_stops_through_the_gateway(tmp_path, fake_msb, monkeypa
 
     assert result.exit_code == 0
     assert f"✓ Stopped project {name.removeprefix('agents-')}" in result.output
-    assert gateway.stop_calls == [(name, False, None)]
-    assert not [c for c in fake_msb["calls"] if c[0] == "stop"]
+    gateway = fake_msb["gateway"]
+    assert gateway.stop_calls == [(name, {"force": False})]
+    # The graceful stop argv the gateway fake replayed is the only one.
+    assert [c for c in fake_msb["calls"] if c[0] == "stop"] == [["stop", name]]
     # The PID 1 probe runs through the gateway exec (Phase 4), not the
     # binary invoker.
-    assert any(c["command"] == ["cat", "/proc/1/comm"] for c in gateway.exec_calls)
-
-
-def test_stop_sdk_backend_forces_when_s6_shutdown_times_out(
-    tmp_path, fake_msb, monkeypatch
-):
-    """The s6 workaround polls the gateway's list, then forces the stop."""
-    gateway = FakeGateway()
-    monkeypatch.setattr(cli_module, "create_gateway", lambda b: gateway)
-    name = sandbox_name_for_workspace(tmp_path)
-    config_dir = tmp_path / ".agent-circus"
-    config_dir.mkdir()
-    (config_dir / "config.toml").write_bytes(
-        b"[msb.sandbox]\nstop_timeout = 2\ndocker_stop_timeout = 1\n"
-    )
-    fake_msb["pid1"] = "s6-svscan\n"
-    gateway.sandboxes = [sandbox_entry(name, "Running")]
-    # The PID 1 probe reads through the gateway exec (Phase 4) and
-    # reports s6, so the shared flow shuts the guest init down.
-    from agent_circus.msb_sdk import ExecOutcome
-
-    gateway.exec_results = [ExecOutcome(exit_code=0, stdout="s6-svscan\n", stderr="")]
-    fake_msb["list_output"] = json.dumps([{"name": name, "status": "Running"}])
-    clock = {"now": 0.0}
-
-    def fake_monotonic():
-        clock["now"] += 1.0
-        return clock["now"]
-
-    monkeypatch.setattr(cli_module, "_monotonic", fake_monotonic)
-
-    result = runner.invoke(app, ["stop", "--workspace", str(tmp_path)])
-
-    assert result.exit_code == 0
-    assert "did not stop within" in result.output
-    # The guest init shutdown ran through the gateway exec, and the
-    # gateway forced the stop; no binary stop call.
-    assert any(c["command"] == ["sh", "-c", "kill -TERM 1"] for c in gateway.exec_calls)
-    assert (name, True, None) in gateway.stop_calls
-    assert not [c for c in fake_msb["calls"] if c[0] == "stop"]
+    assert ["cat", "/proc/1/comm"] in gateway.exec_calls
 
 
 def project_inspect(tmp_path: Path, **config: object) -> str:
@@ -1772,19 +1735,18 @@ def test_destroy_force_skips_prompt(tmp_path, fake_msb):
     assert ["remove", "--force", name] in fake_msb["calls"]
 
 
-def test_destroy_sdk_backend_removes_through_the_gateway(
-    tmp_path, fake_msb, monkeypatch
-):
-    """The sdk backend destroys through gateway.remove(force=True)."""
-    gateway = FakeGateway()
-    monkeypatch.setattr(cli_module, "create_gateway", lambda b: gateway)
+def test_destroy_removes_through_the_gateway(tmp_path, fake_msb):
+    """The destroy runs through gateway.remove(force=True)."""
     name = existing_workspace_project(fake_msb, tmp_path)
 
     result = runner.invoke(app, ["destroy", "-f", "--workspace", str(tmp_path)])
 
     assert result.exit_code == 0
-    assert gateway.remove_calls == [name]
-    assert not [c for c in fake_msb["calls"] if c[0] == "remove"]
+    gateway = fake_msb["gateway"]
+    assert gateway.remove_calls == [(name, {"force": True})]
+    assert [c for c in fake_msb["calls"] if c[0] == "remove"] == [
+        ["remove", "--force", name]
+    ]
 
 
 def test_destroy_stops_on_workspace_conflict(tmp_path, fake_msb):

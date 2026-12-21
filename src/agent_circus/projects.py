@@ -5,6 +5,11 @@ name (``[project] name`` or the sanitized workspace directory name) is
 the public identifier users type; ``agents-<project name>`` is the
 internal sandbox name msb knows.
 
+The sandbox reads here go through the SDK gateway: the list feeds the
+discovery and the saved config classifies and verifies the sandbox.
+The direct binary calls stay with :mod:`agent_circus.msb` for the
+operations in the migration plan's "Remaining binary calls".
+
 Ownership invariant
 ===================
 
@@ -48,13 +53,10 @@ from .exceptions import (
     ConfigurationError,
     ProjectWorkspaceConflictError,
 )
-from .msb import MsbInvoker
+from .msb_sdk import MsbGateway, run_async
 from .sandbox import (
     SandboxInfo,
-    build_inspect_args,
-    build_list_args,
     parse_inspect_bind_mounts,
-    parse_sandbox_list_output,
 )
 
 #: Guest path every valid agent-circus project root is mounted at. The
@@ -312,21 +314,23 @@ def require_valid_project_sandbox(
     )
 
 
-def find_sandbox_entry(invoker: MsbInvoker, sandbox_name: str) -> SandboxInfo | None:
-    """Return the ``msb list`` entry of a sandbox, host-wide.
+def find_sandbox_entry(gateway: MsbGateway, sandbox_name: str) -> SandboxInfo | None:
+    """Return the sandbox list entry of a sandbox, host-wide.
 
-    :param invoker: Invoker bound to the resolved msb binary.
+    The read goes through the gateway, so the discovery sees the same
+    runtime the other commands use.
+
+    :param gateway: SDK gateway.
     :param sandbox_name: Internal sandbox name to look up.
     :returns: The list entry, or ``None`` when no sandbox has that name.
-    :raises AgentCircusError: If the msb invocation or parsing fails.
+    :raises AgentCircusError: If the gateway list fails.
     """
-    result = invoker.run(build_list_args(running_only=False))
-    entries = parse_sandbox_list_output(result.stdout)
+    entries = run_async(gateway.list_sandboxes(running_only=False))
     return next((entry for entry in entries if entry.name == sandbox_name), None)
 
 
 def resolve_workspace_project_target(
-    invoker: MsbInvoker,
+    gateway: MsbGateway,
     config: AgentCircusConfig,
     workspace: Path,
     *,
@@ -343,7 +347,7 @@ def resolve_workspace_project_target(
     proceeds, everything else fails with the normal missing-sandbox
     error, which stays distinct from a conflict.
 
-    :param invoker: Invoker bound to the resolved msb binary.
+    :param gateway: SDK gateway.
     :param config: Resolved agent-circus configuration.
     :param workspace: Workspace directory of the command.
     :param allow_create: Return a target without a sandbox when none
@@ -365,7 +369,7 @@ def resolve_workspace_project_target(
             "require_existing are mutually exclusive"
         )
     identity = resolve_project_identity(config, workspace)
-    entry = find_sandbox_entry(invoker, identity.sandbox_name)
+    entry = find_sandbox_entry(gateway, identity.sandbox_name)
     if entry is None:
         if allow_create:
             return ProjectTarget(identity=identity, current_workspace=workspace)
@@ -373,14 +377,14 @@ def resolve_workspace_project_target(
             f"Project {identity.project_name!r} has no sandbox "
             f"({identity.sandbox_name}). Run 'agent-circus up' first."
         )
-    result = invoker.run(build_inspect_args(identity.sandbox_name))
-    target = require_valid_project_sandbox(identity, result.stdout, workspace)
+    saved = run_async(gateway.saved_config(identity.sandbox_name))
+    target = require_valid_project_sandbox(identity, saved, workspace)
     verify_workspace_ownership(identity, workspace, target.recorded_workspace)
     return target
 
 
 def resolve_named_project_target(
-    invoker: MsbInvoker, project_name: str
+    gateway: MsbGateway, project_name: str
 ) -> ProjectTarget:
     """Resolve a project target by public project name, host-wide.
 
@@ -389,7 +393,7 @@ def resolve_named_project_target(
     compared with any current workspace. Internal sandbox names are
     rejected as public names by the reserved-prefix rule.
 
-    :param invoker: Invoker bound to the resolved msb binary.
+    :param gateway: SDK gateway.
     :param project_name: Public project name typed by the user.
     :returns: The classified project target.
     :raises ConfigurationError: If the name is not a canonical project
@@ -402,11 +406,11 @@ def resolve_named_project_target(
         project_name=project_name,
         sandbox_name=sandbox_name_for_project(project_name),
     )
-    entry = find_sandbox_entry(invoker, identity.sandbox_name)
+    entry = find_sandbox_entry(gateway, identity.sandbox_name)
     if entry is None:
         raise AgentCircusError(
             f"No agent-circus project named {project_name!r} "
             f"(no sandbox {identity.sandbox_name})."
         )
-    result = invoker.run(build_inspect_args(identity.sandbox_name))
-    return require_valid_project_sandbox(identity, result.stdout, None)
+    saved = run_async(gateway.saved_config(identity.sandbox_name))
+    return require_valid_project_sandbox(identity, saved, None)

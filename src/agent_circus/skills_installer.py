@@ -32,11 +32,7 @@ from .msb_sdk import (
 from .oci.blobs import BlobCache, default_blob_cache_dir
 from .oci.state import default_state_path
 from .sandbox import (
-    build_list_args,
-    build_remove_args,
-    build_run_args,
     parse_root_disk_spec,
-    parse_sandbox_list_output,
     parse_size_mib,
 )
 from .system_skills import (
@@ -166,7 +162,7 @@ def run_skills_installer(
 
 async def _run_locked(
     invoker: MsbInvoker,
-    gateway: MsbGateway | None,
+    gateway: MsbGateway,
     config: AgentCircusConfig,
     image_tag: str,
     store: Path,
@@ -174,15 +170,12 @@ async def _run_locked(
 ) -> int:
     """Run the installer sandbox lifecycle while the host lock is held.
 
-    The list, the leftover removal, and the boot go through the gateway
-    on the sdk backend and through the binary invoker in a worker
-    thread on the cli backend. The ``skills`` CLI itself runs
-    interactively on the binary invoker: an interactive session moves
-    to ``sb.attach`` in Phase 5.
+    The list, the leftover removal, and the boot go through the
+    gateway. The ``skills`` CLI itself runs interactively through the
+    msb binary (an interactive ``attach`` session).
 
-    :param invoker: Invoker bound to the resolved msb binary (cli
-        backend).
-    :param gateway: SDK gateway, or ``None`` on the cli backend.
+    :param invoker: Invoker holding the resolved msb binary.
+    :param gateway: SDK gateway.
     :param config: Resolved agent-circus configuration.
     :param image_tag: Tag of the stored base image to boot.
     :param store: System skill store root.
@@ -192,26 +185,14 @@ async def _run_locked(
         boot fails.
     """
     try:
-        if gateway is not None:
-            sandboxes = await gateway.list_sandboxes(running_only=False)
-        else:
-            result = await asyncio.to_thread(
-                invoker.run, build_list_args(running_only=False)
-            )
-            sandboxes = parse_sandbox_list_output(result.stdout)
+        sandboxes = await gateway.list_sandboxes(running_only=False)
     except AgentCircusError as e:
         raise InstallerError(str(e)) from e
     # The lock is held, so any leftover installer sandbox is from a
     # dead run: remove it whatever its status.
     if any(s.name == INSTALLER_SANDBOX_NAME for s in sandboxes):
         try:
-            if gateway is not None:
-                await gateway.remove(INSTALLER_SANDBOX_NAME, force=True)
-            else:
-                await asyncio.to_thread(
-                    invoker.run,
-                    build_remove_args(INSTALLER_SANDBOX_NAME, force=True),
-                )
+            await gateway.remove(INSTALLER_SANDBOX_NAME, force=True)
         except AgentCircusError as e:
             raise InstallerError(
                 "cannot remove the leftover installer sandbox "
@@ -226,58 +207,34 @@ async def _run_locked(
     # the sandbox behind, and the finally block removes it.
     try:
         try:
-            if gateway is not None:
-                memory_mib = parse_size_mib(config.sandbox.memory)
-                if memory_mib is None:
-                    raise InstallerError(
-                        "cannot parse msb.sandbox.memory "
-                        f"{config.sandbox.memory!r} as a size"
-                    )
-                root_disk_kind, root_disk_size_mib = (
-                    parse_root_disk_spec(config.sandbox.root_disk)
-                    if config.sandbox.root_disk
-                    else (None, None)
+            memory_mib = parse_size_mib(config.sandbox.memory)
+            if memory_mib is None:
+                raise InstallerError(
+                    f"cannot parse msb.sandbox.memory {config.sandbox.memory!r} as a size"
                 )
-                await gateway.boot(
-                    INSTALLER_SANDBOX_NAME,
-                    image=image_tag,
-                    memory_mib=memory_mib,
-                    cpus=config.sandbox.cpus,
-                    mounts=[
-                        (host, guest, False) for host, guest in installer_mounts(store)
-                    ],
-                    network_mode=config.network.mode,
-                    init=(
-                        None
-                        if config.sandbox.init == INIT_NONE
-                        else config.sandbox.init
-                    ),
-                    root_disk_kind=root_disk_kind,
-                    root_disk_size_mib=root_disk_size_mib,
-                    trust_host_cas=config.network.trust_host_cas,
-                    env=INSTALLER_ENV,
-                    workdir="/root",
-                )
-            else:
-                await asyncio.to_thread(
-                    invoker.run,
-                    build_run_args(
-                        name=INSTALLER_SANDBOX_NAME,
-                        image=image_tag,
-                        memory=config.sandbox.memory,
-                        cpus=config.sandbox.cpus,
-                        mounts=installer_mounts(store),
-                        net=config.network.mode,
-                        init=(
-                            None
-                            if config.sandbox.init == INIT_NONE
-                            else config.sandbox.init
-                        ),
-                        trust_host_cas=config.network.trust_host_cas,
-                        env=INSTALLER_ENV,
-                        workdir="/root",
-                    ),
-                )
+            root_disk_kind, root_disk_size_mib = (
+                parse_root_disk_spec(config.sandbox.root_disk)
+                if config.sandbox.root_disk
+                else (None, None)
+            )
+            await gateway.boot(
+                INSTALLER_SANDBOX_NAME,
+                image=image_tag,
+                memory_mib=memory_mib,
+                cpus=config.sandbox.cpus,
+                mounts=[
+                    (host, guest, False) for host, guest in installer_mounts(store)
+                ],
+                network_mode=config.network.mode,
+                init=(
+                    None if config.sandbox.init == INIT_NONE else config.sandbox.init
+                ),
+                root_disk_kind=root_disk_kind,
+                root_disk_size_mib=root_disk_size_mib,
+                trust_host_cas=config.network.trust_host_cas,
+                env=INSTALLER_ENV,
+                workdir="/root",
+            )
         except AgentCircusError as e:
             raise InstallerError(
                 f"cannot boot the installer sandbox {INSTALLER_SANDBOX_NAME}: {e}"
@@ -292,14 +249,7 @@ async def _run_locked(
         return (await asyncio.to_thread(subprocess.run, argv, check=False)).returncode
     finally:
         try:
-            if gateway is not None:
-                await gateway.remove(INSTALLER_SANDBOX_NAME, force=True)
-            else:
-                await asyncio.to_thread(
-                    invoker.run,
-                    build_remove_args(INSTALLER_SANDBOX_NAME, force=True),
-                    check=False,
-                )
+            await gateway.remove(INSTALLER_SANDBOX_NAME, force=True)
         except AgentCircusError as e:
             logger.debug(
                 "Removing the installer sandbox %s failed: %s",

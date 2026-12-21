@@ -414,7 +414,9 @@ def test_warn_on_agent_config_mount_drift_warns_when_mount_missing(
 
     with caplog.at_level(logging.WARNING):
         _warn_on_agent_config_mount_drift(
-            cast(MsbInvoker, invoker), "agents-demo", _selection(tmp_path)
+            "agents-demo",
+            _selection(tmp_path),
+            invoker.run(["inspect", "agents-demo"]).stdout,
         )
 
     assert "Agent config directory mounts" in caplog.text
@@ -433,7 +435,9 @@ def test_warn_on_agent_config_mount_drift_passes_when_mounted(
 
     with caplog.at_level(logging.WARNING):
         _warn_on_agent_config_mount_drift(
-            cast(MsbInvoker, invoker), "agents-demo", _selection(tmp_path)
+            "agents-demo",
+            _selection(tmp_path),
+            invoker.run(["inspect", "agents-demo"]).stdout,
         )
 
     assert "Agent config directory mounts" not in caplog.text
@@ -442,14 +446,9 @@ def test_warn_on_agent_config_mount_drift_passes_when_mounted(
 def test_warn_on_agent_config_mount_drift_silent_without_host_dirs(
     tmp_path, isolated_home, caplog
 ):
-    """No host config dirs: nothing expected, no drift warning, no inspect."""
-    invoker = RecordingInvoker()
-    CallsGateway(invoker.run)
+    """No host config dirs: nothing expected, no drift warning."""
     with caplog.at_level(logging.WARNING):
-        _warn_on_agent_config_mount_drift(
-            cast(MsbInvoker, invoker), "agents-demo", _selection(tmp_path)
-        )
-    assert invoker.calls == []
+        _warn_on_agent_config_mount_drift("agents-demo", _selection(tmp_path), "{}")
     assert "Agent config directory mounts" not in caplog.text
 
 

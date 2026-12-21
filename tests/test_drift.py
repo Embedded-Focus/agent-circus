@@ -235,7 +235,9 @@ def _lifecycle_port_drift_warns(invoker, config) -> bool:
 
     return bool(
         captured_cli_warnings(
-            lambda: _warn_on_port_drift(invoker, config, "agents-x")  # type: ignore[arg-type]
+            lambda: _warn_on_port_drift(
+                config, "agents-x", invoker.run(build_inspect_args("agents-x")).stdout
+            )
         )
     )
 
@@ -294,12 +296,7 @@ def test_mount_rules_agree_across_both_callers(tmp_path, monkeypatch):
     )
     assert doctor_result.status.value == "warn"
     records = captured_cli_warnings(
-        lambda: _warn_on_mount_drift(
-            cast("MsbInvoker", FakeInvoker(inspect_json)),
-            config,
-            "agents-x",
-            tmp_path,
-        )
+        lambda: _warn_on_mount_drift(config, "agents-x", tmp_path, inspect_json)
     )
     assert records
 
@@ -346,9 +343,8 @@ def test_disk_rule_agrees_across_both_callers():
     guest = parse_inspect_disk_config(drifted)
     assert disk_drift_problems(config, "agents-x", guest)
 
-    invoker = cast("MsbInvoker", FakeInvoker(drifted))
     assert captured_cli_warnings(
-        lambda: _warn_on_disk_drift(invoker, config, "agents-x")
+        lambda: _warn_on_disk_drift(config, "agents-x", drifted)
     )
 
     doctor_result = check_sandbox_disks(config, "agents-x", drifted)
@@ -357,9 +353,8 @@ def test_disk_rule_agrees_across_both_callers():
     matching = drifted.replace("10240", "20480")
     guest = parse_inspect_disk_config(matching)
     assert disk_drift_problems(config, "agents-x", guest) == []
-    invoker = cast("MsbInvoker", FakeInvoker(matching))
     assert (
-        captured_cli_warnings(lambda: _warn_on_disk_drift(invoker, config, "agents-x"))
+        captured_cli_warnings(lambda: _warn_on_disk_drift(config, "agents-x", matching))
         == []
     )
     doctor_result = check_sandbox_disks(config, "agents-x", matching)
@@ -397,8 +392,9 @@ def test_host_cas_rule_agrees_across_both_callers():
 
         def call(probe=probe) -> None:
             guest_exec = _guest_exec("agents-x", probe, CallsGateway(probe.run))
+            saved = probe.run(build_inspect_args("agents-x")).stdout
             asyncio.run(
-                _warn_on_trust_host_cas_drift(guest_exec, probe, config, "agents-x")
+                _warn_on_trust_host_cas_drift(guest_exec, config, "agents-x", saved)
             )
 
         records = captured_cli_warnings(call)
