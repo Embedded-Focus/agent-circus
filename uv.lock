@@ -33,7 +33,7 @@ dev = [
 [package.metadata]
 requires-dist = [
     { name = "importlib-resources", marker = "python_full_version < '3.12'", specifier = ">=5.10" },
-    { name = "microsandbox", specifier = ">=0.7.8" },
+    { name = "microsandbox", specifier = ">=0.8.5,<0.9" },
     { name = "tomli-w", specifier = ">=1.2.0" },
     { name = "typer", specifier = ">=0.29.2" },
 ]
