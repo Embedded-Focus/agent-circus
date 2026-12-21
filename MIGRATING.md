@@ -195,8 +195,9 @@ Remove the 1.x containers while 1.x is still installed:
 agent-circus rm
 ```
 
-2.x manages sandboxes through msb, not through Docker Compose. It does
-not see or remove the 1.x containers.
+2.x manages sandboxes through msb, not through Docker Compose. It
+talks to msb through the Python SDK of the `microsandbox` package. It
+does not see or remove the 1.x containers.
 
 ### Config Keys
 
@@ -211,7 +212,9 @@ an error.
 
 - `[msb]` with `binary`, and the sub-tables `[msb.sandbox]`,
   `[msb.network]`, `[msb.mounts]` (settings that map directly to the
-  msb binary);
+  msb runtime). The `MSB_PATH` environment variable wins over
+  `binary`; when both name different files, agent-circus stops with an
+  error that names both paths;
 - the top-level tables `[image]`, `[agent]`, `[tracing]`, `[skills]`,
   `[[daemons]]`, `[hooks]`, `[env]`, `[logging]`, `[git]`, `[ssh]`,
   `[hosts]`, plus `env_passthrough`, `shadow`, `[[additional_dirs]]` and
