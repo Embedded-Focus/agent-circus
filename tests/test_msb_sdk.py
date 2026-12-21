@@ -1427,17 +1427,25 @@ class FakeAcpHandle:
     Feeds the configured events to the async iteration, records the
     sink writes, and answers ``wait()`` immediately.
 
-    :param events: ``(event_type, data)`` pairs for the output pump.
+    The event list models the real handle's one shared event channel:
+    ``wait()`` consumes every event the iteration has not read yet, so
+    a ``wait()`` that runs while the output pump iterates steals the
+    remaining events (the session output loss this guards against).
+
+    :param events: ``(event_type, data)`` pairs, or
+        ``(event_type, data, code)`` triples for terminal events, for
+        the output pump.
     :param wait_result: The ``(exit_code, success)`` pair for ``wait()``.
     """
 
     def __init__(
         self,
-        events: list[tuple[str, bytes | None]] | None = None,
+        events: list[tuple[Any, ...]] | None = None,
         wait_result: tuple[int, bool] = (0, True),
     ) -> None:
         self.events = list(events or [])
         self.wait_result = wait_result
+        self._next_event_index = 0
         self.sink = FakeExecSink()
         self.killed = False
         self.calls: list[tuple[tuple[Any, ...], dict[str, Any]]] = []
@@ -1448,20 +1456,36 @@ class FakeAcpHandle:
     async def kill(self) -> None:
         self.killed = True
 
+    def _take_event(self) -> tuple[Any, ...] | None:
+        """Pop the next queued event, or ``None`` when the channel is empty."""
+        if self._next_event_index < len(self.events):
+            event = self.events[self._next_event_index]
+            self._next_event_index += 1
+            return event
+        return None
+
     def __aiter__(self) -> Any:
         return self._iterate()
 
     async def _iterate(self) -> Any:
-        for event_type, data in self.events:
-            yield SimpleNamespace(event_type=event_type, data=data)
+        while (event := self._take_event()) is not None:
+            yield SimpleNamespace(
+                event_type=event[0],
+                data=event[1],
+                code=event[2] if len(event) > 2 else None,
+            )
 
     async def wait(self) -> tuple[int, bool]:
+        # One shared channel: drain the events the iteration has not
+        # read yet, then report the exit code.
+        while self._take_event() is not None:
+            pass
         return self.wait_result
 
 
 def acp_sdk(
     monkeypatch: pytest.MonkeyPatch,
-    events: list[tuple[str, bytes | None]],
+    events: list[tuple[Any, ...]],
     wait_result: tuple[int, bool] = (0, True),
 ) -> tuple[MsbSdkGateway, FakeAcpHandle, FakeSandboxHandle]:
     """Build a gateway whose sandbox streams the given ACP events.
@@ -1518,6 +1542,37 @@ class EofReplyHandle:
         while not self.sink.closed:
             await asyncio.sleep(0.005)
         return (self.code, True)
+
+
+class HungGuestHandle:
+    """A fake SDK handle whose guest never exits and emits nothing.
+
+    The output iteration stays pending forever and ``wait()`` never
+    answers, so only the grace period can end the session.
+    """
+
+    def __init__(self) -> None:
+        self.sink = FakeExecSink()
+        self.killed = False
+
+    def take_stdin(self) -> FakeExecSink:
+        return self.sink
+
+    async def kill(self) -> None:
+        self.killed = True
+
+    def __aiter__(self) -> Any:
+        return self._iterate()
+
+    async def _iterate(self) -> Any:
+        # The guest never emits output; the iteration stays pending
+        # until the session cancels it.
+        await asyncio.sleep(300)
+        yield b""  # pragma: no cover - never reached
+
+    async def wait(self) -> tuple[int, bool]:
+        await asyncio.sleep(300)
+        return (0, True)  # pragma: no cover - never reached
 
 
 class BrokenStdout:
@@ -1632,6 +1687,103 @@ class TestAcpStream:
         )
 
         assert code == 3
+
+    def test_acp_stream_takes_the_exit_code_from_the_exited_event(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The exit code comes from the stream's ``exited`` event.
+
+        The handle has one event channel: wait() consumes the events
+        the iterator has not read yet. A wait() that runs while the
+        output pump iterates steals every remaining event, so the
+        session lost all output; the code must come from the pump's
+        last event instead. The fake's wait() reports a different code,
+        so a session that trusts it fails the test.
+        """
+        gateway, _acp, _sandbox = acp_sdk(
+            monkeypatch,
+            [("stdout", b"out\n"), ("exited", b"", 7)],
+            wait_result=(99, True),
+        )
+
+        code = run_async(
+            gateway.acp_stream(
+                "a",
+                ["agent"],
+                stdin=io.BytesIO(b""),
+                stdout=io.BytesIO(),
+                stderr=io.BytesIO(),
+            )
+        )
+
+        assert code == 7
+
+    def test_acp_stream_output_survives_a_pending_wait(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The output pump, not wait(), drains the event channel.
+
+        Regression guard for the shared event channel: a wait() started
+        next to the iteration consumes the queued events, and the
+        byte-exact output would arrive empty. With the fake's shared
+        channel, the old concurrent wait() loses both events.
+        """
+        gateway, _acp, _sandbox = acp_sdk(
+            monkeypatch, [("stdout", b"line\n"), ("exited", b"", 0)]
+        )
+        out = io.BytesIO()
+
+        code = run_async(
+            gateway.acp_stream(
+                "a", ["agent"], stdin=io.BytesIO(b""), stdout=out, stderr=io.BytesIO()
+            )
+        )
+
+        assert code == 0
+        assert out.getvalue() == b"line\n"
+
+    def test_acp_stream_kills_the_guest_after_the_grace_period(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A guest that stays alive past the grace period is killed.
+
+        stdin reaches EOF at once, the guest emits nothing and never
+        exits: the session kills it after the grace period and reports
+        0, without sitting out a long timeout.
+        """
+        sdk = make_fake_sdk()
+        acp_handle = HungGuestHandle()
+
+        class Handle2(FakeSandboxHandle):
+            async def exec_stream(self, cmd, args=None, **kwargs):
+                self.calls.append(("exec_stream", (cmd, args)))
+                self.exec_calls.append(((cmd, args), kwargs))
+                return acp_handle
+
+        handle = Handle2(sandbox_info("a", "running"))
+        sdk.sandboxes["a"] = handle
+        gateway = make_gateway(monkeypatch, sdk)
+
+        loop = asyncio.new_event_loop()
+        started = time.monotonic()
+        try:
+            code = loop.run_until_complete(
+                gateway.acp_stream(
+                    "a",
+                    ["agent"],
+                    grace_seconds=0.05,
+                    stdin=io.BytesIO(b""),
+                    stdout=io.BytesIO(),
+                    stderr=io.BytesIO(),
+                )
+            )
+        finally:
+            loop.close()
+        elapsed = time.monotonic() - started
+
+        assert code == 0
+        assert acp_handle.killed
+        assert elapsed < 5.0, f"session took {elapsed:.1f}s of a 0.05 s grace"
 
     def test_acp_stream_calls_the_observer_per_direction(
         self, monkeypatch: pytest.MonkeyPatch
