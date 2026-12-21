@@ -322,6 +322,19 @@ def test_remediation_hint_empty_for_unknown_errors():
     assert remediation_hint("some unrelated failure") == ""
 
 
+def test_remediation_hint_names_the_libkrunfw_fix():
+    from agent_circus.msb import remediation_hint
+
+    stderr = (
+        "RuntimeIncompleteError: /tmp/fake/bin/msb has no matching "
+        "libkrunfw; run setup::install_runtime or set MSB_PATH and "
+        "MSB_LIBKRUNFW_PATH"
+    )
+    hint = remediation_hint(stderr)
+    assert "libkrunfw library in the lib directory" in hint
+    assert "unset MSB_PATH" in hint
+
+
 def test_invoker_reports_missing_binary(tmp_path):
     invoker = MsbInvoker(tmp_path / "absent")
     with pytest.raises(MsbCommandError, match="Failed to execute"):

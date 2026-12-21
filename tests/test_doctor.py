@@ -31,6 +31,7 @@ from agent_circus.doctor import (
     check_image_base,
     check_image_composite,
     check_msb_binary,
+    check_msb_runtime,
     check_msb_storage,
     check_msb_version,
     check_ports_forwarded,
@@ -514,6 +515,26 @@ def test_check_msb_storage_passes_after_successful_list():
     assert result.status is PASS
 
 
+def test_check_msb_runtime_names_the_libkrunfw_remedy():
+    """An incomplete runtime is a finding with its own remedy."""
+    error = MsbCommandError(
+        "msb list failed: /fake/bin/msb has no matching libkrunfw",
+        returncode=1,
+        stderr="/fake/bin/msb has no matching libkrunfw",
+    )
+    result = check_msb_runtime(None, safe_error_detail(error))
+    assert result.status is FAIL
+    assert result.remedy is not None
+    assert "libkrunfw" in result.remedy
+    assert "unset MSB_PATH" in result.remedy
+
+
+def test_check_msb_runtime_keeps_the_generic_remedy():
+    result = check_msb_runtime(None, "msb command failed (exit code 1).")
+    assert result.status is FAIL
+    assert result.remedy == "Check that the msb runtime works: agent-circus msb list"
+
+
 def test_check_msb_storage_fails_with_safe_detail():
     error = MsbCommandError(
         "msb list failed with exit code 1",
@@ -827,6 +848,44 @@ def test_collect_results_skips_storage_when_list_fails(isolated_doctor, monkeypa
     assert by_id["msb.runtime"].status is FAIL
     assert by_id["msb.storage"].status is FAIL
     assert by_id["msb.version"].status is not SKIP
+
+
+class IncompleteRuntimeGateway:
+    """Gateway whose sandbox list fails like an incomplete runtime.
+
+    The SDK raises ``RuntimeIncompleteError`` (a ``MicrosandboxError``)
+    when the selected msb binary has no libkrunfw next to it; the
+    gateway maps it to an ``MsbCommandError`` with the remediation hint.
+    """
+
+    async def list_sandboxes(self, *, running_only: bool = False):
+        raise MsbCommandError(
+            "msb list failed: /fake/bin/msb has no matching libkrunfw",
+            returncode=1,
+            stderr="/fake/bin/msb has no matching libkrunfw",
+        )
+
+
+def test_collect_results_reports_incomplete_runtime_as_finding(
+    isolated_doctor, monkeypatch
+):
+    monkeypatch.setattr(
+        doctor_module,
+        "resolve_msb_binary_details",
+        lambda _binary: MsbBinary(Path("/fake"), "[msb] binary"),
+    )
+    monkeypatch.setattr(
+        doctor_module, "MsbSdkGateway", lambda _b: IncompleteRuntimeGateway()
+    )
+    context = doctor_module.build_context(isolated_doctor)
+    results = collect(context)
+    by_id = {r.check_id: r for r in results}
+    assert by_id["msb.binary"].status is PASS
+    runtime = by_id["msb.runtime"]
+    assert runtime.status is FAIL
+    assert runtime.remedy is not None
+    assert "libkrunfw" in runtime.remedy
+    assert DoctorReport(results=results).ok is False
 
 
 def test_skip_result_carries_reason():

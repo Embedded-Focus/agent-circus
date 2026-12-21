@@ -87,6 +87,8 @@ from .harness import (
 )
 from .hostports import find_occupied_ports
 from .msb import (
+    RUNTIME_INCOMPLETE_NEEDLE,
+    RUNTIME_INCOMPLETE_REMEDY,
     KvmProblem,
     MsbCommandError,
     MsbInvoker,
@@ -619,7 +621,10 @@ def check_msb_runtime(
 
     The reachability probe: one sandbox list through the gateway. The
     SDK talks to the same runtime the ``msb`` binary starts, so a
-    failure here means no agent-circus command can reach a sandbox.
+    failure here means no agent-circus command can reach a sandbox. An
+    incomplete runtime (the SDK rejects the selected binary because its
+    libkrunfw library is missing) is a finding with its own remedy, not
+    a crash.
 
     :param sandboxes: Gateway list entries, or ``None`` when the list
         failed.
@@ -627,12 +632,15 @@ def check_msb_runtime(
     :returns: The ``msb.runtime`` result.
     """
     if list_error is not None or sandboxes is None:
+        remedy = "Check that the msb runtime works: agent-circus msb list"
+        if list_error is not None and RUNTIME_INCOMPLETE_NEEDLE in list_error:
+            remedy = RUNTIME_INCOMPLETE_REMEDY
         return DoctorResult(
             "msb.runtime",
             DoctorStatus.FAIL,
             "The microsandbox runtime did not answer the sandbox list.",
             detail=list_error,
-            remedy="Check that the msb runtime works: agent-circus msb list",
+            remedy=remedy,
         )
     return DoctorResult(
         "msb.runtime",

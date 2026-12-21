@@ -720,6 +720,24 @@ class TestListSandboxes:
         assert "storage directory is not private to the user" in message
         assert "Hint: A msb storage directory" in message
 
+    def test_error_message_carries_the_incomplete_runtime_hint(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        sdk = make_fake_sdk()
+
+        async def failing_list() -> FakePage:
+            raise FakeError("/fake/bin/msb has no matching libkrunfw")
+
+        sdk.Sandbox.__dict__["list"] = failing_list
+        gateway = make_gateway(monkeypatch, sdk)
+
+        with pytest.raises(MsbCommandError) as excinfo:
+            run_async(gateway.list_sandboxes())
+
+        message = str(excinfo.value)
+        assert "Hint: Put the matching libkrunfw" in message
+        assert "unset MSB_PATH" in message
+
 
 class TestSavedConfig:
     def test_saved_config_feeds_the_inspect_parsers(

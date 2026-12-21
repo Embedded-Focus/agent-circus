@@ -112,9 +112,22 @@ def kvm_access_problem(
 
 _VERSION_PATTERN = re.compile(r"\d+\.\d+\.\d+(?:[+-][\w.]+)?")
 
+#: Substring that identifies an incomplete msb runtime in an SDK error:
+#: the selected msb binary has no matching libkrunfw library next to it
+#: (the SDK resolves libkrunfw relative to the binary, in ``../lib``).
+RUNTIME_INCOMPLETE_NEEDLE = "libkrunfw"
+
+#: Remedy for a runtime whose selected binary lacks its libkrunfw library.
+RUNTIME_INCOMPLETE_REMEDY = (
+    "Put the matching libkrunfw library in the lib directory next to "
+    "the msb binary (<binary dir>/../lib), or unset MSB_PATH and the "
+    "[msb] binary setting so the wheel's bundled runtime is used."
+)
+
 #: Known msb failures and actionable host-side remedies, matched against
 #: stderr substrings. Order matters: first match wins.
 REMEDIATION_HINTS: tuple[tuple[str, str], ...] = (
+    (RUNTIME_INCOMPLETE_NEEDLE, RUNTIME_INCOMPLETE_REMEDY),
     (
         "permits path substitution",
         (
