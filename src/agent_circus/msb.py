@@ -7,7 +7,7 @@ Resolution order (first match wins):
    too and both paths run the same binary.
 2. Explicit ``[msb] binary`` from configuration.
 3. The binary bundled in the ``microsandbox`` wheel
-   (``microsandbox._microsandbox.resolved_cli_msb_path()``).
+   (``_bundled/bin/msb`` inside the package).
 4. ``msb`` on ``PATH``.
 
 ``MSB_PATH`` and ``[msb] binary`` together must name the same file; a
@@ -166,15 +166,22 @@ def expected_msb_version() -> str | None:
 def _bundled_msb_path() -> Path | None:
     """Return the msb binary bundled in the microsandbox wheel, if any.
 
+    The wheel layout is ``microsandbox/_bundled/bin/msb`` plus the
+    matching ``_bundled/lib/libkrunfw.*``. The SDK's
+    ``resolved_cli_msb_path()`` is not used here: it returns the binary
+    the SDK will run, which follows ``MSB_PATH`` and the path pinned
+    with ``set_runtime_msb_path()``, so it names the bundled binary
+    only when no other binary was selected.
+
     :returns: Path to the bundled binary, or ``None`` if unavailable.
     """
     try:
-        # Compiled extension module without type stubs; the runtime import
-        # is real and guarded below.
-        from microsandbox._microsandbox import resolved_cli_msb_path  # ty: ignore[import-not-found]
+        import microsandbox
     except ImportError:
         return None
-    path = Path(resolved_cli_msb_path())
+    if microsandbox.__file__ is None:
+        return None
+    path = Path(microsandbox.__file__).parent / "_bundled" / "bin" / "msb"
     return path if path.is_file() else None
 
 

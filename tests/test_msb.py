@@ -157,6 +157,80 @@ def test_check_version_skips_drift_check_for_bundled_binary(
     assert not caplog.records
 
 
+def test_bundled_msb_path_is_the_wheel_binary():
+    """The bundled path comes from the wheel layout, not the SDK resolver."""
+    pytest.importorskip("microsandbox")
+    import microsandbox
+
+    expected = Path(microsandbox.__file__).parent / "_bundled" / "bin" / "msb"
+    assert msb_module._bundled_msb_path() == expected
+    assert expected.is_file()
+
+
+def test_bundled_msb_path_ignores_msb_path(tmp_path, monkeypatch):
+    """MSB_PATH selects the runtime binary; the wheel binary stays the same."""
+    pytest.importorskip("microsandbox")
+    import microsandbox
+
+    other = tmp_path / "bin" / "msb"
+    other.parent.mkdir()
+    # The layout msb accepts: a lib directory with libkrunfw next to bin.
+    (tmp_path / "lib").mkdir()
+    other.touch()
+    monkeypatch.setenv("MSB_PATH", str(other))
+    expected = Path(microsandbox.__file__).parent / "_bundled" / "bin" / "msb"
+    assert msb_module._bundled_msb_path() == expected
+
+
+def test_is_bundled_msb_false_for_the_msb_path_binary(tmp_path, monkeypatch):
+    """A binary selected through MSB_PATH is not the bundled one."""
+    bundled = tmp_path / "wheel" / "msb"
+    bundled.parent.mkdir()
+    bundled.touch()
+    other = tmp_path / "bin" / "msb"
+    other.parent.mkdir()
+    other.touch()
+    monkeypatch.setattr(msb_module, "_bundled_msb_path", lambda: bundled)
+    monkeypatch.setenv("MSB_PATH", str(other))
+    assert msb_module.is_bundled_msb(other) is False
+    assert msb_module.is_bundled_msb(bundled) is True
+
+
+def test_is_bundled_msb_false_after_the_runtime_was_pinned(tmp_path):
+    """A pinned runtime path does not turn that binary into the bundled one."""
+    pytest.importorskip("microsandbox")
+    from agent_circus.msb_sdk import set_runtime_msb_path
+
+    pinned = tmp_path / "pinned" / "msb"
+    pinned.parent.mkdir()
+    pinned.touch()
+    set_runtime_msb_path(str(pinned))
+    try:
+        assert msb_module.is_bundled_msb(pinned) is False
+    finally:
+        restore = msb_module._bundled_msb_path()
+        if restore is not None:
+            set_runtime_msb_path(str(restore))
+
+
+def test_check_version_warns_for_the_msb_path_binary(tmp_path, monkeypatch, caplog):
+    """The drift check stays on for a binary selected through MSB_PATH."""
+    import logging
+
+    bundled = tmp_path / "wheel" / "msb"
+    bundled.parent.mkdir()
+    other = tmp_path / "bin" / "msb"
+    other.parent.mkdir()
+    other.write_text("#!/bin/sh\necho 'msb 9.9.9'\n")
+    other.chmod(0o755)
+    monkeypatch.setattr(msb_module, "_bundled_msb_path", lambda: bundled)
+    monkeypatch.setenv("MSB_PATH", str(other))
+    with caplog.at_level(logging.WARNING):
+        version = check_version(other, expected="0.7.11")
+    assert version == "9.9.9"
+    assert any("differs" in record.getMessage() for record in caplog.records)
+
+
 def test_check_version_passes_when_versions_match(tmp_path, caplog):
     import logging
 
