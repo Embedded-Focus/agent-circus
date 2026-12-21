@@ -5208,67 +5208,6 @@ def logs(
     typer.echo(output, nl=False)
 
 
-def _terminate_process(proc: subprocess.Popen) -> None:
-    """Terminate *proc* and reap it; kill after a bounded timeout.
-
-    :param proc: The child process to stop.
-    """
-    proc.terminate()
-    try:
-        proc.wait(timeout=_STREAM_CLEANUP_TIMEOUT_S)
-    except subprocess.TimeoutExpired:
-        proc.kill()
-        proc.wait()
-
-
-def _stream_logs(argv: list[str], transform: Callable[[str], str]) -> int:
-    """Run *argv* and print its stdout lines through *transform*.
-
-    Streams line by line (flushing per line) so a follower feels live;
-    the child's stderr passes through to the terminal. After normal end
-    of output the child is reaped and its real exit code returned —
-    never terminated. On Ctrl-C or any other streaming error the child
-    is stopped and reaped, and the exception propagates (the caller
-    turns ``KeyboardInterrupt`` into exit code 130). A viewer that
-    closed its end of the pipe (``... | head``) stops the child and
-    ends quietly with exit code 0; a nonzero child exit is never
-    converted to zero.
-
-    Shortcoming: without a PTY, the child (``msb exec``) may decide not
-    to allocate one guest-side; tail output does not need one.
-
-    :param argv: Full argv to execute, including the msb binary.
-    :param transform: Applied to every line (without its newline).
-    :returns: The child's exit code (0 after a broken pipe).
-    :raises MsbCommandError: If the child cannot be started.
-    """
-    try:
-        proc = subprocess.Popen(
-            argv,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            text=True,
-            bufsize=1,
-            errors="replace",
-        )
-    except OSError as e:
-        raise MsbCommandError(f"Failed to execute {argv[0]}: {e}", returncode=-1) from e
-    assert proc.stdout is not None
-    try:
-        for line in proc.stdout:
-            sys.stdout.write(transform(line.rstrip("\n")) + "\n")
-            sys.stdout.flush()
-    except BrokenPipeError:
-        _terminate_process(proc)
-        return 0
-    except BaseException:
-        # KeyboardInterrupt and anything else: stop the child so no
-        # follower outlives the command, then let the caller react.
-        _terminate_process(proc)
-        raise
-    return proc.wait()
-
-
 class _LineTransformStream:
     """Write adapter that transforms complete lines of a byte stream.
 
