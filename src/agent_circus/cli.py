@@ -659,7 +659,8 @@ def doctor(
             f"unsupported --format {format_!r} (expected text or json)"
         )
     context = doctor_module.build_context(workspace, verbose=verbose)
-    report = doctor_module.DoctorReport(results=doctor_module.collect_results(context))
+    results = run_async(doctor_module.collect_results(context))
+    report = doctor_module.DoctorReport(results=results)
     if format_ == "json":
         print(json.dumps(report.to_json(), indent=2))
     else:

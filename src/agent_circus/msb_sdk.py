@@ -34,7 +34,11 @@ from typing import Any, Literal, Protocol, TypeVar
 
 import microsandbox
 from microsandbox_core._native import set_runtime_msb_path
-from microsandbox_core.errors import MicrosandboxError, SandboxNotFoundError
+from microsandbox_core.errors import (
+    ImageNotFoundError,
+    MicrosandboxError,
+    SandboxNotFoundError,
+)
 
 from .exceptions import ConfigurationError, MsbCommandError
 from .exec_ import COPY_CHUNK, read_input_chunk, remove_guest_symlink_command
@@ -986,6 +990,8 @@ class MsbGateway(Protocol):
 
     async def list_images(self) -> list[ImageEntry]: ...
 
+    async def image_exists(self, reference: str) -> bool: ...
+
 
 class MsbSdkGateway:
     """SDK-backed gateway; the production :class:`MsbGateway`.
@@ -1764,6 +1770,26 @@ class MsbSdkGateway:
             ]
         except MicrosandboxError as e:
             raise _map_error("image list", e) from e
+
+    async def image_exists(self, reference: str) -> bool:
+        """Return whether an image reference is in the local msb cache.
+
+        The ``msb image inspect`` probe analogue: doctor's composite
+        check asks exactly this question. A not-found answer is data
+        (the image is missing), not a failure; every other SDK error
+        raises, so the caller can report a failed probe.
+
+        :param reference: OCI image reference.
+        :returns: ``True`` when the image is in the cache.
+        :raises MsbCommandError: If the SDK call fails.
+        """
+        try:
+            await _sdk().Image.inspect(reference)
+        except ImageNotFoundError:
+            return False
+        except MicrosandboxError as e:
+            raise _map_error("image inspect", e) from e
+        return True
 
 
 def create_gateway(config_binary: str | None = None) -> MsbSdkGateway:

@@ -26,6 +26,7 @@ from agent_circus.drift import (
     worktree_mirror_mount_missing,
 )
 from agent_circus.msb import MsbInvoker
+from agent_circus.msb_sdk import MsbGateway
 from agent_circus.sandbox import (
     GuestDiskConfig,
     build_inspect_args,
@@ -378,6 +379,17 @@ def test_host_cas_rule_agrees_across_both_callers():
         def run(self, args, **kwargs):
             return SimpleNamespace(returncode=0, stdout=self.answer, stderr="")
 
+    class ProbeGateway:
+        """Fake gateway whose guest exec answers the host CA probe."""
+
+        def __init__(self, answer: str) -> None:
+            self.answer = answer
+
+        async def exec(self, name, command, **kwargs):
+            from agent_circus.msb_sdk import ExecOutcome
+
+            return ExecOutcome(exit_code=0, stdout=self.answer, stderr="")
+
     for answer, drifted in (("absent", True), ("present", False)):
         assert host_cas_drift(config, answer) is drifted
         probe = cast("MsbInvoker", ProbeInvoker(answer))
@@ -390,7 +402,14 @@ def test_host_cas_rule_agrees_across_both_callers():
 
         records = captured_cli_warnings(call)
         assert bool(records) is drifted
-        result = check_sandbox_host_cas(probe, config, "agents-x", running=True)
+        result = asyncio.run(
+            check_sandbox_host_cas(
+                cast("MsbGateway", ProbeGateway(answer)),
+                config,
+                "agents-x",
+                running=True,
+            )
+        )
         assert (result.status.value == "warn") is drifted
 
 

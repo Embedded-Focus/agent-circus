@@ -438,6 +438,10 @@ class FakeGateway:
         """Return the configured images."""
         return list(self.images)
 
+    async def image_exists(self, reference: str) -> bool:
+        """Return whether *reference* is among the configured images."""
+        return any(entry.reference == reference for entry in self.images)
+
 
 if TYPE_CHECKING:
     # Static check: the fake must satisfy the protocol, so a test that

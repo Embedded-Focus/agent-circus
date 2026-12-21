@@ -17,7 +17,11 @@ from typing import TYPE_CHECKING, Any
 
 import microsandbox
 import pytest
-from microsandbox_core.errors import MicrosandboxError, SandboxNotFoundError
+from microsandbox_core.errors import (
+    ImageNotFoundError,
+    MicrosandboxError,
+    SandboxNotFoundError,
+)
 
 from agent_circus import msb_sdk
 from agent_circus.exceptions import ConfigurationError, MsbCommandError
@@ -2279,6 +2283,36 @@ class TestVolumesAndImages:
             ImageEntry(reference="ghcr.io/example/base:1", size_bytes=299823103),
             ImageEntry(reference="alpine", size_bytes=None),
         ]
+
+    def test_image_exists_reports_cache_membership(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        sdk = make_fake_sdk()
+
+        async def inspect_static(reference: str) -> None:
+            if reference == "missing":
+                raise ImageNotFoundError("image not found")
+
+        sdk.Image.__dict__["inspect"] = inspect_static
+        gateway = make_gateway(monkeypatch, sdk)
+
+        assert run_async(gateway.image_exists("present")) is True
+        assert run_async(gateway.image_exists("missing")) is False
+
+    def test_image_exists_maps_other_sdk_errors(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        sdk = make_fake_sdk()
+
+        async def inspect_static(reference: str) -> None:
+            raise FakeError("io error")
+
+        sdk.Image.__dict__["inspect"] = inspect_static
+        gateway = make_gateway(monkeypatch, sdk)
+
+        with pytest.raises(MsbCommandError) as excinfo:
+            run_async(gateway.image_exists("broken"))
+        assert "image inspect" in str(excinfo.value)
 
 
 class TestBoot:

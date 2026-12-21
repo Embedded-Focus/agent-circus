@@ -11,8 +11,10 @@ module keeps three layers apart:
    results instead of exceptions.
 3. The orchestration (:class:`DoctorContext`, :func:`build_context`,
    :func:`collect_results`). It gathers the shared inputs (config, msb
-   binary, one ``msb list``, one ``msb inspect``) so every check works
-   from the same snapshot, and never runs a state-changing command.
+   binary, one sandbox list and one saved config through the SDK
+   gateway, and one ``msb inspect`` for the live-config shadow check)
+   so every check works from the same snapshot, and never runs a
+   state-changing command.
 
 Redaction contract: results carry names, paths, ports, and versions,
 but never environment variable values, key material, tokens, or file
@@ -23,6 +25,7 @@ exception becomes report text.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import os
 import platform as _platform
@@ -68,10 +71,8 @@ from .exceptions import (
 )
 from .exec_ import (
     S6_PID1_COMM,
-    build_exec_args,
-    build_host_cas_probe_args,
-    build_pid1_probe_args,
-    build_ssh_agent_probe_args,
+    host_cas_probe_command,
+    ssh_agent_probe_command,
 )
 from .gitworktree import (
     ensure_not_linked_worktree,
@@ -85,7 +86,6 @@ from .harness import (
     select_harnesses,
 )
 from .hostports import find_occupied_ports
-from .images import build_image_inspect_args
 from .msb import (
     KvmProblem,
     MsbCommandError,
@@ -97,6 +97,7 @@ from .msb import (
     remediation_hint,
     resolve_msb_binary_details,
 )
+from .msb_sdk import MsbGateway, MsbSdkGateway
 from .oci.state import BaseImageState, default_state_path, load_base_state
 from .projects import (
     CANONICAL_GUEST_PROJECT_ROOT,
@@ -108,12 +109,10 @@ from .projects import (
 )
 from .sandbox import (
     build_inspect_args,
-    build_list_args,
     parse_inspect_bind_mounts,
     parse_inspect_disk_config,
     parse_inspect_mask_mounts,
     parse_inspect_ports_ordered,
-    parse_sandbox_list_output,
     router_forward,
     sandbox_image,
 )
@@ -613,19 +612,50 @@ def check_msb_version(binary: Path) -> DoctorResult:
     )
 
 
+def check_msb_runtime(
+    sandboxes: list[SandboxInfo] | None, list_error: str | None
+) -> DoctorResult:
+    """Report whether the microsandbox runtime answers the SDK.
+
+    The reachability probe: one sandbox list through the gateway. The
+    SDK talks to the same runtime the ``msb`` binary starts, so a
+    failure here means no agent-circus command can reach a sandbox.
+
+    :param sandboxes: Gateway list entries, or ``None`` when the list
+        failed.
+    :param list_error: Sanitized list error, if any.
+    :returns: The ``msb.runtime`` result.
+    """
+    if list_error is not None or sandboxes is None:
+        return DoctorResult(
+            "msb.runtime",
+            DoctorStatus.FAIL,
+            "The microsandbox runtime did not answer the sandbox list.",
+            detail=list_error,
+            remedy="Check that the msb runtime works: agent-circus msb list",
+        )
+    return DoctorResult(
+        "msb.runtime",
+        DoctorStatus.PASS,
+        f"The microsandbox runtime answers ({len(sandboxes)} sandbox(es) known).",
+    )
+
+
 def check_msb_storage(
     sandboxes: list[SandboxInfo] | None,
     list_error: str | None,
 ) -> DoctorResult:
     """Report whether msb can read its sandbox storage.
 
-    A successful ``msb list`` proves that msb can read its selected
-    storage. A known ownership or permission error fails with the
-    matching remediation hint from :mod:`agent_circus.msb`.
+    A successful sandbox list through the gateway proves that the
+    runtime can read its selected storage. A known ownership or
+    permission error fails with the matching remediation hint from
+    :mod:`agent_circus.msb`; the gateway maps SDK errors to the same
+    hints (spike G12, proven by manual test M24).
 
-    :param sandboxes: Parsed ``msb list`` output, or ``None`` when the
-        list failed.
-    :param list_error: Sanitized error text when the list failed.
+    :param sandboxes: Gateway list entries, or ``None`` when the list
+        failed.
+    :param list_error: Sanitized list error, if any.
     :returns: The ``msb.storage`` result.
     """
     if sandboxes is None:
@@ -684,7 +714,9 @@ def check_image_base(
     )
 
 
-def check_image_composite(invoker: MsbInvoker, status: CompositeStatus) -> DoctorResult:
+async def check_image_composite(
+    gateway: MsbGateway | None, status: CompositeStatus
+) -> DoctorResult:
     """Report whether the current composite image is in the msb cache.
 
     When the tag is unknown, the warning names the reason: no stored
@@ -693,7 +725,8 @@ def check_image_composite(invoker: MsbInvoker, status: CompositeStatus) -> Docto
     failing), because doctor is read-only and ``agent-circus build``
     fixes the condition.
 
-    :param invoker: Invoker bound to the resolved msb binary.
+    :param gateway: The SDK gateway, or ``None`` when msb is
+        unavailable.
     :param status: The composite status of the workspace.
     :returns: The ``image.composite`` result.
     """
@@ -719,8 +752,9 @@ def check_image_composite(invoker: MsbInvoker, status: CompositeStatus) -> Docto
             summary,
             remedy="Run: agent-circus build",
         )
+    assert gateway is not None
     try:
-        probe = invoker.run(build_image_inspect_args(tag), check=False)
+        present = await gateway.image_exists(tag)
     except AgentCircusError as e:
         return DoctorResult(
             "image.composite",
@@ -728,7 +762,7 @@ def check_image_composite(invoker: MsbInvoker, status: CompositeStatus) -> Docto
             "Skipped: msb image inspect failed.",
             detail=safe_error_detail(e),
         )
-    if probe.returncode == 0:
+    if present:
         return DoctorResult(
             "image.composite",
             DoctorStatus.PASS,
@@ -763,15 +797,20 @@ class DoctorContext:
     :ivar binary_error_kind: Kind of the resolution failure (see
         :func:`msb_binary_error_kind`), or ``None`` when the
         resolution succeeded.
-    :ivar invoker: Invoker bound to *binary*, or ``None``.
-    :ivar sandboxes: All sandboxes from ``msb list``, or ``None`` when
-        the list failed or msb is unavailable.
-    :ivar list_error: Sanitized ``msb list`` error, if any.
+    :ivar gateway: SDK gateway pinned to *binary*, or ``None`` when the
+        binary resolution failed. Set by :func:`collect_results`.
+    :ivar sandboxes: All sandboxes from the gateway list, or ``None``
+        when the list failed or msb is unavailable.
+    :ivar list_error: Sanitized sandbox list error, if any.
     :ivar sandbox: This workspace's sandbox entry, or ``None``.
-    :ivar inspect_output: Raw ``msb inspect`` output of the workspace
-        sandbox, or ``None`` when the sandbox does not exist or the
-        inspect failed.
-    :ivar inspect_error: Sanitized ``msb inspect`` error, if any.
+    :ivar saved_config: The sandbox's saved config as an inspect-shaped
+        JSON document (from the gateway), or ``None`` when the sandbox
+        does not exist or the read failed.
+    :ivar active_config: Raw ``msb inspect`` output of the workspace
+        sandbox, or ``None``. Fetched only for a running sandbox with
+        configured shadow masks: the live ``active_config`` mounts have
+        no SDK view (gap G1), so that one read stays on the binary.
+    :ivar inspect_error: Sanitized saved-config or inspect error, if any.
     :ivar published_ports: The workspace sandbox's published port
         mappings as ``(host, host_port, guest_port, protocol)`` tuples,
         or ``None`` when unknown.
@@ -805,11 +844,12 @@ class DoctorContext:
     binary_source: str | None = None
     binary_error: str | None = None
     binary_error_kind: MsbBinaryErrorKind | None = None
-    invoker: MsbInvoker | None = None
+    gateway: MsbGateway | None = None
     sandboxes: list[SandboxInfo] | None = None
     list_error: str | None = None
     sandbox: SandboxInfo | None = None
-    inspect_output: str | None = None
+    saved_config: str | None = None
+    active_config: str | None = None
     inspect_error: str | None = None
     published_ports: tuple[tuple[str, int, int, str], ...] | None = None
     identity: ProjectIdentity | None = None
@@ -822,13 +862,14 @@ class DoctorContext:
 
 
 def build_context(workspace: Path, *, verbose: bool = False) -> DoctorContext:
-    """Gather the shared inputs for a doctor run (read-only).
+    """Gather the host-side inputs for a doctor run (read-only).
 
     Runs the same load/resolution steps as the other workspace
     commands, converts every expected failure into a context field,
-    and never raises for environmental problems. A failing step does
-    not stop the later ones: binary resolution still runs without a
-    config, and the msb list still runs without a workspace sandbox.
+    and never raises for environmental problems. Binary resolution
+    still runs without a config. The runtime reads (sandbox list,
+    saved config) happen in :func:`collect_results`, inside the
+    command's one event loop.
 
     :param workspace: Workspace directory.
     :param verbose: Whether safe diagnostic detail should be included.
@@ -847,6 +888,14 @@ def build_context(workspace: Path, *, verbose: bool = False) -> DoctorContext:
         except HarnessError as e:
             context.harness_error = safe_error_detail(e)
         context.stored_base = stored_base_for(context.config)
+        try:
+            context.identity = resolve_project_identity(
+                context.config, context.workspace
+            )
+        except AgentCircusError as e:
+            logger.debug(
+                "No project identity for workspace %s: %s", context.workspace, e
+            )
     context.base_state = load_base_state(default_state_path())
     if context.config is not None and context.harnesses is not None:
         context.composite = composite_status(context.config, context.harnesses)
@@ -861,60 +910,108 @@ def build_context(workspace: Path, *, verbose: bool = False) -> DoctorContext:
     else:
         context.binary = details.path
         context.binary_source = details.source
-    if context.binary is not None:
-        context.invoker = MsbInvoker(context.binary)
-        try:
-            result = context.invoker.run(build_list_args(running_only=False))
-            context.sandboxes = parse_sandbox_list_output(result.stdout)
-        except AgentCircusError as e:
-            context.list_error = safe_error_detail(e)
-    if context.sandboxes is not None:
-        try:
-            context.identity = resolve_project_identity(
-                context.config, context.workspace
-            )
-        except AgentCircusError as e:
-            logger.debug(
-                "No project identity for workspace %s: %s", context.workspace, e
-            )
-        else:
-            context.sandbox = next(
-                (
-                    s
-                    for s in context.sandboxes
-                    if s.name == context.identity.sandbox_name
-                ),
-                None,
-            )
-    if context.sandbox is not None and context.invoker is not None:
-        try:
-            result = context.invoker.run(build_inspect_args(context.sandbox.name))
-            context.inspect_output = result.stdout
-            context.published_ports = tuple(
-                parse_inspect_ports_ordered(context.inspect_output)
-            )
-        except AgentCircusError as e:
-            context.inspect_error = safe_error_detail(e)
-    if context.sandbox is not None and context.inspect_output is not None:
-        # Classify the sandbox with the shared ownership rule so doctor
-        # never treats a foreign or malformed VM as this workspace's
-        # project.
-        try:
-            binds = parse_inspect_bind_mounts(context.inspect_output)
-        except ConfigurationError as e:
-            context.project_invalid_reason = safe_error_detail(e)
-        else:
-            sources = project_root_mount_sources(binds)
-            if classify_project_sandbox(context.sandbox.name, binds) is None:
-                context.project_invalid_reason = (
-                    "the sandbox has no unique bind mount at "
-                    f"{CANONICAL_GUEST_PROJECT_ROOT}"
-                    if len(sources) != 1
-                    else "the sandbox name is not a valid agent-circus project name"
-                )
-            else:
-                context.recorded_workspace = Path(sources[0])
     return context
+
+
+async def _fetch_runtime_facts(context: DoctorContext) -> None:
+    """Read the sandbox list and the workspace sandbox's config.
+
+    The one place doctor talks to the runtime: the SDK gateway list
+    feeds the storage and runtime checks and the sandbox discovery,
+    the gateway saved config feeds the static drift checks, and one
+    binary inspect feeds the live ``active_config`` mounts of the
+    shadow check (gap G1: the SDK has no live-config view). A failing
+    step becomes a context field; the later steps that need it skip.
+
+    :param context: Context to fill; must have run through
+        :func:`build_context`.
+    """
+    if context.binary is None:
+        return
+    try:
+        context.gateway = MsbSdkGateway(context.binary)
+    except Exception as e:  # noqa: BLE001 - a broken runtime is a finding
+        context.list_error = safe_error_detail(e)
+        return
+    try:
+        context.sandboxes = await context.gateway.list_sandboxes()
+    except AgentCircusError as e:
+        context.list_error = safe_error_detail(e)
+        return
+    except Exception as e:  # noqa: BLE001 - a broken runtime is a finding
+        context.list_error = safe_error_detail(e)
+        return
+    if context.identity is None:
+        return
+    context.sandbox = next(
+        (s for s in context.sandboxes if s.name == context.identity.sandbox_name),
+        None,
+    )
+    if context.sandbox is None or context.gateway is None:
+        return
+    try:
+        context.saved_config = await context.gateway.saved_config(context.sandbox.name)
+        context.published_ports = tuple(
+            parse_inspect_ports_ordered(context.saved_config)
+        )
+    except AgentCircusError as e:
+        context.inspect_error = safe_error_detail(e)
+        return
+    except Exception as e:  # noqa: BLE001 - a broken runtime is a finding
+        context.inspect_error = safe_error_detail(e)
+        return
+    # Classify the sandbox with the shared ownership rule so doctor
+    # never treats a foreign or malformed VM as this workspace's
+    # project.
+    try:
+        binds = parse_inspect_bind_mounts(context.saved_config)
+    except ConfigurationError as e:
+        context.project_invalid_reason = safe_error_detail(e)
+        return
+    sources = project_root_mount_sources(binds)
+    if classify_project_sandbox(context.sandbox.name, binds) is None:
+        context.project_invalid_reason = (
+            f"the sandbox has no unique bind mount at {CANONICAL_GUEST_PROJECT_ROOT}"
+            if len(sources) != 1
+            else "the sandbox name is not a valid agent-circus project name"
+        )
+    else:
+        context.recorded_workspace = Path(sources[0])
+    assert context.config is not None
+    if not (
+        _sandbox_is_running(context.sandbox)
+        and context.config.shadow
+        and context.project_invalid_reason is None
+    ):
+        return
+    # The shadow check judges a running sandbox by its live mounts,
+    # which only the binary inspect document carries (G1). This is the
+    # doctor run's single binary inspect read.
+    try:
+        context.active_config = await _fetch_active_config(
+            context.binary, context.sandbox.name
+        )
+    except AgentCircusError as e:
+        context.inspect_error = safe_error_detail(e)
+    except Exception as e:  # noqa: BLE001 - a broken binary is a finding
+        context.inspect_error = safe_error_detail(e)
+
+
+async def _fetch_active_config(binary: Path, name: str) -> str:
+    """Read the sandbox's live config through one binary inspect.
+
+    The remaining direct ``msb inspect`` call in doctor: the shadow
+    check needs ``active_config`` for a running sandbox, which the SDK
+    does not expose (gap G1).
+
+    :param binary: Resolved msb binary.
+    :param name: Sandbox name to inspect.
+    :returns: Raw ``msb inspect --format json`` output.
+    :raises MsbCommandError: If the inspect fails.
+    """
+    invoker = MsbInvoker(binary)
+    result = await asyncio.to_thread(invoker.run, build_inspect_args(name))
+    return result.stdout
 
 
 #: The checks in their fixed, stable order. The order is part of the
@@ -931,6 +1028,7 @@ CHECK_ORDER: tuple[str, ...] = (
     "workspace.skill_links",
     "msb.binary",
     "msb.version",
+    "msb.runtime",
     "msb.storage",
     "image.base",
     "image.composite",
@@ -953,16 +1051,20 @@ CHECK_ORDER: tuple[str, ...] = (
 )
 
 
-def collect_results(context: DoctorContext) -> tuple[DoctorResult, ...]:
+async def collect_results(context: DoctorContext) -> tuple[DoctorResult, ...]:
     """Run all checks in fixed order and collect their results.
 
-    Every check is independent: an expected environmental failure
-    becomes one result and later checks still run. Checks whose
-    prerequisite failed return ``SKIP`` results instead.
+    The runtime reads (sandbox list, saved config, the one live-config
+    inspect) run first, inside the command's one event loop. Every
+    check is independent: an expected environmental failure becomes
+    one result and later checks still run. Checks whose prerequisite
+    failed return ``SKIP`` results instead.
 
-    :param context: Shared inputs for this run.
+    :param context: Shared inputs for this run (from
+        :func:`build_context`).
     :returns: All results in :data:`CHECK_ORDER` order.
     """
+    await _fetch_runtime_facts(context)
     results = [
         check_host_platform(),
         check_host_git(),
@@ -1026,6 +1128,7 @@ def collect_results(context: DoctorContext) -> tuple[DoctorResult, ...]:
         results.extend(
             (
                 skip_result("msb.version", "Skipped: no msb binary was found."),
+                skip_result("msb.runtime", "Skipped: no msb binary was found."),
                 skip_result("msb.storage", "Skipped: no msb binary was found."),
                 skip_result("image.composite", "Skipped: no msb binary was found."),
             )
@@ -1034,6 +1137,7 @@ def collect_results(context: DoctorContext) -> tuple[DoctorResult, ...]:
         results.extend(
             (
                 check_msb_version(context.binary),
+                check_msb_runtime(context.sandboxes, context.list_error),
                 check_msb_storage(context.sandboxes, context.list_error),
             )
         )
@@ -1061,8 +1165,17 @@ def collect_results(context: DoctorContext) -> tuple[DoctorResult, ...]:
                 )
             )
         else:
-            assert context.composite is not None and context.invoker is not None
-            results.append(check_image_composite(context.invoker, context.composite))
+            if context.gateway is None:
+                results.append(
+                    skip_result(
+                        "image.composite", "Skipped: the runtime is unavailable."
+                    )
+                )
+            else:
+                assert context.composite is not None
+                results.append(
+                    await check_image_composite(context.gateway, context.composite)
+                )
     if context.config is None:
         # resolve_proxy_port does not need the config, but an invalid
         # proxy port is a configuration problem, and the config is
@@ -1085,11 +1198,11 @@ def collect_results(context: DoctorContext) -> tuple[DoctorResult, ...]:
         else:
             needed = bool(exposed_routes(context.config.daemons))
             results.append(check_ports_proxy(proxy_port, needed=needed))
-    results.extend(_collect_sandbox_results(context))
+    results.extend(await _collect_sandbox_results(context))
     return _order_results(results)
 
 
-def _collect_sandbox_results(context: DoctorContext) -> list[DoctorResult]:
+async def _collect_sandbox_results(context: DoctorContext) -> list[DoctorResult]:
     """Run the sandbox group for one doctor run.
 
     The group needs a valid configuration (for the sandbox name and the
@@ -1097,7 +1210,7 @@ def _collect_sandbox_results(context: DoctorContext) -> list[DoctorResult]:
     With an absent sandbox only ``sandbox.exists`` reports; everything
     else skips. Runtime probes run only in a running sandbox. Static
     drift (ports, disks, mounts) is checked from the already-fetched
-    inspect output whenever it is readable.
+    saved config whenever it is readable.
 
     :param context: Shared inputs for this run.
     :returns: The sandbox group results in execution order.
@@ -1110,6 +1223,11 @@ def _collect_sandbox_results(context: DoctorContext) -> list[DoctorResult]:
         )
         return [skip_result(check_id, reason) for check_id in _SANDBOX_CHECK_IDS]
     assert context.config is not None
+    if context.gateway is None:
+        return [
+            skip_result(check_id, "Skipped: the runtime is unavailable.")
+            for check_id in _SANDBOX_CHECK_IDS
+        ]
     if context.identity is None:
         return [
             skip_result(check_id, "Skipped: the project name is invalid.")
@@ -1125,7 +1243,7 @@ def _collect_sandbox_results(context: DoctorContext) -> list[DoctorResult]:
                 for check_id in _SANDBOX_CHECK_IDS[1:]
             ),
         ]
-    assert sandbox is not None and context.invoker is not None
+    assert sandbox is not None and context.gateway is not None
     if context.project_invalid_reason is not None:
         # Fail closed: the sandbox carries the project's name but is not
         # a valid agent-circus project, so none of its settings are
@@ -1172,40 +1290,62 @@ def _collect_sandbox_results(context: DoctorContext) -> list[DoctorResult]:
             ),
         ]
     running = _sandbox_is_running(sandbox)
-    invoker = context.invoker
+    gateway = context.gateway
+    assert gateway is not None
+    # The shadow check judges a running sandbox by its live mounts
+    # (the one binary inspect read) and a stopped one by its saved
+    # config; see :func:`_mask_document`.
+    mask_doc, _mask_active = _mask_document(context, running)
     return [
         check_sandbox_exists(name, sandbox, discoverable=True),
         check_sandbox_state(name, sandbox),
         check_sandbox_image(name, sandbox, context.image_tag),
         check_sandbox_ports(context.config, context.published_ports),
-        check_sandbox_disks(context.config, name, context.inspect_output),
+        check_sandbox_disks(context.config, name, context.saved_config),
         check_sandbox_mounts(
             context.config,
             context.workspace,
-            context.inspect_output,
+            context.saved_config,
             context.harnesses,
         ),
         check_sandbox_shadow(
             context.config,
             context.workspace,
-            context.inspect_output,
+            mask_doc,
             context.harnesses,
             running=running,
         ),
-        check_sandbox_host_cas(invoker, context.config, name, running=running),
-        check_sandbox_exec(invoker, name, running=running),
-        check_sandbox_init(invoker, context.config, name, running=running),
-        check_sandbox_docker(invoker, context.config, name, running=running),
-        check_sandbox_ssh_agent(invoker, context.config, name, running=running),
-        check_sandbox_daemons(invoker, context.config, name, running=running),
-        check_sandbox_router(
-            invoker,
+        await check_sandbox_host_cas(gateway, context.config, name, running=running),
+        await check_sandbox_exec(gateway, name, running=running),
+        await check_sandbox_init(gateway, context.config, name, running=running),
+        await check_sandbox_docker(gateway, context.config, name, running=running),
+        await check_sandbox_ssh_agent(gateway, context.config, name, running=running),
+        await check_sandbox_daemons(gateway, context.config, name, running=running),
+        await check_sandbox_router(
+            gateway,
             context.config,
             name,
             running=running,
             published_ports=context.published_ports,
         ),
     ]
+
+
+def _mask_document(context: DoctorContext, running: bool) -> tuple[str | None, bool]:
+    """Return the inspect document the shadow check reads, and its state.
+
+    A running sandbox is judged by its live ``active_config`` mounts,
+    which only the binary inspect document carries (gap G1); a stopped
+    one by its saved config from the gateway. ``None`` means the
+    document was not fetched or the read failed.
+
+    :param context: Shared inputs for this run.
+    :param running: Whether the workspace sandbox is running.
+    :returns: The document and whether it carries the live mounts.
+    """
+    if running and context.active_config is not None:
+        return context.active_config, True
+    return context.saved_config, False
 
 
 def _order_results(results: list[DoctorResult]) -> tuple[DoctorResult, ...]:
@@ -1968,15 +2108,15 @@ def check_sandbox_shadow(
     )
 
 
-def check_sandbox_host_cas(
-    invoker: MsbInvoker, config: AgentCircusConfig, name: str, *, running: bool
+async def check_sandbox_host_cas(
+    gateway: MsbGateway, config: AgentCircusConfig, name: str, *, running: bool
 ) -> DoctorResult:
     """Compare ``trust_host_cas`` with the guest CA bundle probe.
 
     Reuses the fixed host CA probe. Drift warns, because msb applies
     the flag at sandbox creation only.
 
-    :param invoker: Invoker bound to the resolved msb binary.
+    :param gateway: The SDK gateway.
     :param config: Resolved agent-circus configuration.
     :param name: Sandbox name.
     :param running: Whether the sandbox is running (the probe needs exec).
@@ -1985,7 +2125,9 @@ def check_sandbox_host_cas(
     if not running:
         return skip_result("sandbox.host_cas", "Skipped: the sandbox is not running.")
     try:
-        result = invoker.run(build_host_cas_probe_args(name), check=False)
+        outcome = await gateway.exec(
+            name, host_cas_probe_command(), check=False, timeout=_EXEC_PROBE_TIMEOUT_S
+        )
     except MsbCommandError as e:
         return DoctorResult(
             "sandbox.host_cas",
@@ -1993,7 +2135,7 @@ def check_sandbox_host_cas(
             "Skipped: the host CA probe failed.",
             detail=safe_error_detail(e),
         )
-    answer = (result.stdout or "").strip()
+    answer = outcome.stdout.strip()
     if answer not in ("present", "absent"):
         return DoctorResult(
             "sandbox.host_cas",
@@ -2016,8 +2158,8 @@ def check_sandbox_host_cas(
     )
 
 
-def check_sandbox_exec(
-    invoker: MsbInvoker, name: str, *, running: bool
+async def check_sandbox_exec(
+    gateway: MsbGateway, name: str, *, running: bool
 ) -> DoctorResult:
     """Prove the control path by running a fixed no-op command.
 
@@ -2025,7 +2167,7 @@ def check_sandbox_exec(
     only probe that proves commands can run at all; everything else
     could fail for transport reasons.
 
-    :param invoker: Invoker bound to the resolved msb binary.
+    :param gateway: The SDK gateway.
     :param name: Sandbox name.
     :param running: Whether the sandbox is running.
     :returns: The ``sandbox.exec`` result.
@@ -2033,10 +2175,8 @@ def check_sandbox_exec(
     if not running:
         return skip_result("sandbox.exec", "Skipped: the sandbox is not running.")
     try:
-        result = invoker.run(
-            build_exec_args(name, ["true"], tty=None),
-            check=False,
-            timeout=_EXEC_PROBE_TIMEOUT_S,
+        outcome = await gateway.exec(
+            name, ["true"], check=False, timeout=_EXEC_PROBE_TIMEOUT_S
         )
     except MsbCommandError as e:
         return DoctorResult(
@@ -2047,7 +2187,7 @@ def check_sandbox_exec(
             remedy="Check 'agent-circus ps', or re-create the sandbox: "
             "agent-circus rm -f && agent-circus up",
         )
-    if result.returncode == 0:
+    if outcome.exit_code == 0:
         return DoctorResult(
             "sandbox.exec",
             DoctorStatus.PASS,
@@ -2057,21 +2197,21 @@ def check_sandbox_exec(
         "sandbox.exec",
         DoctorStatus.FAIL,
         "Could not run a command in the sandbox.",
-        detail=f"The probe exited with code {result.returncode}.",
+        detail=f"The probe exited with code {outcome.exit_code}.",
         remedy="Check 'agent-circus ps', or re-create the sandbox: "
         "agent-circus rm -f && agent-circus up",
     )
 
 
-def check_sandbox_init(
-    invoker: MsbInvoker, config: AgentCircusConfig, name: str, *, running: bool
+async def check_sandbox_init(
+    gateway: MsbGateway, config: AgentCircusConfig, name: str, *, running: bool
 ) -> DoctorResult:
     """Probe the guest's PID 1 service supervisor.
 
     Reuses the fixed PID 1 probe. Daemons and the router need s6-overlay
     as PID 1; doctor never repairs the init or any service.
 
-    :param invoker: Invoker bound to the resolved msb binary.
+    :param gateway: The SDK gateway.
     :param config: Resolved agent-circus configuration.
     :param name: Sandbox name.
     :param running: Whether the sandbox is running.
@@ -2086,7 +2226,12 @@ def check_sandbox_init(
             'The sandbox runs without a service supervisor (init = "none").',
         )
     try:
-        result = invoker.run(build_pid1_probe_args(name), check=False)
+        outcome = await gateway.exec(
+            name,
+            ["cat", "/proc/1/comm"],
+            check=False,
+            timeout=_EXEC_PROBE_TIMEOUT_S,
+        )
     except MsbCommandError as e:
         return DoctorResult(
             "sandbox.init",
@@ -2095,7 +2240,7 @@ def check_sandbox_init(
             detail=safe_error_detail(e),
             remedy="Re-create the sandbox: agent-circus rm -f && agent-circus up",
         )
-    if (result.stdout or "").strip() == S6_PID1_COMM:
+    if outcome.stdout.strip() == S6_PID1_COMM:
         return DoctorResult(
             "sandbox.init", DoctorStatus.PASS, "s6-overlay is PID 1 in the sandbox."
         )
@@ -2108,8 +2253,8 @@ def check_sandbox_init(
     )
 
 
-def check_sandbox_docker(
-    invoker: MsbInvoker, config: AgentCircusConfig, name: str, *, running: bool
+async def check_sandbox_docker(
+    gateway: MsbGateway, config: AgentCircusConfig, name: str, *, running: bool
 ) -> DoctorResult:
     """Probe dockerd readiness inside the guest (single attempt).
 
@@ -2117,7 +2262,7 @@ def check_sandbox_docker(
     services then never start dockerd. Doctor does not run any host
     Docker command.
 
-    :param invoker: Invoker bound to the resolved msb binary.
+    :param gateway: The SDK gateway.
     :param config: Resolved agent-circus configuration.
     :param name: Sandbox name.
     :param running: Whether the sandbox is running.
@@ -2132,8 +2277,9 @@ def check_sandbox_docker(
             "Docker is not enabled for this sandbox.",
         )
     try:
-        result = invoker.run(
-            build_exec_args(name, ["docker", "info"], tty=None),
+        outcome = await gateway.exec(
+            name,
+            ["docker", "info"],
             check=False,
             timeout=_DOCKERD_PROBE_TIMEOUT_S,
         )
@@ -2146,7 +2292,7 @@ def check_sandbox_docker(
             remedy=f"Check the dockerd log in the guest: msb exec {name} -- "
             "cat /tmp/dockerd.log",
         )
-    if result.returncode == 0:
+    if outcome.exit_code == 0:
         return DoctorResult(
             "sandbox.docker", DoctorStatus.PASS, "dockerd answers in the sandbox."
         )
@@ -2159,8 +2305,8 @@ def check_sandbox_docker(
     )
 
 
-def check_sandbox_ssh_agent(
-    invoker: MsbInvoker, config: AgentCircusConfig, name: str, *, running: bool
+async def check_sandbox_ssh_agent(
+    gateway: MsbGateway, config: AgentCircusConfig, name: str, *, running: bool
 ) -> DoctorResult:
     """Probe the forwarded SSH agent inside the guest.
 
@@ -2168,7 +2314,7 @@ def check_sandbox_ssh_agent(
     the start path uses. Never prints key data: the report only carries
     the exit-code classification.
 
-    :param invoker: Invoker bound to the resolved msb binary.
+    :param gateway: The SDK gateway.
     :param config: Resolved agent-circus configuration.
     :param name: Sandbox name.
     :param running: Whether the sandbox is running.
@@ -2183,7 +2329,12 @@ def check_sandbox_ssh_agent(
     if not running:
         return skip_result("sandbox.ssh_agent", "Skipped: the sandbox is not running.")
     try:
-        result = invoker.run(build_ssh_agent_probe_args(name), check=False)
+        outcome = await gateway.exec(
+            name,
+            ssh_agent_probe_command(),
+            check=False,
+            timeout=_EXEC_PROBE_TIMEOUT_S,
+        )
     except MsbCommandError as e:
         return DoctorResult(
             "sandbox.ssh_agent",
@@ -2192,20 +2343,20 @@ def check_sandbox_ssh_agent(
             detail=safe_error_detail(e),
             remedy="Re-create the sandbox: agent-circus rm -f && agent-circus up",
         )
-    if result.returncode == 0:
+    if outcome.exit_code == 0:
         return DoctorResult(
             "sandbox.ssh_agent",
             DoctorStatus.PASS,
             "The forwarded SSH agent is reachable.",
         )
-    if result.returncode == 1:
+    if outcome.exit_code == 1:
         return DoctorResult(
             "sandbox.ssh_agent",
             DoctorStatus.PASS,
             "The forwarded SSH agent is reachable.",
             detail="The agent has no keys; add one on the host with: ssh-add",
         )
-    if result.returncode == 2:
+    if outcome.exit_code == 2:
         return DoctorResult(
             "sandbox.ssh_agent",
             DoctorStatus.FAIL,
@@ -2218,31 +2369,30 @@ def check_sandbox_ssh_agent(
     return DoctorResult(
         "sandbox.ssh_agent",
         DoctorStatus.FAIL,
-        f"The SSH agent probe exited with code {result.returncode}.",
+        f"The SSH agent probe exited with code {outcome.exit_code}.",
         remedy="If the image predates openssh-client, rebuild the image "
         "with: agent-circus build",
     )
 
 
-def _daemon_port_open_args(name: str, port: int) -> list[str]:
-    """Build the argv for a single guest TCP port probe.
+def _daemon_port_open_command(port: int) -> list[str]:
+    """Build the command of a single guest TCP port probe.
 
     The probe uses ``socat`` with a one-second connect timeout, like
     the daemon port wait script. It never runs daemon code.
 
-    :param name: Sandbox name.
     :param port: Guest TCP port to probe on 127.0.0.1.
-    :returns: Argv list for :class:`agent_circus.msb.MsbInvoker`.
+    :returns: Command list for :meth:`MsbGateway.exec`.
     """
     script = (
         f"socat -u OPEN:/dev/null TCP:127.0.0.1:{port},connect-timeout=1 "
         ">/dev/null 2>&1"
     )
-    return build_exec_args(name, ["sh", "-c", script], tty=None)
+    return ["sh", "-c", script]
 
 
-def check_sandbox_daemons(
-    invoker: MsbInvoker, config: AgentCircusConfig, name: str, *, running: bool
+async def check_sandbox_daemons(
+    gateway: MsbGateway, config: AgentCircusConfig, name: str, *, running: bool
 ) -> DoctorResult:
     """Report the s6 state of every configured daemon.
 
@@ -2250,7 +2400,7 @@ def check_sandbox_daemons(
     warns, a daemon in the crash-limit state fails, and a running daemon
     with a declared closed port warns. Doctor does not repair daemons.
 
-    :param invoker: Invoker bound to the resolved msb binary.
+    :param gateway: The SDK gateway.
     :param config: Resolved agent-circus configuration.
     :param name: Sandbox name.
     :param running: Whether the sandbox is running.
@@ -2263,8 +2413,9 @@ def check_sandbox_daemons(
     if not running:
         return skip_result("sandbox.daemons", "Skipped: the sandbox is not running.")
     try:
-        result = invoker.run(
-            build_exec_args(name, ["sh", "-c", build_status_script()], tty=None),
+        outcome = await gateway.exec(
+            name,
+            ["sh", "-c", build_status_script()],
             check=False,
             timeout=_EXEC_PROBE_TIMEOUT_S,
         )
@@ -2275,14 +2426,14 @@ def check_sandbox_daemons(
             "Skipped: the daemon status could not be read.",
             detail=safe_error_detail(e),
         )
-    if result.returncode != 0:
+    if outcome.exit_code != 0:
         return DoctorResult(
             "sandbox.daemons",
             DoctorStatus.SKIP,
             "Skipped: the daemon status could not be read.",
-            detail=f"The status script exited with code {result.returncode}.",
+            detail=f"The status script exited with code {outcome.exit_code}.",
         )
-    statuses = parse_status_output(result.stdout or "")
+    statuses = parse_status_output(outcome.stdout or "")
     lines: list[str] = []
     severity = 0
     remedy: str | None = None
@@ -2311,12 +2462,13 @@ def check_sandbox_daemons(
             continue
         if daemon.port is not None:
             try:
-                probe = invoker.run(
-                    _daemon_port_open_args(name, daemon.port),
+                probe = await gateway.exec(
+                    name,
+                    _daemon_port_open_command(daemon.port),
                     check=False,
                     timeout=_EXEC_PROBE_TIMEOUT_S,
                 )
-                open_ = probe.returncode == 0
+                open_ = probe.exit_code == 0
             except MsbCommandError:
                 open_ = False
             if open_:
@@ -2354,8 +2506,8 @@ def check_sandbox_daemons(
     )
 
 
-def check_sandbox_router(
-    invoker: MsbInvoker,
+async def check_sandbox_router(
+    gateway: MsbGateway,
     config: AgentCircusConfig,
     name: str,
     *,
@@ -2368,11 +2520,11 @@ def check_sandbox_router(
     created without the router port, or without a running router,
     fails, because exposed daemon URLs cannot work.
 
-    :param invoker: Invoker bound to the resolved msb binary.
+    :param gateway: The SDK gateway.
     :param config: Resolved agent-circus configuration.
     :param name: Sandbox name.
     :param running: Whether the sandbox is running.
-    :param published_ports: Ports parsed from ``msb inspect``, or
+    :param published_ports: Ports parsed from the saved config, or
         ``None`` when unknown.
     :returns: The ``sandbox.router`` result.
     """
@@ -2392,8 +2544,9 @@ def check_sandbox_router(
             remedy="Re-create it: agent-circus rm -f && agent-circus up",
         )
     try:
-        result = invoker.run(
-            build_exec_args(name, ["sh", "-c", _ROUTER_SERVICE_PROBE_SCRIPT], tty=None),
+        outcome = await gateway.exec(
+            name,
+            ["sh", "-c", _ROUTER_SERVICE_PROBE_SCRIPT],
             check=False,
             timeout=_EXEC_PROBE_TIMEOUT_S,
         )
@@ -2405,7 +2558,7 @@ def check_sandbox_router(
             detail=safe_error_detail(e),
             remedy="Run: agent-circus up",
         )
-    if (result.stdout or "").strip() == "up":
+    if (outcome.stdout or "").strip() == "up":
         return DoctorResult(
             "sandbox.router", DoctorStatus.PASS, "The router is running."
         )
