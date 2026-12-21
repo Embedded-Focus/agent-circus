@@ -381,7 +381,7 @@ def test_harness_definitions_passes_and_lists_sources(tmp_path):
     assert result.status is PASS
     assert result.summary == (
         "Harnesses: claude-code (built-in), codex (built-in), "
-        "opencode (built-in), pi (built-in)."
+        "mistral-vibe (built-in), opencode (built-in), pi (built-in)."
     )
 
 
@@ -907,7 +907,7 @@ def test_collect_results_order_is_stable(isolated_doctor):
 
 
 def _selection(tmp_path):
-    """Selection of the four built-in harnesses for *tmp_path*."""
+    """Selection of the five built-in harnesses for *tmp_path*."""
     return builtin_selection(tmp_path)
 
 

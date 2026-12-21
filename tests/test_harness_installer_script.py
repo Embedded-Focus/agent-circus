@@ -25,7 +25,9 @@ def builtins(tmp_path: Path):
     return builtin_selection(tmp_path)
 
 
-@pytest.mark.parametrize("name", ["claude-code", "codex", "opencode", "pi"])
+@pytest.mark.parametrize(
+    "name", ["claude-code", "codex", "mistral-vibe", "opencode", "pi"]
+)
 def test_install_script_passes_sh_syntax_check(builtins, name: str) -> None:
     selected = builtins.get(name)
     assert selected is not None

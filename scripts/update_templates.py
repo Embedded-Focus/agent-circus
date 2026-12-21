@@ -5,17 +5,23 @@ Covers ``images/base/Dockerfile`` (the published base image) and the
 ``src/agent_circus/harnesses/``. Looks up the latest release for each
 pinned component and rewrites the corresponding version string. Most
 components are backed by GitHub releases; npm-packaged components are
-resolved from the npm registry; container image pins are resolved
+resolved from the npm registry; PyPI-packaged components are resolved
+from the PyPI JSON API; container image pins are resolved
 through the registry API, so a new tag is always accompanied by its
 fresh multi-arch manifest-list digest.
 
 For a harness, ``--apply`` updates the value in ``harness.toml``
 ``[versions]`` (a line edit that keeps comments and order), the matching
-``package.json`` ``dependencies`` entry, and then regenerates
-``package-lock.json`` with
+``package.json`` ``dependencies`` entry (npm) or ``pyproject.toml``
+``dependencies`` entry (PyPI), and then regenerates the lockfile with
 ``npm install --package-lock-only --ignore-scripts --no-audit --no-fund``
-in the definition folder. That command runs no package code. Without
-``npm`` on ``PATH``, ``--apply`` stops before any harness change.
+in the definition folder (npm) or ``uv lock`` (PyPI). Those commands run
+no package code. Without ``npm`` or ``uv`` on ``PATH``, ``--apply`` stops
+before any harness change. The updater applies one harness folder at a
+time; a failed version edit or lockfile refresh restores that folder's
+files and stops, so a retry applies the change again and the folders
+after the failure are untouched. The restore also covers file I/O
+errors such as a missing manifest.
 
 A maintainer script, not part of the wheel: it edits the sources in a
 repository checkout, so users never need it. Run it from the repository
@@ -65,6 +71,10 @@ NPM_MISSING_MESSAGE = (
     "npm is not on PATH. Run this script in an agent-circus sandbox, which has npm."
 )
 
+UV_MISSING_MESSAGE = (
+    "uv is not on PATH. Run this script in an agent-circus sandbox, which has uv."
+)
+
 
 @dataclass(frozen=True)
 class VersionPin:
@@ -107,22 +117,26 @@ class VersionPin:
 
 @dataclass(frozen=True)
 class HarnessPin:
-    """One pinned version of a built-in harness and its npm package.
+    """One pinned version of a built-in harness and its package.
 
     :param harness: Harness name; also the name of the definition folder
         below :data:`BUILTIN_HARNESS_DIR`.
     :param version_key: Key in the ``[versions]`` table of the harness
         ``harness.toml``.
-    :param package: npm package name of the version key in the
-        ``package.json`` ``dependencies``.
-    :param definition_dir: Folder that holds ``harness.toml``,
-        ``package.json``, and ``package-lock.json``.
+    :param package: Package name of the version key, in the harness
+        ``package.json`` ``dependencies`` (npm) or ``pyproject.toml``
+        ``dependencies`` (PyPI).
+    :param definition_dir: Folder that holds ``harness.toml``, the
+        manifest files, and the lockfile.
+    :param registry: Where the package is resolved: ``"npm"`` or
+        ``"pypi"``.
     """
 
     harness: str
     version_key: str
     package: str
     definition_dir: Path
+    registry: Literal["npm", "pypi"] = "npm"
 
     @property
     def name(self) -> str:
@@ -218,9 +232,10 @@ BASE_IMAGE_PINS: list[VersionPin] = [
 ]
 
 # One pin per [versions] key of each built-in harness. The package names
-# mirror the dependencies in the harness package.json files; a test keeps
-# the two from drifting apart. Harnesses install from npm, so every pin
-# resolves through the npm registry.
+# mirror the dependencies in the harness manifests (npm package.json or
+# PyPI pyproject.toml); a test keeps the two from drifting apart. npm
+# pins resolve through the npm registry, PyPI pins through the PyPI JSON
+# API.
 HARNESS_PINS: list[HarnessPin] = [
     HarnessPin(
         harness="claude-code",
@@ -245,6 +260,13 @@ HARNESS_PINS: list[HarnessPin] = [
         version_key="codex-acp",
         package="@agentclientprotocol/codex-acp",
         definition_dir=BUILTIN_HARNESS_DIR / "codex",
+    ),
+    HarnessPin(
+        harness="mistral-vibe",
+        version_key="mistral-vibe",
+        package="mistral-vibe",
+        registry="pypi",
+        definition_dir=BUILTIN_HARNESS_DIR / "mistral-vibe",
     ),
     HarnessPin(
         harness="opencode",
@@ -276,6 +298,12 @@ NPM_LOCKFILE_ARGS = (
     "--no-audit",
     "--no-fund",
 )
+
+#: Argv that regenerates a harness ``uv.lock``. Like the npm form, this
+#: resolves and writes the lockfile without running package code. The
+#: resolution needs a Python interpreter for the marker evaluation; the
+#: base image and any uv-equipped host have one.
+UV_LOCKFILE_ARGS = ("uv", "lock")
 
 
 def normalize_tag(tag_name: str, strip_prefix: str) -> str:
@@ -399,11 +427,32 @@ def _set_package_json_dependency(text: str, package: str, new_version: str) -> s
     return pattern.sub(lambda m: f"{m.group(1)}{new_version}{m.group(2)}", text)
 
 
+def _set_pyproject_dependency(text: str, package: str, new_version: str) -> str:
+    """Replace one pinned dependency version, keeping the TOML formatting.
+
+    Only the version substring inside the quotes is replaced, so the
+    existing indentation, key order, and comments survive. The dependency
+    must be pinned as ``"<package>==<version>"``.
+
+    :param text: Full text of the ``pyproject.toml`` file.
+    :param package: PyPI package whose version is replaced.
+    :param new_version: Replacement version string.
+    :returns: Updated file content.
+    :raises ValueError: If the file has no such pinned dependency.
+    """
+    pattern = re.compile(rf'("{re.escape(package)}==)[^"]*(")')
+    if pattern.search(text) is None:
+        raise ValueError(f"Could not locate dependency {package!r} in pyproject.toml")
+    return pattern.sub(lambda m: f"{m.group(1)}{new_version}{m.group(2)}", text)
+
+
 def apply_harness_version(pin: HarnessPin, new_version: str) -> list[Path]:
-    """Write a new harness version to ``harness.toml`` and ``package.json``.
+    """Write a new harness version to ``harness.toml`` and its manifest.
 
     The lockfile is not touched here; :func:`refresh_harness_lockfile`
-    regenerates it after all file edits.
+    regenerates it after all file edits. The manifest is
+    ``package.json`` for an npm harness and ``pyproject.toml`` for a
+    PyPI harness.
 
     :param pin: Harness pin to update.
     :param new_version: Replacement version string.
@@ -417,6 +466,15 @@ def apply_harness_version(pin: HarnessPin, new_version: str) -> list[Path]:
         ),
         encoding="utf-8",
     )
+    if pin.registry == "pypi":
+        manifest_path = pin.definition_dir / "pyproject.toml"
+        manifest_path.write_text(
+            _set_pyproject_dependency(
+                manifest_path.read_text(encoding="utf-8"), pin.package, new_version
+            ),
+            encoding="utf-8",
+        )
+        return [toml_path, manifest_path]
     json_path = pin.definition_dir / "package.json"
     json_path.write_text(
         _set_package_json_dependency(
@@ -427,22 +485,104 @@ def apply_harness_version(pin: HarnessPin, new_version: str) -> list[Path]:
     return [toml_path, json_path]
 
 
-def refresh_harness_lockfile(definition_dir: Path) -> None:
-    """Regenerate a harness ``package-lock.json`` with npm.
+#: Files of a harness definition folder that ``--apply`` touches, per
+#: registry: the version file, the manifest, and the lockfile. The
+#: updater snapshots and restores them, so a failed edit or refresh
+#: leaves the folder as it was.
+HARNESS_FOLDER_FILES: dict[str, tuple[str, ...]] = {
+    "npm": ("harness.toml", "package.json", "package-lock.json"),
+    "pypi": ("harness.toml", "pyproject.toml", "uv.lock"),
+}
 
-    Runs :data:`NPM_LOCKFILE_ARGS` in *definition_dir*. The command runs
-    no package code (lockfile-only, scripts ignored).
+
+def refresh_harness_lockfile(definition_dir: Path, registry: str = "npm") -> None:
+    """Regenerate a harness lockfile with npm or uv.
+
+    Runs :data:`NPM_LOCKFILE_ARGS` (npm) or :data:`UV_LOCKFILE_ARGS`
+    (PyPI) in *definition_dir*. Both commands run no package code
+    (lockfile-only; scripts and builds ignored).
 
     :param definition_dir: Harness definition folder with an updated
-        ``package.json``.
-    :raises ValueError: If npm exits non-zero.
+        manifest.
+    :param registry: ``"npm"`` (default) or ``"pypi"``.
+    :raises ValueError: If the command exits non-zero.
     """
-    result = subprocess.run(NPM_LOCKFILE_ARGS, cwd=definition_dir, check=False)
+    argv = NPM_LOCKFILE_ARGS if registry != "pypi" else UV_LOCKFILE_ARGS
+    result = subprocess.run(argv, cwd=definition_dir, check=False)
     if result.returncode != 0:
+        tool = "npm" if registry != "pypi" else "uv"
         raise ValueError(
-            f"npm lockfile update failed in {definition_dir} "
+            f"{tool} lockfile update failed in {definition_dir} "
             f"(exit code {result.returncode})"
         )
+
+
+def snapshot_harness_folder(folder: Path, registry: str) -> dict[Path, bytes | None]:
+    """Capture the contents of a definition folder's editable files.
+
+    Call this before the first edit of *folder*. A missing file counts
+    as ``None``, so a restore can remove a lockfile that npm or uv
+    created during a failed run. The capture is byte-level, so a
+    restore brings back the original line endings and encoding
+    untouched.
+
+    :param folder: Definition folder.
+    :param registry: ``"npm"`` or ``"pypi"``.
+    :returns: File path -> content, or ``None`` for a missing file.
+    """
+    snapshot: dict[Path, bytes | None] = {}
+    for name in HARNESS_FOLDER_FILES[registry]:
+        path = folder / name
+        snapshot[path] = path.read_bytes() if path.is_file() else None
+    return snapshot
+
+
+def restore_harness_folder(snapshot: dict[Path, bytes | None]) -> None:
+    """Write a :func:`snapshot_harness_folder` capture back.
+
+    Files captured as ``None`` are removed, so the folder ends in the
+    state it had before the run.
+
+    :param snapshot: Capture returned by :func:`snapshot_harness_folder`.
+    """
+    for path, content in snapshot.items():
+        if content is None:
+            path.unlink(missing_ok=True)
+        else:
+            path.write_bytes(content)
+
+
+def apply_and_refresh_folder(
+    results: list[PinResult], folder: Path, registry: str
+) -> list[Path]:
+    """Apply one folder's versions, then refresh its lockfile.
+
+    Snapshots the folder's files before the first edit and restores them
+    when either the version edit or the lockfile refresh fails, so the
+    next run still sees a version that needs updating instead of a
+    half-edited folder whose lockfile no longer matches its manifest.
+    The restore covers file I/O errors too: a missing or unreadable
+    manifest raises :class:`OSError` mid-edit, after ``harness.toml``
+    was already rewritten.
+
+    :param results: Report produced by :func:`build_report`.
+    :param folder: Definition folder.
+    :param registry: ``"npm"`` or ``"pypi"``.
+    :returns: The changed file paths; empty when the folder failed and
+        was restored.
+    :raises ValueError: If a version edit or a lockfile refresh fails,
+        after the folder was restored.
+    :raises OSError: If a file operation fails, after the folder was
+        restored.
+    """
+    snapshot = snapshot_harness_folder(folder, registry)
+    try:
+        changed_files = apply_harness_folder(results, folder)
+        refresh_harness_lockfile(folder, registry)
+    except (ValueError, OSError):
+        restore_harness_folder(snapshot)
+        raise
+    return changed_files
 
 
 def fetch_latest_tag(gh: Github, repo: str) -> str:
@@ -567,6 +707,37 @@ def fetch_latest_npm_version(package: str) -> str:
     return latest
 
 
+def fetch_latest_pypi_version(package: str) -> str:
+    """Return the latest version of *package* from the PyPI JSON API.
+
+    :param package: PyPI package name.
+    :returns: Latest published version string.
+    :raises ValueError: If the API response does not contain a version.
+    :raises urllib.error.URLError: If the API request fails.
+    """
+    url = f"https://pypi.org/pypi/{urllib.parse.quote(package)}/json"
+    with urllib.request.urlopen(url, timeout=30) as response:
+        data = response.read()
+    metadata = json.loads(data)
+    latest = metadata.get("info", {}).get("version")
+    if not isinstance(latest, str) or not latest:
+        raise ValueError(f"Could not locate the latest PyPI version for {package!r}")
+    return latest
+
+
+def fetch_latest_harness_version(pin: HarnessPin) -> str:
+    """Return the latest version of a harness pin's package.
+
+    :param pin: Harness pin; :attr:`HarnessPin.registry` picks the lookup.
+    :returns: Latest published version string.
+    :raises ValueError: If the registry response does not contain a version.
+    :raises urllib.error.URLError: If the registry request fails.
+    """
+    if pin.registry == "pypi":
+        return fetch_latest_pypi_version(pin.package)
+    return fetch_latest_npm_version(pin.package)
+
+
 def fetch_latest_github_asset_sha256(gh: Github, repo: str, asset: str) -> str:
     """Return the sha256 recorded in a GitHub release's ``.sha256`` asset.
 
@@ -681,7 +852,7 @@ def build_report(gh: Github) -> list[PinResult]:
     for pin in HARNESS_PINS:
         current = read_current_harness_version(pin)
         try:
-            latest = fetch_latest_npm_version(pin.package)
+            latest = fetch_latest_harness_version(pin)
         except (urllib.error.URLError, ValueError) as e:
             results.append(
                 PinResult(pin=pin, kind="harness", current=current, error=str(e))
@@ -693,44 +864,89 @@ def build_report(gh: Github) -> list[PinResult]:
     return results
 
 
-def apply_changes(results: list[PinResult]) -> tuple[list[Path], list[Path]]:
-    """Write outdated pins' latest versions to their files.
+def apply_base_changes(results: list[PinResult]) -> list[Path]:
+    """Write outdated base pins' latest versions to their files.
 
-    Base image pins: each affected file is read once, has all of its
-    outdated pins applied in memory, and is written back once. Harness
-    pins: ``harness.toml`` and ``package.json`` are rewritten per pin.
+    Each affected file is read once, has all of its outdated pins
+    applied in memory, and is written back once. Base pins need no
+    lockfile, so a later harness failure cannot leave them stale.
 
     :param results: Report produced by :func:`build_report`.
-    :returns: Paths of the changed files, and the harness definition
-        folders whose lockfile needs an npm refresh.
-    :raises ValueError: If a pin's file or key cannot be located.
+    :returns: Paths of the changed files.
+    :raises ValueError: If a pin's file cannot be located.
     """
-    changed_files: list[Path] = []
-    changed_folders: list[Path] = []
-    outdated = [result for result in results if result.outdated]
-
-    base_results = [r for r in outdated if r.kind == "base"]
     pins_by_file: dict[Path, list[tuple[VersionPin, str]]] = {}
-    for result in base_results:
+    for result in (r for r in results if r.outdated and r.kind == "base"):
         pin = result.pin
         assert isinstance(pin, VersionPin)
         assert result.latest is not None
         pins_by_file.setdefault(pin.file, []).append((pin, result.latest))
+    changed_files: list[Path] = []
     for file, updates in pins_by_file.items():
         content = file.read_text()
         for pin, latest in updates:
             content = apply_version(content, pin, latest)
         file.write_text(content)
         changed_files.append(file)
+    return changed_files
 
-    for result in (r for r in outdated if r.kind == "harness"):
+
+def outdated_harness_folders(results: list[PinResult]) -> list[tuple[Path, str]]:
+    """Return ``(definition folder, registry)`` pairs of outdated pins.
+
+    The pairs are unique and follow report order, so ``--apply`` can
+    process one harness folder at a time.
+
+    :param results: Report produced by :func:`build_report`.
+    :returns: One pair per folder that has an outdated harness pin.
+    """
+    folders: list[tuple[Path, str]] = []
+    for result in (r for r in results if r.outdated and r.kind == "harness"):
+        pin = result.pin
+        assert isinstance(pin, HarnessPin)
+        if (pin.definition_dir, pin.registry) not in folders:
+            folders.append((pin.definition_dir, pin.registry))
+    return folders
+
+
+def apply_harness_folder(results: list[PinResult], folder: Path) -> list[Path]:
+    """Write the outdated versions of one definition folder's pins.
+
+    :param results: Report produced by :func:`build_report`.
+    :param folder: Definition folder whose outdated pins are applied.
+    :returns: The changed file paths.
+    :raises ValueError: If a pin's file or key cannot be located.
+    """
+    changed_files: list[Path] = []
+    for result in (r for r in results if r.outdated and r.kind == "harness"):
         pin = result.pin
         assert isinstance(pin, HarnessPin)
         assert result.latest is not None
-        changed_files.extend(apply_harness_version(pin, result.latest))
-        if pin.definition_dir not in changed_folders:
-            changed_folders.append(pin.definition_dir)
-    return changed_files, changed_folders
+        if pin.definition_dir == folder:
+            changed_files.extend(apply_harness_version(pin, result.latest))
+    return changed_files
+
+
+def apply_and_refresh(results: list[PinResult]) -> list[Path]:
+    """Apply the outdated pins one harness folder at a time.
+
+    Base pins go first; they need no lockfile. Every harness folder is
+    applied and its lockfile refreshed before the next folder starts, so
+    a failure leaves the later folders untouched and ready for a retry.
+    The folder whose edit or refresh failed is restored to the state it
+    had before the run, so its files do not count as updated.
+
+    :param results: Report produced by :func:`build_report`.
+    :returns: Paths of the changed files that survived.
+    :raises ValueError: If a version edit or a lockfile refresh fails,
+        after the failed folder was restored.
+    :raises OSError: If a file operation fails, after the failed folder
+        was restored.
+    """
+    changed_files = apply_base_changes(results)
+    for folder, registry in outdated_harness_folders(results):
+        changed_files += apply_and_refresh_folder(results, folder, registry)
+    return changed_files
 
 
 def format_report(results: list[PinResult]) -> str:
@@ -752,20 +968,32 @@ def format_report(results: list[PinResult]) -> str:
     return "\n".join(lines)
 
 
-def ensure_npm_available(results: list[PinResult]) -> None:
-    """Stop before any change when a harness update needs npm.
+def ensure_lockfile_tools_available(results: list[PinResult]) -> None:
+    """Stop before any change when a harness update needs npm or uv.
 
-    Base image pins need no npm. Only a harness update does, because it
-    refreshes the harness lockfile.
+    Base image pins need neither tool. Only a harness update does,
+    because it refreshes the harness lockfile: npm pins need npm, PyPI
+    pins need uv.
 
     :param results: Report produced by :func:`build_report`.
-    :raises typer.Exit: With code 1 when npm is missing and at least one
-        harness pin is outdated.
+    :raises typer.Exit: With code 1 when a needed tool is missing and at
+        least one outdated harness pin needs it.
     """
-    if not any(r.outdated and r.kind == "harness" for r in results):
+    outdated = [
+        result for result in results if result.outdated and result.kind == "harness"
+    ]
+    if not outdated:
         return
-    if shutil.which("npm") is None:
+    registries = set()
+    for result in outdated:
+        pin = result.pin
+        assert isinstance(pin, HarnessPin)
+        registries.add(pin.registry)
+    if "npm" in registries and shutil.which("npm") is None:
         typer.echo(NPM_MISSING_MESSAGE, err=True)
+        raise typer.Exit(code=1)
+    if "pypi" in registries and shutil.which("uv") is None:
+        typer.echo(UV_MISSING_MESSAGE, err=True)
         raise typer.Exit(code=1)
 
 
@@ -794,15 +1022,19 @@ def main(
     typer.echo(format_report(results))
 
     if apply:
-        ensure_npm_available(results)
-        changed_files, changed_folders = apply_changes(results)
+        ensure_lockfile_tools_available(results)
+        try:
+            changed_files = apply_and_refresh(results)
+        except ValueError as e:
+            typer.echo(f"Error: {e}", err=True)
+            typer.echo(
+                "The failed folder was restored to its previous state, and "
+                "the folders after it are untouched, so the next run "
+                "applies them again.",
+                err=True,
+            )
+            raise typer.Exit(code=1) from e
         typer.echo(f"\nUpdated {len(changed_files)} file(s).")
-        for folder in changed_folders:
-            try:
-                refresh_harness_lockfile(folder)
-            except ValueError as e:
-                typer.echo(f"Error: {e}", err=True)
-                raise typer.Exit(code=1) from e
 
     if any(r.error for r in results):
         raise typer.Exit(code=1)

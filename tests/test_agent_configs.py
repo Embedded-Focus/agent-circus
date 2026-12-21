@@ -43,7 +43,7 @@ from agent_circus.sandbox import build_copy_args
 
 
 def _selection(tmp_path: Path):
-    """Selection of the four built-in harnesses for *tmp_path*."""
+    """Selection of the five built-in harnesses for *tmp_path*."""
     return builtin_selection(tmp_path)
 
 

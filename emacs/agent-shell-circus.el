@@ -17,7 +17,7 @@
 ;; \='("opencode" "acp")) after it. The runner therefore returns the exec
 ;; prefix only; the per-agent defaults of agent-shell name the same
 ;; harnesses that ship in the sandbox image (opencode acp, pi-acp,
-;; claude-agent-acp, codex-acp).
+;; claude-agent-acp, codex-acp, vibe-acp).
 ;;
 ;; agent-circus mounts the project at /workspace inside the sandbox. If you
 ;; change the mount in `[msb.mounts]', change
@@ -50,6 +50,14 @@
 ;; Usage: put this file on your `load-path', then in your init file:
 ;;
 ;;   (require 'agent-shell-circus)
+;;
+;; To use Mistral Vibe's saved login, sign in with
+;; `agent-circus exec -- vibe --setup' in a sandbox that mounts your host
+;; ~/.vibe. With a version of agent-shell that supports `:none', add
+;; this to your init file after the require above:
+;;
+;;   (setq agent-shell-mistral-authentication
+;;         (agent-shell-mistral-make-authentication :none t))
 
 ;;; Code:
 

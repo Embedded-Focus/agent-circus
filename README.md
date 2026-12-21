@@ -133,7 +133,7 @@ uvx agent-circus up
 `uvx` is part of uv. It downloads agent-circus and runs it without a
 permanent installation.
 
-The first `up` downloads the base image, installs the four harnesses in
+The first `up` downloads the base image, installs the five harnesses in
 a short-lived installer sandbox, and composes the sandbox image. This
 takes about a minute. Later boots reuse the cached layers and take
 about 2 seconds. When the sandbox runs, `up` ends with this line:
@@ -223,6 +223,8 @@ The full documentation is in the [docs](docs/README.md) folder:
   writing your own
 - [Agents and Editors](docs/agents.md): running agents, skills, ACP
   sessions, the setup of editors, and execution traces
+- [Integrations](docs/integrations.md): project setup for Plannotator with Pi
+  and OpenCode
 - [Configuration and Project Setup](docs/configuration.md): configuration
   files and keys, variables, secrets, hooks, and Docker in the sandbox
 - [Networking and Services](docs/networking.md): port forwarding, daemons,

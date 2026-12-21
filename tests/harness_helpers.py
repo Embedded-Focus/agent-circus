@@ -54,7 +54,7 @@ def write_definition(
 
 
 def builtin_selection(tmp_path: Path) -> SelectedHarnesses:
-    """Select the four built-in harnesses with the default config.
+    """Select the five built-in harnesses with the default config.
 
     :param tmp_path: Test folder that stands in for the host; the
         project workspace and the user config folder live below it, so

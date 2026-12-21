@@ -51,23 +51,30 @@ agent-circus image prune --legacy
 ## Updating Versions (Maintainers)
 
 The pins of the base image and the built-in harnesses are updated with
-one script. Run it in an agent-circus sandbox, which has npm:
+one script. Run it in an agent-circus sandbox, which has npm and uv:
 
 ``` shell
 make update-templates-dryrun   # report: current vs. latest versions
 make update-templates          # write the latest versions and refresh
-                               # the harness lockfiles with npm
+                               # the harness lockfiles with npm or uv
 ```
 
 The dry run prints every pin in one table: the base image pins (node,
 uv, docker, skills, s6-overlay with its sha256 sums, from
 `images/base/Dockerfile`) and the built-in harness versions, named
 `<harness>: <version key>`. `--apply` updates the base Dockerfile and,
-for each outdated harness, its `harness.toml` `[versions]`,
-`package.json`, and `package-lock.json` (regenerated with
-`npm install --package-lock-only --ignore-scripts --no-audit
---no-fund`, which runs no package code). Without npm on `PATH`,
-`--apply` stops before any harness change. The base pins need no npm.
+for each outdated harness, its `harness.toml` `[versions]`, its
+manifest, and its lockfile. An npm harness gets `package.json` and a
+`package-lock.json` regenerated with `npm install --package-lock-only
+--ignore-scripts --no-audit --no-fund`; the PyPI-based `mistral-vibe`
+gets `pyproject.toml` and a `uv.lock` regenerated with `uv lock`. Those
+commands run no package code. The updater applies one harness folder at
+a time; a failed version edit or lockfile refresh restores that
+definition's files and stops, so a retry applies the change again and
+the folders after the failure are untouched. The restore also covers
+file I/O errors such as a missing manifest. Without npm or uv on
+`PATH`, `--apply` stops before any harness change. The base pins need
+neither tool.
 
 ## Logs
 

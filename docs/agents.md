@@ -26,7 +26,7 @@ agent-circus exec -- codex
 mounted at the same absolute path as on the host, so file paths agree
 between your editor and the agent.
 
-agent-circus installs the harnesses from definitions; the four built-ins
+agent-circus installs the harnesses from definitions; the five built-ins
 and their versions are described in
 [Harnesses](harnesses.md#the-built-in-harnesses). They bring:
 
@@ -37,6 +37,8 @@ and their versions are described in
   with the `claude-agent-acp` ACP adapter
 - [Codex](https://github.com/openai/codex) (OpenAI), with the `codex-acp`
   ACP adapter
+- [Mistral Vibe](https://github.com/mistralai/mistral-vibe) (Mistral AI),
+  which has ACP support built in
 
 Editors and IDEs connect to the agents through the
 [Agent Client Protocol](https://agentclientprotocol.com/) (ACP). In ACP mode,
@@ -60,6 +62,9 @@ agent-circus brings your host harness configuration into the sandbox:
   into the guest after every boot or start. The copy is one-way: guest-side
   edits to these files are overwritten by the next refresh. Authenticate
   through `env_passthrough` (see [Secrets](configuration.md#secrets)).
+- **Mistral Vibe**: the sandbox mounts the host's `~/.vibe` at
+  `/root/.vibe` with read and write access. See
+  [Signing in to Mistral Vibe](#signing-in-to-mistral-vibe).
 
 agent-circus pre-trusts the agent workdir (`[agent] workdir`), the
 worktree mirror path (when enabled), and every
@@ -69,6 +74,28 @@ a new sandbox does not ask to trust the directory. The write is idempotent
 and **overwrites** an existing trust file — add your own entries through
 the configuration, not by editing the file in the guest. If the write
 fails, agent-circus warns and pi simply asks on first start, as before.
+
+### Signing in to Mistral Vibe
+
+Create `~/.vibe` on your host before creating the first sandbox. If a
+sandbox already exists without the mount, recreate it to pick up the
+directory. With the built-in `mistral-vibe` harness enabled, run:
+
+```sh
+agent-circus exec --env VIBE_TOKEN_STORE=file -- vibe --setup
+```
+
+Follow the setup prompts. If Vibe shows a device code, open the sign-in
+page in your host browser. The file store saves your account login in
+the mounted directory, so other project sandboxes on the same host can
+reuse it and write token updates back.
+
+The mount shares files in `~/.vibe`. If your existing login is in your
+host's OS keyring, sign in again inside the sandbox. If you use an API
+key, you can export `MISTRAL_API_KEY` on the host and add
+`"re:^MISTRAL_API_KEY$"` to your existing top-level `env_passthrough`
+list. The pattern skips the variable when it is unset. See
+[Secrets](configuration.md#secrets).
 
 ### Skills
 
@@ -181,7 +208,7 @@ mount in the sandbox. The same code is available as a package in
 [`emacs/agent-shell-circus.el`](../emacs/agent-shell-circus.el); put it on
 your `load-path` and add `(require 'agent-shell-circus)` to your init file.
 
-The sandbox carries Pi, OpenCode, Claude Code, and Codex. agent-shell
+The sandbox carries Pi, OpenCode, Claude Code, Codex, and Mistral Vibe. agent-shell
 knows the harness command for every agent it supports (for example
 `'("opencode" "acp")` for OpenCode); these defaults name the harnesses
 that ship in the sandbox image, so the runner returns the exec prefix
@@ -190,6 +217,11 @@ from `env_passthrough` on the host. The workspace guest path is fixed at
 `/workspace` and cannot be remounted elsewhere.
 The runner writes the agent-circus log to `/tmp/agent-circus.log`; see
 [Configuration](configuration.md#configuration) for logging in ACP mode.
+
+For Mistral Vibe, [sign in once](#signing-in-to-mistral-vibe) and follow
+the optional authentication setup in the sample file. Then run
+`M-x agent-shell-mistral-start-vibe` to launch `vibe-acp` in the sandbox
+with your saved login.
 
 ``` emacs-lisp
 (defvar rpo/agent-shell-circus-workspace-path "/workspace/"

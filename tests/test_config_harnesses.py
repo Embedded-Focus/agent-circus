@@ -19,7 +19,13 @@ from agent_circus.exceptions import ConfigurationError
 def test_parse_harnesses_defaults_to_all_builtins() -> None:
     config = parse_config({})
     assert config.harnesses.enabled == DEFAULT_HARNESSES
-    assert config.harnesses.enabled == ("claude-code", "codex", "opencode", "pi")
+    assert config.harnesses.enabled == (
+        "claude-code",
+        "codex",
+        "mistral-vibe",
+        "opencode",
+        "pi",
+    )
     assert config.harnesses.pins == {}
     assert config.harnesses.installer == HarnessInstallerConfig()
 
