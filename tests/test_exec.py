@@ -1,16 +1,11 @@
 """Tests for the ACP stream pump and the exec command."""
 
-import io
 import json
 import logging
 import os
-import selectors
 import subprocess
 import sys
 import tempfile
-import textwrap
-import threading
-import time
 from pathlib import Path
 from types import SimpleNamespace
 from typing import ClassVar
@@ -25,7 +20,6 @@ from agent_circus.cli import app
 from agent_circus.config import sandbox_name_for_workspace
 from agent_circus.envs import parse_env_assignments
 from agent_circus.exceptions import ConfigurationError
-from agent_circus.exec_ import run_acp_stream
 
 runner = CliRunner()
 
@@ -156,146 +150,6 @@ def echo_agent() -> list[str]:
             "sys.stdout.buffer.flush()"
         ),
     ]
-
-
-def test_acp_stream_roundtrip_is_byte_faithful():
-    payload = b'{"jsonrpc":"2.0","method":"initialize"}\r\n'
-    payload += "unicode: héllo — ünïcode ✓\n".encode()
-    out = io.BytesIO()
-    returncode = run_acp_stream(
-        echo_agent(), stdin=io.BytesIO(payload), stdout=out, stderr=io.BytesIO()
-    )
-    assert returncode == 0
-    assert out.getvalue() == payload  # no bytes added, removed, or reframed
-
-
-def test_acp_stream_observer_sees_exact_bytes():
-    payload = b'{"jsonrpc":"2.0","id":1}\n'
-    observed: dict[str, bytearray] = {}
-
-    def observe(direction: str, chunk: bytes) -> None:
-        observed.setdefault(direction, bytearray()).extend(chunk)
-
-    out = io.BytesIO()
-    returncode = run_acp_stream(
-        echo_agent(),
-        stdin=io.BytesIO(payload),
-        stdout=out,
-        stderr=io.BytesIO(),
-        observer=observe,
-    )
-
-    assert returncode == 0
-    assert bytes(observed["client-to-agent"]) == payload
-    assert bytes(observed["agent-to-client"]) == payload
-
-
-def test_acp_stream_large_message_arrives_intact():
-    payload = b"x" * 1_048_576 + b"\n"
-    out = io.BytesIO()
-    returncode = run_acp_stream(
-        echo_agent(), stdin=io.BytesIO(payload), stdout=out, stderr=io.BytesIO()
-    )
-    assert returncode == 0
-    assert out.getvalue() == payload
-
-
-def test_acp_stream_propagates_exit_code():
-    out = io.BytesIO()
-    returncode = run_acp_stream(
-        [sys.executable, "-c", "import sys; sys.exit(3)"],
-        stdin=io.BytesIO(b""),
-        stdout=out,
-        stderr=io.BytesIO(),
-    )
-    assert returncode == 3
-
-
-def test_acp_stream_heavy_stderr_does_not_deadlock_stdout():
-    agent = [
-        sys.executable,
-        "-c",
-        textwrap.dedent(
-            """
-            import sys
-            for _ in range(2000):
-                sys.stderr.write("noise" * 256)  # ~2 MB
-            sys.stderr.flush()
-            data = sys.stdin.buffer.read()
-            sys.stdout.buffer.write(data)
-            sys.stdout.buffer.flush()
-            """
-        ),
-    ]
-    out = io.BytesIO()
-    returncode = run_acp_stream(
-        agent, stdin=io.BytesIO(b"payload\n"), stdout=out, stderr=io.BytesIO()
-    )
-    assert returncode == 0
-    assert out.getvalue() == b"payload\n"
-
-
-def test_acp_stream_terminates_hung_agent_after_stdin_eof():
-    out = io.BytesIO()
-    returncode = run_acp_stream(
-        [sys.executable, "-c", "import time; time.sleep(30)"],
-        stdin=io.BytesIO(b""),  # immediate EOF
-        stdout=out,
-        stderr=io.BytesIO(),
-        grace_seconds=0.2,
-    )
-    assert returncode == 0  # clean disconnect, no hang, no leaked process
-
-
-def test_acp_stream_forwards_before_stdin_eof():
-    """A small request must reach the agent while stdin stays open.
-
-    Regression test: the input pump used ``BufferedReader.read(n)``, which
-    blocks until the full chunk or EOF. An editor that writes one small
-    request and then waits for the reply (acp.el's initialize) deadlocked
-    the stream — the request never reached the agent.
-    """
-    stdin_read, stdin_write = os.pipe()
-    stdout_read, stdout_write = os.pipe()
-    agent = [
-        sys.executable,
-        "-c",
-        (
-            "import sys; sys.stdout.buffer.write(sys.stdin.buffer.readline()); "
-            "sys.stdout.buffer.flush(); sys.stdin.buffer.read()"
-        ),
-    ]
-    result: dict = {}
-
-    def run():
-        result["returncode"] = run_acp_stream(
-            agent,
-            stdin=os.fdopen(stdin_read, "rb"),  # buffered, like the editor's pipe
-            stdout=os.fdopen(stdout_write, "wb", buffering=0),
-            stderr=io.BytesIO(),
-            grace_seconds=1.0,
-        )
-
-    thread = threading.Thread(target=run)
-    thread.start()
-    try:
-        os.write(stdin_write, b'{"jsonrpc":"2.0","id":1}\n')
-        selector = selectors.DefaultSelector()
-        selector.register(stdout_read, selectors.EVENT_READ)
-        received = b""
-        deadline = time.monotonic() + 10
-        while b'"jsonrpc"' not in received and time.monotonic() < deadline:
-            if selector.select(0.2):
-                chunk = os.read(stdout_read, 65536)
-                if not chunk:
-                    break
-                received += chunk
-        selector.close()
-        assert received == b'{"jsonrpc":"2.0","id":1}\n'
-    finally:
-        os.close(stdin_write)  # end the session like an editor disconnect
-    thread.join(timeout=15)
-    assert result["returncode"] == 0
 
 
 def test_parse_env_assignments():

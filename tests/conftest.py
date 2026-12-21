@@ -1,7 +1,7 @@
 """Shared test isolation fixtures."""
 
 from collections.abc import Iterator
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from types import SimpleNamespace
 from typing import Any
 
@@ -72,15 +72,29 @@ class CallsGateway:
         if running_only:
             args.append("--running")
         args.extend(("--format", "json"))
-        return parse_sandbox_list_output(self._outcome(args).stdout)
+        outcome = self._outcome(args)
+        if outcome.exit_code != 0:
+            raise MsbCommandError(
+                f"msb list failed with exit code {outcome.exit_code}: "
+                f"{outcome.stderr.strip()}",
+                returncode=outcome.exit_code,
+                stderr=outcome.stderr,
+            )
+        return parse_sandbox_list_output(outcome.stdout)
 
     async def saved_config(self, name: str) -> str:
         return self._outcome(["inspect", name, "--format", "json"]).stdout
 
     async def metrics(self, *, timeout: float | None = None):
-        return parse_metrics_output(
-            self._outcome(["metrics", "--format", "json"]).stdout
-        )
+        outcome = self._outcome(["metrics", "--format", "json"])
+        if outcome.exit_code != 0:
+            raise MsbCommandError(
+                f"msb metrics failed with exit code {outcome.exit_code}: "
+                f"{outcome.stderr.strip()}",
+                returncode=outcome.exit_code,
+                stderr=outcome.stderr,
+            )
+        return parse_metrics_output(outcome.stdout)
 
     async def list_volumes(self):
         return parse_volume_list_output(
@@ -172,7 +186,21 @@ class CallsGateway:
 
     async def copy_file(self, name: str, host_path: str, guest_path: str) -> None:
         self.copy_calls.append((name, host_path, guest_path))
-        self._outcome(["copy", "-q", host_path, f"{name}:{guest_path}"])
+        # Like gateway.copy_file: a failing transfer triggers the repair
+        # execs (mkdir -p, stale-symlink cleanup) and one retry.
+        parent = str(PurePosixPath(guest_path).parent)
+        try:
+            self._outcome_msb_error(
+                ["copy", "-q", host_path, f"{name}:{guest_path}"], operation="copy"
+            )
+            return
+        except MsbCommandError:
+            pass
+        self._outcome(["exec", name, "--", "mkdir", "-p", parent])
+        self._outcome(["exec", name, "--", "sh", "-c", f"rm -f -- {guest_path}"])
+        self._outcome_msb_error(
+            ["copy", "-q", host_path, f"{name}:{guest_path}"], operation="copy"
+        )
 
     async def read_log(self, name, command, *, timeout: float) -> ExecOutcome:
         return await self.exec(name, command, check=False, timeout=timeout)

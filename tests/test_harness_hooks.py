@@ -9,6 +9,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import ClassVar, cast
 
+from conftest import CallsGateway
 from harness_helpers import write_definition
 from typer.testing import CliRunner
 
@@ -117,8 +118,10 @@ def test_harness_hooks_run_before_project_hooks_in_name_order(tmp_path):
     invoker = cast(MsbInvoker, FakeInvoker(Path("/fake")))
     ok = asyncio.run(
         cli_module._ensure_hooks(
-            cli_module._guest_exec("sbx", invoker, None),
-            cli_module._guest_exec_pass_through("sbx", invoker, None),
+            cli_module._guest_exec("sbx", invoker, CallsGateway(invoker.run)),
+            cli_module._guest_exec_pass_through(
+                "sbx", invoker, CallsGateway(invoker.run)
+            ),
             config,
             "sbx",
             tmp_path,
@@ -139,8 +142,10 @@ def test_harness_hook_runs_without_project_hooks(tmp_path):
     invoker = cast(MsbInvoker, FakeInvoker(Path("/fake")))
     ok = asyncio.run(
         cli_module._ensure_hooks(
-            cli_module._guest_exec("sbx", invoker, None),
-            cli_module._guest_exec_pass_through("sbx", invoker, None),
+            cli_module._guest_exec("sbx", invoker, CallsGateway(invoker.run)),
+            cli_module._guest_exec_pass_through(
+                "sbx", invoker, CallsGateway(invoker.run)
+            ),
             config,
             "sbx",
             tmp_path,
@@ -169,8 +174,10 @@ def test_required_harness_hook_failure_stops(tmp_path):
     invoker = cast(MsbInvoker, FakeInvoker(Path("/fake")))
     ok = asyncio.run(
         cli_module._ensure_hooks(
-            cli_module._guest_exec("sbx", invoker, None),
-            cli_module._guest_exec_pass_through("sbx", invoker, None),
+            cli_module._guest_exec("sbx", invoker, CallsGateway(invoker.run)),
+            cli_module._guest_exec_pass_through(
+                "sbx", invoker, CallsGateway(invoker.run)
+            ),
             config,
             "sbx",
             tmp_path,
@@ -190,8 +197,10 @@ def test_harness_hook_failure_names_guest_log(tmp_path, caplog):
     with caplog.at_level(logging.WARNING, logger="agent_circus.cli"):
         asyncio.run(
             cli_module._ensure_hooks(
-                cli_module._guest_exec("sbx", invoker, None),
-                cli_module._guest_exec_pass_through("sbx", invoker, None),
+                cli_module._guest_exec("sbx", invoker, CallsGateway(invoker.run)),
+                cli_module._guest_exec_pass_through(
+                    "sbx", invoker, CallsGateway(invoker.run)
+                ),
                 config,
                 "sbx",
                 tmp_path,

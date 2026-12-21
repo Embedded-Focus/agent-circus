@@ -31,21 +31,15 @@ from .config import (
 from .daemons import parse_status_output
 from .dashboard_history import ResourceHistory
 from .exceptions import ConfigurationError, MsbCommandError
-from .exec_ import build_exec_args
 from .msb_sdk import ExecOutcome
 from .projects import classify_project_sandbox, project_root_mount_sources
 from .sandbox import (
     DOCKER_DATA_GUEST_PATH,
     SandboxInfo,
     SandboxMetrics,
-    build_inspect_args,
-    build_list_args,
-    build_metrics_args,
     inspect_resources_cpus,
     parse_inspect_bind_mounts,
     parse_inspect_ports_ordered,
-    parse_metrics_output,
-    parse_sandbox_list_output,
     router_forward,
 )
 
@@ -62,10 +56,9 @@ METRICS_TIMEOUT_S = 10.0
 class DashboardBackend(Protocol):
     """Async reads the dashboard collector needs from msb.
 
-    The SDK gateway implements this directly; the cli backend uses
-    :class:`InvokerDashboardBackend`, which runs the binary calls in
-    worker threads. Methods raise :class:`MsbCommandError` (or
-    :class:`ConfigurationError` for unusable output) on failure.
+    The SDK gateway implements this directly. Methods raise
+    :class:`MsbCommandError` (or :class:`ConfigurationError` for
+    unusable output) on failure.
     """
 
     async def list_sandboxes(self) -> list[SandboxInfo]: ...
@@ -81,113 +74,6 @@ class DashboardBackend(Protocol):
     ) -> ExecOutcome: ...
 
 
-class InvokerDashboardBackend:
-    """CLI-backend adapter: run the msb calls in worker threads.
-
-    The collector's event loop must not block on the binary, so the
-    adapter keeps the ``asyncio.to_thread`` wrappers the collector used
-    before the backend seam existed.
-
-    :param invoker: Invoker bound to the resolved msb binary.
-    """
-
-    def __init__(self, invoker: _MsbRunner) -> None:
-        """Store the invoker to run the msb calls with.
-
-        :param invoker: Invoker bound to the resolved msb binary.
-        """
-        self._invoker = invoker
-
-    async def read_log(
-        self, name: str, command: Sequence[str], *, timeout: float
-    ) -> ExecOutcome:
-        """Run one captured guest command and collect its output.
-
-        :param name: Sandbox name.
-        :param command: Command and arguments.
-        :param timeout: Seconds to wait for the command.
-        :returns: Exit code and output text.
-        :raises MsbCommandError: If the command cannot run.
-        """
-        result = await asyncio.to_thread(
-            self._invoker.run,
-            build_exec_args(name, list(command), tty=None),
-            check=False,
-            timeout=timeout,
-        )
-        return ExecOutcome(
-            exit_code=result.returncode,
-            stdout=result.stdout or "",
-            stderr=result.stderr or "",
-        )
-
-    async def list_sandboxes(self) -> list[SandboxInfo]:
-        """Run ``msb list --format json`` and parse the entries.
-
-        :returns: All sandbox entries.
-        :raises MsbCommandError: If the command fails.
-        :raises ConfigurationError: If the output cannot be parsed.
-        """
-        result = await asyncio.to_thread(
-            self._invoker.run, build_list_args(running_only=False), check=False
-        )
-        if result.returncode != 0:
-            raise MsbCommandError(
-                "msb list failed",
-                returncode=result.returncode,
-                stderr=result.stderr or "",
-            )
-        return parse_sandbox_list_output(result.stdout)
-
-    async def saved_config(self, name: str) -> str:
-        """Run ``msb inspect`` and return the raw output.
-
-        :param name: Sandbox name.
-        :returns: The inspect output document.
-        :raises MsbCommandError: If the command fails.
-        """
-        result = await asyncio.to_thread(
-            self._invoker.run, build_inspect_args(name), check=False
-        )
-        if result.returncode != 0:
-            raise MsbCommandError(
-                "msb inspect failed",
-                returncode=result.returncode,
-                stderr=result.stderr or "",
-            )
-        return result.stdout
-
-    async def metrics(
-        self, *, timeout: float | None = None
-    ) -> dict[str, SandboxMetrics]:
-        """Run one bulk ``msb metrics`` command and parse the records.
-
-        The adapter passes *timeout* to the subprocess, so the command
-        cannot hang the refresh round.
-
-        :param timeout: Seconds to wait for the command; ``None`` waits
-            without a limit.
-        :returns: Valid samples by sandbox name.
-        :raises MsbCommandError: If the command fails or times out.
-        :raises ConfigurationError: If the output is not a usable
-            document.
-        """
-        result = await asyncio.to_thread(
-            self._invoker.run,
-            build_metrics_args(),
-            check=False,
-            timeout=timeout if timeout is not None else METRICS_TIMEOUT_S,
-        )
-        if result.returncode != 0:
-            raise MsbCommandError(
-                "msb metrics failed",
-                returncode=result.returncode,
-                stderr=result.stderr or "",
-            )
-        return parse_metrics_output(result.stdout)
-
-
-#: Router state as shown per sandbox.
 RouterState = Literal["ok", "stopped", "no-router", "unreachable", "outdated"]
 
 _DAEMON_NAME = re.compile(r"^[a-z0-9][a-z0-9-]{0,39}$")
@@ -705,14 +591,13 @@ class DashboardCollector:
         router_fetch=fetch_router_status,
         history: ResourceHistory | None = None,
         sleep: Callable[[float], Any] = asyncio.sleep,
-        backend: DashboardBackend | None = None,
+        backend: DashboardBackend,
     ) -> None:
         """Store the invoker, the backend, and the settings.
 
         The invoker stays for the guest exec calls (daemon logs), which
         are not part of the backend seam. *backend* serves the list,
-        saved-config, and metrics reads; ``None`` uses the cli backend
-        adapter around *invoker*.
+        saved-config, and metrics reads.
 
         :param invoker: Invoker bound to the resolved msb binary.
         :param proxy_port: Host port of the central proxy.
@@ -723,14 +608,10 @@ class DashboardCollector:
             ``None`` creates one bound to *clock*.
         :param sleep: Awaitable delay used between collection rounds
             (injected for tests; production uses :func:`asyncio.sleep`).
-        :param backend: Read backend (the SDK gateway on the sdk
-            backend); ``None`` runs the msb binary calls in worker
-            threads.
+        :param backend: Read backend (the SDK gateway).
         """
         self._invoker = invoker
-        self._backend = (
-            backend if backend is not None else InvokerDashboardBackend(invoker)
-        )
+        self._backend = backend
         self._proxy_port = proxy_port
         self._clock = clock
         self._router_fetch = router_fetch

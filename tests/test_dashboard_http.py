@@ -3,6 +3,56 @@
 import asyncio
 import json
 import sys
+
+
+class PipedShellProcess:
+    """A :class:`agent_circus.webshell.ShellProcess` over plain pipes.
+
+    The ShellManager tests need a real interactive child process; the
+    gateway session is covered by the SDK tests, so this helper plays
+    the session with an asyncio subprocess.
+    """
+
+    def __init__(self, process: asyncio.subprocess.Process) -> None:
+        self.process = process
+        self._terminated = False
+
+    async def read(self) -> bytes:
+        """Return the next output chunk, or ``b""`` at the end."""
+        assert self.process.stdout is not None
+        return await self.process.stdout.read(65536)
+
+    async def write(self, data: bytes) -> None:
+        """Send input to the child."""
+        if self.process.stdin is None or self.process.stdin.is_closing():
+            return
+        self.process.stdin.write(data)
+        await self.process.stdin.drain()
+
+    async def resize(self, cols: int, rows: int) -> None:
+        """No terminal attached; sizes are ignored."""
+        return
+
+    async def wait(self) -> int | None:
+        """Return the child's exit code."""
+        return await self.process.wait()
+
+    async def terminate(self) -> None:
+        """End the child; idempotent."""
+        if self._terminated:
+            return
+        self._terminated = True
+        try:
+            self.process.terminate()
+        except ProcessLookupError:
+            pass
+        try:
+            await asyncio.wait_for(self.process.wait(), 5)
+        except TimeoutError:
+            self.process.kill()
+            await self.process.wait()
+
+
 from importlib import resources
 from pathlib import Path
 from typing import TYPE_CHECKING, cast
@@ -70,11 +120,12 @@ def _counting_spawn(calls: list, argv: list[str] | None = None):
 
     async def spawn(sandbox, workspace, cols, rows):
         calls.append((sandbox, workspace))
-        from agent_circus.webshell import PtyProcess
-
-        return await PtyProcess.spawn(
-            list(argv or [sys.executable, "-c", "print('up')"]), cols, rows
+        process = await asyncio.create_subprocess_exec(
+            *list(argv or [sys.executable, "-c", "print('up')"]),
+            stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE,
         )
+        return PipedShellProcess(process)
 
     return spawn
 

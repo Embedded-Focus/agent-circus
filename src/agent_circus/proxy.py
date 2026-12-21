@@ -33,7 +33,7 @@ from .dashboard_http import is_dashboard_host
 from .exceptions import MsbCommandError
 from .proxy_stats import parse_request_line
 from .public_url import PublicUrl, is_public_host, split_public_daemon_host
-from .sandbox import build_inspect_args, parse_inspect_ports_ordered, router_forward
+from .sandbox import parse_inspect_ports_ordered, router_forward
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
@@ -59,8 +59,7 @@ class _MsbRunner(Protocol):
 class RouterBackend(Protocol):
     """Async read the router resolver needs from msb.
 
-    The SDK gateway implements this directly; the cli backend keeps
-    the worker-thread invoker call.
+    The SDK gateway implements this directly.
     """
 
     async def saved_config(self, name: str) -> str: ...
@@ -342,17 +341,18 @@ class RouterResolver:
     def __init__(
         self,
         invoker: _MsbRunner,
+        backend: RouterBackend,
         ttl: float = RESOLVER_TTL_S,
-        *,
-        backend: RouterBackend | None = None,
     ) -> None:
-        """Store the invoker, the cache TTL, and the read backend.
+        """Store the invoker and the read backend.
 
-        :param invoker: Invoker bound to the resolved msb binary; the
-            cli backend reads through it.
+        :param invoker: Invoker bound to the resolved msb binary; kept
+            so the resolver's caller passes one resolved binary.
+        :param backend: Async read backend (the SDK gateway); serves
+            the saved-config reads.
         :param ttl: Seconds an inspect answer stays cached.
-        :param backend: Async read backend (the SDK gateway on the sdk
-            backend); ``None`` runs ``msb inspect`` in a worker thread.
+        :param backend: Async read backend (the SDK gateway); serves
+            the saved-config reads.
         """
         self._invoker = invoker
         self._ttl = ttl
@@ -380,15 +380,7 @@ class RouterResolver:
         :returns: The lookup result; failures degrade to ``"unknown"``.
         """
         try:
-            if self._backend is not None:
-                inspect_output = await self._backend.saved_config(sandbox)
-            else:
-                result = await asyncio.to_thread(
-                    self._invoker.run, build_inspect_args(sandbox), check=False
-                )
-                if result.returncode != 0:
-                    return RouterLookup(status="unknown")
-                inspect_output = result.stdout
+            inspect_output = await self._backend.saved_config(sandbox)
         except MsbCommandError as e:
             logger.debug("Router inspect for %s failed: %s", sandbox, e)
             return RouterLookup(status="unknown")

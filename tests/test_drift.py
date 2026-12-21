@@ -14,6 +14,7 @@ from types import SimpleNamespace
 from typing import cast
 
 import pytest
+from conftest import CallsGateway
 from harness_helpers import builtin_selection
 
 from agent_circus.config import ROUTER_GUEST_PORT, parse_config
@@ -395,7 +396,7 @@ def test_host_cas_rule_agrees_across_both_callers():
         probe = cast("MsbInvoker", ProbeInvoker(answer))
 
         def call(probe=probe) -> None:
-            guest_exec = _guest_exec("agents-x", probe, None)
+            guest_exec = _guest_exec("agents-x", probe, CallsGateway(probe.run))
             asyncio.run(
                 _warn_on_trust_host_cas_drift(guest_exec, probe, config, "agents-x")
             )

@@ -848,11 +848,15 @@ def _collector(fake_clock=None, invoker=None, router_fetch=None, sleep=None):
     kwargs = {}
     if sleep is not None:
         kwargs["sleep"] = sleep
+    from conftest import CallsGateway
+
+    backend = CallsGateway(invoker.run)
     collector = DashboardCollector(
         invoker,
         7700,
         clock=lambda: clock["now"],
         router_fetch=router_fetch,
+        backend=backend,
         **kwargs,
     )
     return collector, clock, invoker
@@ -1597,8 +1601,15 @@ def _log_collector(list_output=None):
     async def router_fetch(address, timeout=2.0):
         return _router_status()
 
+    from conftest import CallsGateway
+
+    backend = CallsGateway(invoker.run)
     collector = DashboardCollector(
-        invoker, 7700, clock=lambda: clock["now"], router_fetch=router_fetch
+        invoker,
+        7700,
+        clock=lambda: clock["now"],
+        router_fetch=router_fetch,
+        backend=backend,
     )
 
     def prepare():

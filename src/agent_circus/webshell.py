@@ -1,31 +1,22 @@
-"""Browser shell sessions: token, origin check, PTY and manager.
+"""Browser shell sessions: token, origin check and manager.
 
 The dashboard's shell endpoint runs an interactive shell inside a
-sandbox VM. The proxy spawns ``msb exec --tty`` behind a host
-pseudo-terminal (msb has no attach or resize API of its own), forwards
-PTY output and WebSocket input, and maps resizes to ``TIOCSWINSZ`` plus
-``SIGWINCH``.
+sandbox VM. The proxy spawns the session through the SDK gateway
+(``exec_stream`` with ``tty=True``), forwards the stream output and
+WebSocket input, and maps resizes to the gateway ``resize`` call.
 
 The shell is off by default: the CLI only creates a :class:`ShellManager`
-with a token when the user passes ``--shell``. Everything here assumes
-Linux or macOS (``pty``, ``fcntl``, ``termios``); Windows is not a
-target of agent-circus.
+with a token when the user passes ``--shell``.
 """
 
 from __future__ import annotations
 
 import asyncio
-import errno
-import fcntl
 import hmac
 import json
 import logging
 import os
-import pty
 import secrets
-import signal
-import struct
-import termios
 import time
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
@@ -41,7 +32,6 @@ from .browser_protocol import (
 from .config import ConfigurationError, resolve_agent_workdir
 from .envs import merged_env
 from .exceptions import HarnessError
-from .exec_ import build_exec_args
 from .harness import select_harnesses, with_harness_env
 from .public_url import PublicUrl
 from .websocket import OP_BINARY, OP_TEXT, WebSocket, WebSocketClosed
@@ -130,42 +120,12 @@ def shell_launch_for_workspace(
     )
 
 
-def build_shell_argv(binary: Path, sandbox: str, launch: ShellLaunch) -> list[str]:
-    """Return the host argv that starts the shell in a sandbox.
-
-    Uses :func:`agent_circus.exec_.build_exec_args` with the same keyword
-    arguments ``agent-circus exec`` passes, so the guest sees the same
-    environment and directory. The only intended differences from the
-    ``exec`` command: the command (``SHELL_SCRIPT`` instead of ``bash``),
-    the two terminal variables and no ``-e`` overrides.
-
-    :param binary: Path of the msb binary to run (the proxy's own).
-    :param sandbox: Sandbox name.
-    :param launch: Launch spec from
-        :func:`shell_launch_for_workspace`.
-    :returns: Full argv, including the binary path.
-    """
-    shell_env = {k: launch.env[k] for k in launch.shell_env} or None
-    return [
-        str(binary),
-        *build_exec_args(
-            sandbox,
-            ["sh", "-c", SHELL_SCRIPT],
-            env=launch.env or None,
-            shell_env=shell_env,
-            workdir=launch.workdir,
-            tty=True,
-        ),
-    ]
-
-
 class ShellProcess(Protocol):
-    """One running browser shell session, backend-independent.
+    """One running browser shell session.
 
-    The cli backend runs a :class:`PtyProcess` (the msb binary behind a
-    host PTY); the sdk backend runs the gateway's :class:`ShellSession`
-    (an SDK ``exec_stream`` with ``tty=True``). The shell manager drives
-    both through this protocol.
+    The gateway's :class:`ShellSession` (an SDK ``exec_stream`` with
+    ``tty=True``) implements it; the shell manager drives the session
+    through this protocol.
     """
 
     async def read(self) -> bytes:
@@ -187,141 +147,6 @@ class ShellProcess(Protocol):
     async def terminate(self) -> None:
         """End the session. Idempotent, best effort."""
         ...
-
-
-class PtyProcess:
-    """A child process whose stdin, stdout and stderr are a new PTY.
-
-    Spawned with ``start_new_session=True``, so the child leads its own
-    process group (``pgid == pid``). The PTY is not its controlling
-    terminal, so resizes write the size with ``TIOCSWINSZ`` and signal
-    ``SIGWINCH`` to the group explicitly.
-    """
-
-    def __init__(self, process: asyncio.subprocess.Process, master_fd: int) -> None:
-        """Store the process and the connected pipe transports.
-
-        :param process: The spawned child process.
-        :param master_fd: The PTY master file descriptor (a dup of it is
-            used for writing).
-        """
-        self.process = process
-        self._master_fd = master_fd
-        self._read_transport: Any = None
-        self._write_transport: Any = None
-        self._reader: asyncio.StreamReader | None = None
-        self._terminated = False
-
-    @classmethod
-    async def spawn(cls, argv: list[str], cols: int, rows: int) -> PtyProcess:
-        """Spawn *argv* on a new PTY of the given size.
-
-        :param argv: Full host argv (binary included).
-        :param cols: Terminal columns (1..1000).
-        :param rows: Terminal rows (1..500).
-        :returns: The running PTY process.
-        :raises OSError: If the PTY or the child cannot be started.
-        """
-        master, slave = pty.openpty()
-        fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
-        process = await asyncio.create_subprocess_exec(
-            *argv,
-            stdin=slave,
-            stdout=slave,
-            stderr=slave,
-            start_new_session=True,
-        )
-        os.close(slave)
-        instance = cls(process, master)
-        loop = asyncio.get_running_loop()
-        reader = asyncio.StreamReader()
-        read_transport, _protocol = await loop.connect_read_pipe(
-            lambda: asyncio.StreamReaderProtocol(reader),
-            os.fdopen(master, "rb", buffering=0),
-        )
-        instance._read_transport = read_transport
-        instance._reader = reader
-        write_transport, _ = await loop.connect_write_pipe(
-            asyncio.Protocol, os.fdopen(os.dup(master), "wb", buffering=0)
-        )
-        instance._write_transport = write_transport
-        return instance
-
-    async def resize(self, cols: int, rows: int) -> None:
-        """Set the PTY size and signal the child's process group.
-
-        :param cols: Terminal columns (1..1000).
-        :param rows: Terminal rows (1..500).
-        """
-        if self._terminated:
-            return
-        fcntl.ioctl(
-            self._master_fd, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0)
-        )
-        try:
-            os.killpg(self.process.pid, signal.SIGWINCH)
-        except ProcessLookupError:
-            pass
-
-    async def read(self) -> bytes:
-        """Return the next PTY output chunk, or ``b""`` at EOF.
-
-        On Linux a read from the master after the child has gone fails
-        with ``OSError(EIO)``; that is mapped to ``b""``.
-
-        :returns: Up to 64 KiB of output.
-        """
-        assert self._reader is not None
-        try:
-            return await self._reader.read(65536)
-        except OSError as e:
-            if e.errno == errno.EIO:
-                return b""
-            raise
-
-    async def write(self, data: bytes) -> None:
-        """Write *data* to the PTY input (non-blocking, buffered).
-
-        Writes after the transport closed are ignored.
-
-        :param data: Raw input bytes.
-        """
-        if self._write_transport is None or self._write_transport.is_closing():
-            return
-        self._write_transport.write(data)
-
-    async def wait(self) -> int | None:
-        """Return the child's exit code, or ``None`` when signalled.
-
-        :returns: The exit code, or ``None``.
-        """
-        return await self.process.wait()
-
-    async def terminate(self) -> None:
-        """End the child and its process group. Idempotent.
-
-        Sends ``SIGHUP``, waits up to KILL_GRACE_S, then ``SIGKILL``,
-        and closes the PTY transports. Ignores a child that already
-        exited.
-        """
-        if self._terminated:
-            return
-        self._terminated = True
-        try:
-            os.killpg(self.process.pid, signal.SIGHUP)
-        except ProcessLookupError:
-            pass
-        try:
-            await asyncio.wait_for(self.process.wait(), KILL_GRACE_S)
-        except TimeoutError:
-            try:
-                os.killpg(self.process.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-            await self.process.wait()
-        for transport in (self._read_transport, self._write_transport):
-            if transport is not None:
-                transport.close()
 
 
 # ---- token -----------------------------------------------------------------

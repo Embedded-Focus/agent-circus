@@ -5,24 +5,16 @@ import json
 import os
 import stat
 import sys
-import time
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
 import pytest
 
 from agent_circus.browser_protocol import BROWSER_PROTOCOL_VERSION
-from agent_circus.config import ConfigurationError, parse_config
-from agent_circus.envs import merged_env
-from agent_circus.exec_ import build_exec_args
+from agent_circus.config import ConfigurationError
 from agent_circus.public_url import PublicUrl
 from agent_circus.webshell import (
-    SHELL_SCRIPT,
-    TERMINAL_ENV,
-    PtyProcess,
-    ShellLaunch,
     ShellManager,
-    build_shell_argv,
     load_or_create_shell_token,
     origin_allowed,
     read_shell_token,
@@ -42,56 +34,6 @@ def _config(tmp_path: Path) -> Path:
         b'[env]\nGREETING = "hello $HOME"\nLITERAL = "plain-value"\n'
     )
     return workspace
-
-
-def test_build_shell_argv_uses_tty_env_and_workdir(tmp_path):
-    workspace = _config(tmp_path)
-    launch = shell_launch_for_workspace(str(workspace), environ={"HOME": "/home/u"})
-    argv = build_shell_argv(Path("/usr/bin/msb"), "agents-proj", launch)
-    assert argv[0] == "/usr/bin/msb"
-    assert "--tty" in argv
-    assert "--env" in argv and "TERM=xterm-256color" in argv
-    assert "--env" in argv and "LITERAL=plain-value" in argv
-    workdir_index = argv.index("--workdir")
-    assert argv[workdir_index + 1]
-    # Sandbox name directly before the "--" separator.
-    assert argv[argv.index("--") - 1] == "agents-proj"
-    assert argv[-1] == SHELL_SCRIPT
-
-
-def test_build_shell_argv_wraps_shell_words_like_exec(tmp_path):
-    workspace = _config(tmp_path)
-    launch = shell_launch_for_workspace(str(workspace), environ={"HOME": "/home/u"})
-    argv = build_shell_argv(Path("/usr/bin/msb"), "agents-proj", launch)
-    # GREETING contains $HOME: it is a shell word, exported by the wrapper
-    # that build_exec_args builds around the command.
-    joined = " ".join(argv)
-    assert 'export GREETING="hello $HOME"' in joined
-    assert 'exec "$@"' in joined
-    # The wrapper wraps the shell script, which stays one argument.
-    assert SHELL_SCRIPT in argv[-1]
-
-
-def test_build_shell_argv_matches_exec_argv(tmp_path):
-    _config(tmp_path)
-    config = parse_config({})
-    merged, _shell_words = merged_env(config, (), {}, environ={"HOME": "/home/u"})
-    expected = build_exec_args(
-        "agents-proj",
-        ["sh", "-c", SHELL_SCRIPT],
-        env={**TERMINAL_ENV, **merged} or None,
-        shell_env=None,
-        workdir="/home/u/proj",
-        tty=True,
-    )
-    launch = ShellLaunch(
-        env={**TERMINAL_ENV, **merged}, shell_env=frozenset(), workdir="/home/u/proj"
-    )
-    argv = build_shell_argv(Path("/usr/bin/msb"), "agents-proj", launch)
-    assert argv[1:] == expected
-
-
-# ---- launch spec -----------------------------------------------------------
 
 
 def _write_config(workspace: Path, text: bytes) -> Path:
@@ -176,143 +118,6 @@ def _child_script(tmp_path: Path, body: str) -> list[str]:
     script = tmp_path / "child.py"
     script.write_text(body)
     return [sys.executable, str(script)]
-
-
-def test_pty_process_echoes_input(tmp_path):
-    async def scenario():
-        argv = _child_script(
-            tmp_path,
-            "import sys\n"
-            "line = sys.stdin.readline()\n"
-            "sys.stdout.write(line.upper())\n"
-            "sys.stdout.flush()\n",
-        )
-        proc = await PtyProcess.spawn(argv, 80, 24)
-        await asyncio.sleep(0.2)
-        await proc.write(b"ping\n")
-        while True:
-            data = await asyncio.wait_for(proc.read(), 5)
-            if b"PING" in data:
-                break
-            if not data:
-                break
-        await proc.terminate()
-        return data
-
-    data = asyncio.run(scenario())
-    assert b"PING" in data
-
-
-def test_pty_process_reports_initial_size(tmp_path):
-    async def scenario():
-        argv = _child_script(
-            tmp_path,
-            "import os, sys\n"
-            "size = os.get_terminal_size(0)\n"
-            "sys.stdout.write(f'{size.columns}x{size.lines}\\n')\n"
-            "sys.stdout.flush()\n",
-        )
-        proc = await PtyProcess.spawn(argv, 123, 45)
-        await asyncio.sleep(0.3)
-        await proc.terminate()
-        return proc
-
-    asyncio.run(scenario())
-
-
-def test_pty_process_reports_initial_size_check(tmp_path):
-    async def scenario():
-        argv = _child_script(
-            tmp_path,
-            "import os, sys\n"
-            "size = os.get_terminal_size(0)\n"
-            "sys.stdout.write(f'{size.columns}x{size.lines}\\n')\n"
-            "sys.stdout.flush()\n",
-        )
-        proc = await PtyProcess.spawn(argv, 123, 45)
-        data = b""
-        while b"x" not in data:
-            chunk = await asyncio.wait_for(proc.read(), 5)
-            if not chunk:
-                break
-            data += chunk
-        await proc.terminate()
-        return data
-
-    data = asyncio.run(scenario())
-    assert b"123x45" in data
-
-
-def test_pty_process_resize_sends_sigwinch(tmp_path):
-    async def scenario():
-        argv = _child_script(
-            tmp_path,
-            "import os, signal, sys\n"
-            "def handler(signum, frame):\n"
-            "    size = os.get_terminal_size(0)\n"
-            "    os.write(1, f'WINCH {size.columns}x{size.lines}\\n'.encode())\n"
-            "signal.signal(signal.SIGWINCH, handler)\n"
-            "os.write(1, b'ready\\n')\n"
-            "while True:\n"
-            "    signal.pause()\n",
-        )
-        proc = await PtyProcess.spawn(argv, 80, 24)
-        data = b""
-        while b"ready" not in data:
-            data += await asyncio.wait_for(proc.read(), 5)
-        await proc.resize(111, 33)
-        while b"WINCH" not in data:
-            chunk = await asyncio.wait_for(proc.read(), 5)
-            if not chunk:
-                break
-            data += chunk
-        await proc.terminate()
-        return data
-
-    data = asyncio.run(scenario())
-    assert b"WINCH 111x33" in data
-
-
-def test_pty_process_eof_after_child_exit_is_empty_bytes(tmp_path):
-    async def scenario():
-        argv = _child_script(tmp_path, "print('bye')\n")
-        proc = await PtyProcess.spawn(argv, 80, 24)
-        await proc.wait()
-        # A read after the child exited gives b"" (EIO mapped on Linux).
-        deadline = time.monotonic() + 5
-        data = b""
-        while time.monotonic() < deadline:
-            chunk = await proc.read()
-            if not chunk:
-                return True
-            data += chunk
-        return False
-
-    assert asyncio.run(scenario())
-
-
-def test_pty_process_terminate_kills_ignoring_child(tmp_path, monkeypatch):
-    monkeypatch.setattr("agent_circus.webshell.KILL_GRACE_S", 0.3)
-
-    async def scenario():
-        argv = _child_script(
-            tmp_path,
-            "import signal\n"
-            "signal.signal(signal.SIGHUP, signal.SIG_IGN)\n"
-            "print('ignoring')\n"
-            "while True:\n"
-            "    signal.pause()\n",
-        )
-        proc = await PtyProcess.spawn(argv, 80, 24)
-        await asyncio.sleep(0.3)
-        await asyncio.wait_for(proc.terminate(), 5)  # must not hang
-        code = await proc.wait()
-        return code is not None
-
-    assert asyncio.run(scenario())
-
-
-# ---- token -----------------------------------------------------------------
 
 
 def test_token_file_created_with_private_modes(tmp_path):
@@ -472,12 +277,73 @@ ECHO_CHILD = (
 SLEEP_CHILD = "import time; print('up', flush=True); time.sleep(30)"
 
 
+class PipedShellProcess:
+    """A :class:`ShellProcess` over plain pipes (no PTY needed).
+
+    The ShellManager tests need a real interactive child process; the
+    gateway session is covered by the SDK tests, so this helper plays
+    the session with an asyncio subprocess.
+
+    :param process: The spawned child process.
+    """
+
+    def __init__(self, process: asyncio.subprocess.Process) -> None:
+        self.process = process
+        self._terminated = False
+
+    async def read(self) -> bytes:
+        """Return the next output chunk, or ``b""`` at the end."""
+        assert self.process.stdout is not None
+        data = await self.process.stdout.read(65536)
+        return data
+
+    async def write(self, data: bytes) -> None:
+        """Send input to the child."""
+        if self.process.stdin is None or self.process.stdin.is_closing():
+            return
+        self.process.stdin.write(data)
+        await self.process.stdin.drain()
+
+    async def resize(self, cols: int, rows: int) -> None:
+        """No terminal attached; sizes are ignored."""
+        return
+
+    async def wait(self) -> int | None:
+        """Return the child's exit code."""
+        return await self.process.wait()
+
+    async def terminate(self) -> None:
+        """End the child; idempotent."""
+        if self._terminated:
+            return
+        self._terminated = True
+        try:
+            self.process.terminate()
+        except ProcessLookupError:
+            pass
+        try:
+            await asyncio.wait_for(self.process.wait(), 5)
+        except TimeoutError:
+            self.process.kill()
+            await self.process.wait()
+
+
+async def _spawn_piped(argv: list[str], _cols: int, _rows: int) -> PipedShellProcess:
+    """Spawn *argv* with pipes and wrap it in a shell process."""
+    process = await asyncio.create_subprocess_exec(
+        *argv,
+        stdin=asyncio.subprocess.PIPE,
+        stdout=asyncio.subprocess.PIPE,
+    )
+    return PipedShellProcess(process)
+
+
 def _sleep_spawn():
     """Return a spawn factory that starts the 30 s sleeper child."""
     argv = [sys.executable, "-c", SLEEP_CHILD]
 
     async def spawn(sandbox, workspace, cols, rows):
-        return await PtyProcess.spawn(list(argv), cols, rows)
+        return await _spawn_piped(argv, cols, rows)
 
     return spawn
 
@@ -491,7 +357,7 @@ def _env_spawn(name: str, value: str):
     ]
 
     async def spawn(sandbox, workspace, cols, rows):
-        return await PtyProcess.spawn(list(argv), cols, rows)
+        return await _spawn_piped(argv, cols, rows)
 
     return spawn
 
@@ -509,7 +375,7 @@ class RecordingManager:
             self.factory_calls.append((sandbox, workspace))
             if not self.spawns_allowed:
                 raise RuntimeError("spawns are off")
-            return await PtyProcess.spawn(list(argv), cols, rows)
+            return await _spawn_piped(argv, cols, rows)
 
         options: dict[str, Any] = {
             "token": "secret-token",

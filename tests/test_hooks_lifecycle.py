@@ -362,10 +362,33 @@ def test_hooks_show_output_unless_quiet(tmp_path):
     for quiet, expected in ((False, False), (True, True)):
         FakeInvoker.behavior = {"check_stdout": "provision new\n"}
         invoker = cast(MsbInvoker, FakeInvoker(Path("/fake")))
+        gateway = CallsGateway(invoker.run, FakeInvoker.behavior)
+        # Record which runner the quiet flag picks: quiet mode captures
+        # through gateway.exec, live mode streams through
+        # gateway.exec_pass_through. The defaults bind the loop
+        # variables so the closures do not share them.
+        runner_used: list[str] = []
+        real_exec = gateway.exec
+
+        async def exec_capture(
+            name, command, *, _real_exec=real_exec, _runner_used=runner_used, **kwargs
+        ):
+            _runner_used.append("exec")
+            return await _real_exec(name, command, **kwargs)
+
+        async def pass_through(name, command, *, _runner_used=runner_used, **kwargs):
+            _runner_used.append("exec_pass_through")
+            FakeInvoker.behavior.setdefault("hook_runs", []).append(
+                ("provision", command[-1], {})
+            )
+            return 0
+
+        gateway.exec = exec_capture
+        gateway.exec_pass_through = pass_through
         ok = asyncio.run(
             cli_module._ensure_hooks(
-                cli_module._guest_exec("sbx", invoker, None),
-                cli_module._guest_exec_pass_through("sbx", invoker, None),
+                cli_module._guest_exec("sbx", invoker, gateway),
+                cli_module._guest_exec_pass_through("sbx", invoker, gateway),
                 config,
                 "sbx",
                 tmp_path,
@@ -375,9 +398,9 @@ def test_hooks_show_output_unless_quiet(tmp_path):
             )
         )
         assert ok
-        ((hook, mode, kwargs),) = FakeInvoker.behavior["hook_runs"]
+        ((hook, mode, _kwargs),) = FakeInvoker.behavior["hook_runs"]
         assert (hook, mode) == ("provision", "ensure")
-        assert kwargs["capture_output"] is quiet
+        assert runner_used[-1] == ("exec_pass_through" if not expected else "exec")
 
 
 def test_required_provision_failure_skips_startup_and_daemons_and_exits_1(
