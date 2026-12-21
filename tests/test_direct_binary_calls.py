@@ -41,6 +41,31 @@ ALLOWED_SPAWNERS = frozenset(
     }
 )
 
+#: Reason each allowed spawner keeps its direct calls. The plan file
+#: (``plan-msb-python-sdk.md``) is git-ignored, so the reasons live
+#: here and the plan table mirrors them. ``msb.py`` and ``msb_sdk.py``
+#: own the shared invoker and gateway infrastructure and need no row.
+SPAWNER_REASONS: dict[str, str] = {
+    "cli.py": (
+        "the ``msb`` passthrough command replaces the process with msb "
+        "(``os.execv``); the SDK cannot hand over the terminal, the "
+        "signals, and the exit code"
+    ),
+    "exec_.py": (
+        "keeps the shared exec helpers (argv builders, stdin pump "
+        "chunks); the binary exec pumps were removed in Phase 6"
+    ),
+    "skills_installer.py": (
+        "the interactive ``skills`` CLI run needs a real terminal for "
+        "its prompts and runs as one subprocess; the gateway "
+        "attach/exec_piped migration is pending"
+    ),
+    "webshell.py": (
+        "keeps the ShellProcess protocol glue after the PTY proxy "
+        "removal; it spawns no host process itself"
+    ),
+}
+
 #: Modules allowed to *reference* the reduced invoker or the argv
 #: builders of the remaining calls without spawning the binary.
 ALLOWED_INVOKER_USERS = ALLOWED_SPAWNERS | {
@@ -182,20 +207,18 @@ def test_invoker_users_are_limited_to_the_allowed_modules():
         )
 
 
-def test_direct_spawners_keep_their_plan_reason():
-    """The allowlist stays in sync with the plan's remaining calls.
+def test_direct_spawners_keep_their_reason():
+    """Every allowed spawner carries a documented reason.
 
-    A module that spawns processes must appear in the plan's
-    "Remaining binary calls" table or carry a documented reason, so a
-    new direct call cannot enter the codebase silently.
+    A module that spawns processes must have an entry in
+    :data:`SPAWNER_REASONS`, so a new direct call cannot enter the
+    codebase silently.
     """
-    plan = Path(__file__).parent.parent / "plan-msb-python-sdk.md"
-    plan_text = plan.read_text(encoding="utf-8")
     for name in sorted(ALLOWED_SPAWNERS - {"msb.py", "msb_sdk.py"}):
-        module = name.removesuffix(".py")
-        assert module in plan_text or name in plan_text, (
-            f"{name} spawns processes but the plan does not mention "
-            f"{module}; add the row or the reason to the plan"
+        reason = SPAWNER_REASONS.get(name)
+        assert reason, (
+            f"{name} spawns processes but has no reason in "
+            "SPAWNER_REASONS; add the reason (and the plan table row)"
         )
 
 
