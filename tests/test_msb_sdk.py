@@ -1990,6 +1990,159 @@ class TestAcpStream:
         assert elapsed < 30.0, f"session took {elapsed:.1f}s of a 60 s grace"
 
 
+class TestExecPiped:
+    def test_exec_piped_forwards_stdin_and_output(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The piped exec forwards host stdin and writes the output out."""
+        gateway, piped_handle, sandbox = acp_sdk(
+            monkeypatch,
+            [("stdout", b"hi\n"), ("stderr", b"noise\n"), ("exited", b"", 5)],
+        )
+        out = io.BytesIO()
+        err = io.BytesIO()
+
+        code = run_async(
+            gateway.exec_piped(
+                "a", ["cat"], stdin=io.BytesIO(b"IN\n"), stdout=out, stderr=err
+            )
+        )
+
+        assert code == 5
+        assert piped_handle.sink.written == [b"IN\n"]
+        assert piped_handle.sink.closed
+        assert out.getvalue() == b"hi\n"
+        assert err.getvalue() == b"noise\n"
+        # The stream opens with a piped stdin and without a TTY.
+        ((_, kwargs),) = [(a, k) for a, k in sandbox.exec_calls]
+        assert kwargs["stdin"] == microsandbox.Stdin.pipe()
+        assert not kwargs.get("tty")
+        assert not piped_handle.killed
+
+    def test_exec_piped_delivers_output_after_stdin_eof(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Output the guest writes after stdin EOF still arrives.
+
+        The sink closes at EOF, but the output pump keeps running and
+        there is no grace kill: a command that keeps working with its
+        stdin at ``</dev/null`` runs to its end.
+        """
+        sdk = make_fake_sdk()
+        piped_handle = LateOutputHandle()
+
+        class Handle2(FakeSandboxHandle):
+            async def exec_stream(self, cmd, args=None, **kwargs):
+                self.calls.append(("exec_stream", (cmd, args)))
+                self.exec_calls.append(((cmd, args), kwargs))
+                return piped_handle
+
+        handle = Handle2(sandbox_info("a", "running"))
+        sdk.sandboxes["a"] = handle
+        gateway = make_gateway(monkeypatch, sdk)
+        out = io.BytesIO()
+
+        code = run_async(
+            gateway.exec_piped(
+                "a",
+                ["sh", "-c", "sleep 8; echo done"],
+                stdin=io.BytesIO(b""),
+                stdout=out,
+                stderr=io.BytesIO(),
+            )
+        )
+
+        assert code == 0
+        assert out.getvalue() == b"done\n"
+        assert piped_handle.sink.closed
+        assert not piped_handle.killed
+
+    def test_exec_piped_kills_the_guest_when_stdout_breaks(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A broken host stdout stops the session and kills the guest."""
+        gateway, piped_handle, _sandbox = acp_sdk(
+            monkeypatch, [("stdout", b"x\n"), ("exited", b"", 0)]
+        )
+
+        code = run_async(
+            gateway.exec_piped(
+                "a",
+                ["cat"],
+                stdin=io.BytesIO(b""),
+                stdout=BrokenStdout(),
+                stderr=io.BytesIO(),
+            )
+        )
+
+        assert code == 0
+        assert piped_handle.killed
+
+    def test_exec_piped_rejects_an_empty_command(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        sdk = make_fake_sdk()
+        gateway = make_gateway(monkeypatch, sdk)
+
+        with pytest.raises(ValueError, match="empty"):
+            run_async(gateway.exec_piped("a", []))
+
+
+class LateOutputHandle:
+    """A fake SDK handle whose guest writes output after stdin EOF.
+
+    The stdout event and the exit code come only after the stdin sink
+    closed and a short delay, so the test covers a command that keeps
+    working with stdin at EOF (no grace kill may cut it short).
+
+    :param reply: The stdout bytes the guest writes late.
+    :param delay: Seconds between the sink close and the output.
+    """
+
+    def __init__(self, reply: bytes = b"done\n", delay: float = 0.05) -> None:
+        self.sink = FakeExecSink()
+        self.reply = reply
+        self.delay = delay
+        self.killed = False
+        self._events = [
+            SimpleNamespace(event_type="stdout", data=self.reply, code=None),
+            SimpleNamespace(event_type="exited", data=b"", code=0),
+        ]
+        self._next_event_index = 0
+
+    def take_stdin(self) -> FakeExecSink:
+        return self.sink
+
+    async def kill(self) -> None:
+        self.killed = True
+
+    def _take_event(self) -> Any:
+        """Pop the next queued event, or ``None`` when the channel is empty."""
+        if self._next_event_index < len(self._events):
+            event = self._events[self._next_event_index]
+            self._next_event_index += 1
+            return event
+        return None
+
+    def __aiter__(self) -> Any:
+        return self._iterate()
+
+    async def _iterate(self) -> Any:
+        # The guest starts producing only after its stdin ended.
+        while not self.sink.closed:
+            await asyncio.sleep(0.005)
+        await asyncio.sleep(self.delay)
+        while (event := self._take_event()) is not None:
+            yield event
+
+    async def wait(self) -> tuple[int, bool]:
+        # One shared channel: drain the events the iteration has not
+        # read yet, then report the exit code.
+        while self._take_event() is not None:
+            pass
+        return (0, True)
+
+
 class TestVolumesAndImages:
     def test_volumes_convert_to_agent_circus_volume_info(
         self, monkeypatch: pytest.MonkeyPatch

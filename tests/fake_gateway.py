@@ -121,6 +121,12 @@ class FakeGateway:
         #: Bytes written to the pass-through stdout and stderr streams.
         self.pass_through_stdout: bytes = b""
         self.pass_through_stderr: bytes = b""
+        #: Recorded piped exec calls, one dict per ``exec_piped()``.
+        self.exec_piped_calls: list[dict[str, Any]] = []
+        #: Exit code the ``exec_piped()`` calls return.
+        self.exec_piped_code: int = 0
+        #: Recorded attach calls, one dict per ``attach()``.
+        self.attach_calls: list[dict[str, Any]] = []
         #: Recorded copy calls as ``(name, host_path, guest_path)``.
         self.copy_calls: list[tuple[str, str, str]] = []
         #: Exceptions for successive ``copy_file()`` calls; the last one
@@ -334,19 +340,40 @@ class FakeGateway:
         user: str | None = None,
     ) -> int:
         """Record the call and return the configured exit code."""
-        self.exec_calls.append(
+        self.attach_calls.append(
             {
                 "name": name,
                 "command": list(command),
                 "env": dict(env or {}),
                 "workdir": workdir,
                 "user": user,
-                "stdin_bytes": None,
-                "timeout": None,
-                "check": False,
             }
         )
         return 0
+
+    async def exec_piped(
+        self,
+        name: str,
+        command: Sequence[str],
+        *,
+        env: Mapping[str, str] | None = None,
+        workdir: str | None = None,
+        user: str | None = None,
+        stdin: Any = None,
+        stdout: Any = None,
+        stderr: Any = None,
+    ) -> int:
+        """Record the call and return the configured exit code."""
+        self.exec_piped_calls.append(
+            {
+                "name": name,
+                "command": list(command),
+                "env": dict(env or {}),
+                "workdir": workdir,
+                "user": user,
+            }
+        )
+        return self.exec_piped_code
 
     async def open_shell(
         self,

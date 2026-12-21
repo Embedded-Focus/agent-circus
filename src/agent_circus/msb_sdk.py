@@ -262,6 +262,192 @@ async def _kill_best_effort(handle: Any) -> None:
         logger.debug("ACP stream kill failed (already ended?): %s", e)
 
 
+async def _forward_piped_stream(
+    handle: Any,
+    *,
+    operation: str,
+    stdin: Any,
+    stdout: Any,
+    stderr: Any,
+    observer: Callable[[str, bytes], None] | None = None,
+    grace_seconds: float | None = None,
+) -> int:
+    """Pump one ``exec_stream`` session with a piped stdin to the host.
+
+    Shared by the ACP stream and the piped exec: a reader thread
+    forwards the host stdin to the guest sink (the sink closes at EOF,
+    so the guest sees the end of its input), stdout events are written
+    to *stdout* chunk by chunk, and stderr events go to *stderr*
+    (``None`` discards them). The guest's exit code comes from the
+    stream's ``exited`` event; the handle has one event channel, so
+    ``wait()`` runs only after the stream ended, if a code is still
+    missing.
+
+    *grace_seconds* bounds the wait after stdin EOF: a guest that is
+    still alive when it expires is killed and the session reports 0
+    (the ACP rule). ``None`` waits without a limit, so a long command
+    with stdin at EOF runs to its end (the piped exec rule). A host
+    side that goes away (a broken stdout, a stdin read error) kills
+    the guest and reports 0 in both modes.
+
+    :param handle: SDK ``ExecHandle`` of the ``Stdin.pipe()`` stream.
+    :param operation: Operation name for the error messages.
+    :param stdin: Host stdin (binary).
+    :param stdout: Host stdout (binary).
+    :param stderr: Sink for guest stderr chunks (binary), or ``None``.
+    :param observer: Optional callback for exact stream chunks, called
+        with the direction (``client-to-agent``, ``agent-to-client``,
+        ``agent-stderr``).
+    :param grace_seconds: Seconds between stdin EOF and the kill;
+        ``None`` waits without a limit.
+    :returns: The guest exit code; 0 when the host side went away.
+    :raises MsbCommandError: If the stream fails.
+    """
+    loop = asyncio.get_running_loop()
+    sink = handle.take_stdin()
+    host_gone = asyncio.Event()
+    chunks: asyncio.Queue[bytes | None] = asyncio.Queue()
+    # The exit code rides the stream itself: the "exited" event is
+    # the last one the output pump reads ("failed" ends the stream
+    # without a code). The handle has one event channel, so the
+    # pump must be the only reader while it iterates; wait() runs
+    # after the stream ended, if a code is still missing.
+    exit_code: list[int | None] = [None]
+
+    def _read_host_stdin() -> None:
+        """Read the host stdin in a thread; queue chunks for the pump."""
+        try:
+            read = getattr(stdin, "read1", None) or stdin.read
+            while True:
+                chunk = read(COPY_CHUNK)
+                if not chunk:
+                    break
+                _queue_chunk(loop, chunks, host_gone, chunk)
+        except (OSError, ValueError):
+            loop.call_soon_threadsafe(host_gone.set)
+        finally:
+            _queue_chunk(loop, chunks, host_gone, None)
+
+    reader = threading.Thread(target=_read_host_stdin, name="exec-stdin", daemon=True)
+    reader.start()
+
+    async def pump_stdin() -> None:
+        """Forward queued host chunks to the guest sink.
+
+        At host stdin EOF the sink is closed so the guest sees the
+        end of its input; the output pump keeps running, so output the
+        guest writes after EOF still reaches the host.
+        """
+        while True:
+            chunk = await chunks.get()
+            if chunk is None or host_gone.is_set():
+                break
+            if observer is not None:
+                observer("client-to-agent", chunk)
+            await sink.write(chunk)
+        if not host_gone.is_set():
+            await _close_sink_best_effort(sink)
+
+    async def pump_output() -> None:
+        """Write guest stdout out, route stderr to the sink, and
+        take the exit code from the stream end."""
+        async for event in handle:
+            if event.event_type == "exited":
+                exit_code[0] = event.code
+                continue
+            if not event.data:
+                continue
+            data = bytes(event.data)
+            if event.event_type == "stdout":
+                if observer is not None:
+                    observer("agent-to-client", data)
+                try:
+                    stdout.write(data)
+                    stdout.flush()
+                except (OSError, ValueError):
+                    # The pump runs in the loop, so the event can be
+                    # set directly; a thread would need the safe
+                    # call below.
+                    host_gone.set()
+                    return
+            elif event.event_type == "stderr":
+                if observer is not None:
+                    observer("agent-stderr", data)
+                if stderr is not None:
+                    try:
+                        stderr.write(data)
+                        stderr.flush()
+                    except (OSError, ValueError):
+                        pass
+
+    stdin_task = asyncio.create_task(pump_stdin())
+    output_task = asyncio.create_task(pump_output())
+    done, _pending = await asyncio.wait(
+        {stdin_task, output_task}, return_when=asyncio.FIRST_COMPLETED
+    )
+    # The guest gets the grace period (when one is set) to exit on its
+    # own: the stream end (which carries the exit code) or a host-side
+    # failure ends the wait. After the grace period the guest is
+    # killed and the session reports 0. Only tasks that can still end
+    # the wait are awaited, so a finished output pump cannot turn the
+    # wait into a busy spin while the exit code lags.
+    host_gone_task: asyncio.Task[bool] = asyncio.create_task(host_gone.wait())
+    deadline = None if grace_seconds is None else loop.time() + grace_seconds
+    while not output_task.done() and not host_gone.is_set():
+        if deadline is not None and loop.time() >= deadline:
+            break
+        pending = [t for t in (output_task, host_gone_task) if not t.done()]
+        if not pending:
+            break
+        timeout = None if deadline is None else max(deadline - loop.time(), 0.0)
+        await asyncio.wait(
+            pending, timeout=timeout, return_when=asyncio.FIRST_COMPLETED
+        )
+    if host_gone.is_set() or not output_task.done():
+        # The host side went away (a broken stdout or a stdin read
+        # error), or the grace period expired with the guest still
+        # running: kill the guest and report 0. One kill covers
+        # both cases, so the guest is never killed twice.
+        await _kill_best_effort(handle)
+        # Give the output pump a moment to flush the stream end, so
+        # no final bytes are dropped, then stop the pumps and the
+        # host-gone waiter (it never completes on its own; the
+        # event may simply never be set).
+        await asyncio.wait({output_task}, timeout=1.0)
+        for task in (stdin_task, output_task, host_gone_task):
+            if not task.done():
+                task.cancel()
+        await asyncio.gather(
+            stdin_task, output_task, host_gone_task, return_exceptions=True
+        )
+        return 0
+    # The stream ended with the guest exit. Stop the stdin pump (it
+    # is blocked on the queue when the host was still sending) and
+    # the host-gone waiter.
+    for task in (stdin_task, host_gone_task):
+        if not task.done():
+            task.cancel()
+    await asyncio.gather(stdin_task, host_gone_task, return_exceptions=True)
+    if stdin_task not in done:
+        # The guest output ended while the host was still sending:
+        # the stdin pump is stopped now, so close the sink here.
+        await _close_sink_best_effort(sink)
+    code = exit_code[0]
+    if code is None:
+        # The stream ended without an "exited" event. The iteration
+        # is over, so wait() no longer competes for the shared
+        # event channel. The wait is bounded by the grace budget,
+        # so a handle that never answers cannot hold the session.
+        try:
+            code = await asyncio.wait_for(_wait_exit_code(handle), grace_seconds)
+        except TimeoutError:
+            await _kill_best_effort(handle)
+            return 0
+        except MicrosandboxError as e:
+            raise _map_error(operation, e) from e
+    return int(code)
+
+
 class ShellSession:
     """One browser shell session over the SDK ``exec_stream``.
 
@@ -736,6 +922,19 @@ class MsbGateway(Protocol):
         stderr: Any = None,
     ) -> int: ...
 
+    async def exec_piped(
+        self,
+        name: str,
+        command: Sequence[str],
+        *,
+        env: Mapping[str, str] | None = None,
+        workdir: str | None = None,
+        user: str | None = None,
+        stdin: Any = None,
+        stdout: Any = None,
+        stderr: Any = None,
+    ) -> int: ...
+
     async def attach(
         self,
         name: str,
@@ -1204,6 +1403,74 @@ class MsbSdkGateway:
         except MicrosandboxError as e:
             raise _map_error("exec", e) from e
 
+    async def exec_piped(
+        self,
+        name: str,
+        command: Sequence[str],
+        *,
+        env: Mapping[str, str] | None = None,
+        workdir: str | None = None,
+        user: str | None = None,
+        stdin: Any = None,
+        stdout: Any = None,
+        stderr: Any = None,
+    ) -> int:
+        """Run a guest command with the host stdin piped through.
+
+        The non-interactive ``agent-circus exec`` path on the sdk
+        backend: attach needs a TTY on the host side (it connects the
+        terminal to a guest PTY), so a command without one runs as a
+        piped ``exec_stream`` session instead. Host stdin is forwarded
+        to the guest, the sink closes at EOF, and stdout and stderr
+        chunks are written to the host streams as they arrive. The
+        guest command runs to its end: there is no grace kill after
+        stdin EOF, so a long command with ``</dev/null`` finishes. A
+        broken host stdout (nothing can be delivered anymore) kills
+        the guest and reports 0. Unlike the cli backend's ``msb exec
+        --tty``, the piped mode does not echo the input back (a PTY
+        echoes; a pipe does not).
+
+        :param name: Sandbox name.
+        :param command: Command and arguments.
+        :param env: Per-execution guest environment overrides.
+        :param workdir: Guest working directory.
+        :param user: Guest user.
+        :param stdin: Host stdin (binary); defaults to
+            :data:`sys.stdin.buffer`.
+        :param stdout: Host stdout (binary); defaults to
+            :data:`sys.stdout.buffer`.
+        :param stderr: Host stderr (binary); defaults to
+            :data:`sys.stderr.buffer`.
+        :returns: The guest command's exit code; 0 when the host
+            stdout broke.
+        :raises MsbCommandError: If the SDK call fails.
+        """
+        if not command:
+            raise ValueError("command must not be empty")
+        host_stdin = sys.stdin.buffer if stdin is None else stdin
+        host_stdout = sys.stdout.buffer if stdout is None else stdout
+        host_stderr = sys.stderr.buffer if stderr is None else stderr
+        try:
+            sb: Any = await _sdk().Sandbox.get(name)
+            handle: Any = await sb.exec_stream(
+                command[0],
+                list(command[1:]),
+                cwd=workdir,
+                user=user,
+                env=dict(env) if env else None,
+                stdin=_sdk().Stdin.pipe(),
+            )
+        except MicrosandboxError as e:
+            raise _map_error("exec", e) from e
+        return await _forward_piped_stream(
+            handle,
+            operation="exec",
+            stdin=host_stdin,
+            stdout=host_stdout,
+            stderr=host_stderr,
+            grace_seconds=None,
+        )
+
     async def read_log(
         self, name: str, command: Sequence[str], *, timeout: float
     ) -> ExecOutcome:
@@ -1366,7 +1633,6 @@ class MsbSdkGateway:
             raise ValueError("command must not be empty")
         host_stdin = sys.stdin.buffer if stdin is None else stdin
         host_stdout = sys.stdout.buffer if stdout is None else stdout
-        loop = asyncio.get_running_loop()
         try:
             sb: Any = await _sdk().Sandbox.get(name)
             handle: Any = await sb.exec_stream(
@@ -1379,151 +1645,15 @@ class MsbSdkGateway:
             )
         except MicrosandboxError as e:
             raise _map_error("exec --stream", e) from e
-        sink = handle.take_stdin()
-        host_gone = asyncio.Event()
-        chunks: asyncio.Queue[bytes | None] = asyncio.Queue()
-        # The exit code rides the stream itself: the "exited" event is
-        # the last one the output pump reads ("failed" ends the stream
-        # without a code). The handle has one event channel, so the
-        # pump must be the only reader while it iterates; wait() runs
-        # after the stream ended, if a code is still missing.
-        exit_code: list[int | None] = [None]
-
-        def _read_host_stdin() -> None:
-            """Read the host stdin in a thread; queue chunks for the pump."""
-            try:
-                read = getattr(host_stdin, "read1", None) or host_stdin.read
-                while True:
-                    chunk = read(COPY_CHUNK)
-                    if not chunk:
-                        break
-                    _queue_chunk(loop, chunks, host_gone, chunk)
-            except (OSError, ValueError):
-                loop.call_soon_threadsafe(host_gone.set)
-            finally:
-                _queue_chunk(loop, chunks, host_gone, None)
-
-        reader = threading.Thread(
-            target=_read_host_stdin, name="acp-stdin", daemon=True
+        return await _forward_piped_stream(
+            handle,
+            operation="exec --stream",
+            stdin=host_stdin,
+            stdout=host_stdout,
+            stderr=stderr,
+            observer=observer,
+            grace_seconds=grace_seconds,
         )
-        reader.start()
-
-        async def pump_stdin() -> None:
-            """Forward queued host chunks to the guest sink.
-
-            At host stdin EOF the sink is closed so the guest sees the
-            end of its input; the output pump keeps running, so a reply
-            the guest writes after EOF still reaches the host.
-            """
-            while True:
-                chunk = await chunks.get()
-                if chunk is None or host_gone.is_set():
-                    break
-                if observer is not None:
-                    observer("client-to-agent", chunk)
-                await sink.write(chunk)
-            if not host_gone.is_set():
-                await _close_sink_best_effort(sink)
-
-        async def pump_output() -> None:
-            """Write guest stdout out, route stderr to the sink, and
-            take the exit code from the stream end."""
-            async for event in handle:
-                if event.event_type == "exited":
-                    exit_code[0] = event.code
-                    continue
-                if not event.data:
-                    continue
-                data = bytes(event.data)
-                if event.event_type == "stdout":
-                    if observer is not None:
-                        observer("agent-to-client", data)
-                    try:
-                        host_stdout.write(data)
-                        host_stdout.flush()
-                    except (OSError, ValueError):
-                        # The pump runs in the loop, so the event can be
-                        # set directly; a thread would need the safe
-                        # call below.
-                        host_gone.set()
-                        return
-                elif event.event_type == "stderr":
-                    if observer is not None:
-                        observer("agent-stderr", data)
-                    if stderr is not None:
-                        try:
-                            stderr.write(data)
-                            stderr.flush()
-                        except (OSError, ValueError):
-                            pass
-
-        stdin_task = asyncio.create_task(pump_stdin())
-        output_task = asyncio.create_task(pump_output())
-        done, _pending = await asyncio.wait(
-            {stdin_task, output_task}, return_when=asyncio.FIRST_COMPLETED
-        )
-        # The guest gets the grace period to exit on its own: the
-        # stream end (which carries the exit code) or a host-side
-        # failure ends the wait. After the grace period the guest is
-        # killed and the session reports 0. Only tasks that can still
-        # end the wait are awaited, so a finished output pump cannot
-        # turn the wait into a busy spin while the exit code lags.
-        host_gone_task: asyncio.Task[bool] = asyncio.create_task(host_gone.wait())
-        deadline = loop.time() + grace_seconds
-        while (
-            not output_task.done() and not host_gone.is_set() and loop.time() < deadline
-        ):
-            pending = [t for t in (output_task, host_gone_task) if not t.done()]
-            if not pending:
-                break
-            await asyncio.wait(
-                pending,
-                timeout=max(deadline - loop.time(), 0.0),
-                return_when=asyncio.FIRST_COMPLETED,
-            )
-        if host_gone.is_set() or not output_task.done():
-            # The host side went away (a broken stdout or a stdin read
-            # error), or the grace period expired with the guest still
-            # running: kill the guest and report 0. One kill covers
-            # both cases, so the guest is never killed twice.
-            await _kill_best_effort(handle)
-            # Give the output pump a moment to flush the stream end, so
-            # no final bytes are dropped, then stop the pumps and the
-            # host-gone waiter (it never completes on its own; the
-            # event may simply never be set).
-            await asyncio.wait({output_task}, timeout=1.0)
-            for task in (stdin_task, output_task, host_gone_task):
-                if not task.done():
-                    task.cancel()
-            await asyncio.gather(
-                stdin_task, output_task, host_gone_task, return_exceptions=True
-            )
-            return 0
-        # The stream ended with the guest exit. Stop the stdin pump (it
-        # is blocked on the queue when the host was still sending) and
-        # the host-gone waiter.
-        for task in (stdin_task, host_gone_task):
-            if not task.done():
-                task.cancel()
-        await asyncio.gather(stdin_task, host_gone_task, return_exceptions=True)
-        if stdin_task not in done:
-            # The guest output ended while the host was still sending:
-            # the stdin pump is stopped now, so close the sink here.
-            await _close_sink_best_effort(sink)
-        code = exit_code[0]
-        if code is None:
-            # The stream ended without an "exited" event. The iteration
-            # is over, so wait() no longer competes for the shared
-            # event channel. The wait is bounded by the grace budget,
-            # so a handle that never answers cannot hold the session.
-            try:
-                code = await asyncio.wait_for(_wait_exit_code(handle), grace_seconds)
-            except TimeoutError:
-                await _kill_best_effort(handle)
-                return 0
-            except MicrosandboxError as e:
-                raise _map_error("exec --stream", e) from e
-        return int(code)
 
     async def copy_file(self, name: str, host_path: str, guest_path: str) -> None:
         """Copy one host file into the guest, the ``msb copy`` analogue.

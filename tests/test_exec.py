@@ -16,6 +16,7 @@ from types import SimpleNamespace
 from typing import ClassVar
 
 import pytest
+from fake_gateway import FakeGateway
 from typer.testing import CliRunner
 
 import agent_circus.cli as cli_module
@@ -432,6 +433,50 @@ def test_exec_boots_sandbox_when_not_running(tmp_path, fake_msb):
     run_calls = [c for c in FakeInvoker.behavior["calls"] if c[0] == "run"]
     assert len(run_calls) == 1
     assert run_calls[0][run_calls[0].index("--name") + 1] == name
+
+
+def _running_sandbox_list(behavior: dict, tmp_path) -> str:
+    """Make the fake msb report the workspace sandbox as running."""
+    name = sandbox_name_for_workspace(tmp_path)
+    behavior["stdout"] = json.dumps([{"name": name, "status": "Running"}])
+    return name
+
+
+def test_exec_sdk_backend_pipes_without_a_tty(tmp_path, fake_msb, monkeypatch):
+    """Without a TTY the sdk exec runs as a piped stream, not attach.
+
+    attach connects the host terminal to a guest PTY and waits for it;
+    a script or a pipeline (no TTY on stdin or stdout) would hang.
+    """
+    monkeypatch.setenv("AGENT_CIRCUS_MSB_BACKEND", "sdk")
+    gateway = FakeGateway()
+    monkeypatch.setattr(cli_module, "create_gateway", lambda b: gateway)
+    _running_sandbox_list(fake_msb, tmp_path)
+
+    result = runner.invoke(
+        app, ["exec", "--workspace", str(tmp_path), "--", "sh", "-c", "echo hi"]
+    )
+
+    assert result.exit_code == 0
+    assert [c["command"] for c in gateway.exec_piped_calls] == [["sh", "-c", "echo hi"]]
+    assert gateway.attach_calls == []
+
+
+def test_exec_sdk_backend_attaches_with_a_tty(tmp_path, fake_msb, monkeypatch):
+    """With a TTY on stdin and stdout the sdk exec runs attach (G13)."""
+    monkeypatch.setenv("AGENT_CIRCUS_MSB_BACKEND", "sdk")
+    gateway = FakeGateway()
+    monkeypatch.setattr(cli_module, "create_gateway", lambda b: gateway)
+    _running_sandbox_list(fake_msb, tmp_path)
+    monkeypatch.setattr(cli_module, "_host_tty", lambda: True)
+
+    result = runner.invoke(
+        app, ["exec", "--workspace", str(tmp_path), "--", "sh", "-c", "echo hi"]
+    )
+
+    assert result.exit_code == 0
+    assert [c["command"] for c in gateway.attach_calls] == [["sh", "-c", "echo hi"]]
+    assert gateway.exec_piped_calls == []
 
 
 def test_build_write_trust_args_single_dir():

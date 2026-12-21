@@ -2275,6 +2275,19 @@ def _guest_exec(
     return run
 
 
+def _host_tty() -> bool:
+    """Return whether the host terminal is attached to stdin and stdout.
+
+    The sdk backend runs the interactive exec through attach, which
+    connects the host terminal to a guest PTY; a pipe or a file on
+    either side would hang the session, so such a command runs as a
+    piped stream instead.
+
+    :returns: ``True`` when both stdin and stdout are TTYs.
+    """
+    return sys.stdin.isatty() and sys.stdout.isatty()
+
+
 def _guest_exec_pass_through(
     name: str,
     invoker: MsbInvoker,
@@ -6061,24 +6074,42 @@ def exec_(
                     ),
                 )
         elif gateway is not None:
-            # The SDK attach (G13): the native call connects the host
-            # terminal to a guest PTY and returns the exit code. The
-            # trace collectors are host-side processes and start the
-            # same way.
             if trace_session is not None:
                 trace_session.start_collectors(invoker.binary, name)
             command, literal_env = exec_command_with_env(
                 cmd, env=env_map or None, shell_env=shell_env or None
             )
-            returncode = run_async(
-                gateway.attach(
-                    name,
-                    command,
-                    env=literal_env or None,
-                    workdir=guest_workdir,
-                    user=user,
+            if _host_tty():
+                # The SDK attach (G13): the native call connects the
+                # host terminal to a guest PTY and returns the exit
+                # code. The trace collectors are host-side processes
+                # and start the same way.
+                returncode = run_async(
+                    gateway.attach(
+                        name,
+                        command,
+                        env=literal_env or None,
+                        workdir=guest_workdir,
+                        user=user,
+                    )
                 )
-            )
+            else:
+                # Attach needs a TTY on the host side; without one it
+                # hangs. Run the command as a piped stream instead: the
+                # host stdin is forwarded, the output is written out as
+                # it arrives, and the guest exit code is returned.
+                returncode = run_async(
+                    gateway.exec_piped(
+                        name,
+                        command,
+                        env=literal_env or None,
+                        workdir=guest_workdir,
+                        user=user,
+                        stdin=sys.stdin.buffer,
+                        stdout=sys.stdout.buffer,
+                        stderr=sys.stderr.buffer,
+                    )
+                )
         else:
             if trace_session is None:
                 returncode = subprocess.run(argv, check=False).returncode
