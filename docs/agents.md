@@ -26,7 +26,7 @@ agent-circus exec -- codex
 mounted at the same absolute path as on the host, so file paths agree
 between your editor and the agent.
 
-agent-circus installs the harnesses from definitions; the four built-ins
+agent-circus installs the harnesses from definitions; the five built-ins
 and their versions are described in
 [Harnesses](harnesses.md#the-built-in-harnesses). They bring:
 
@@ -37,6 +37,8 @@ and their versions are described in
   with the `claude-agent-acp` ACP adapter
 - [Codex](https://github.com/openai/codex) (OpenAI), with the `codex-acp`
   ACP adapter
+- [Mistral Vibe](https://github.com/mistralai/mistral-vibe) (Mistral AI),
+  which has ACP support built in
 
 Editors and IDEs connect to the agents through the
 [Agent Client Protocol](https://agentclientprotocol.com/) (ACP). In ACP mode,

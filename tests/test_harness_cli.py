@@ -148,7 +148,7 @@ def test_harness_install_skips_cached_layers_without_sandbox(
     calls, _state = patched_cli
     workspace = tmp_path / "ws"
     workspace.mkdir()
-    for name in ("claude-code", "codex", "opencode", "pi"):
+    for name in ("claude-code", "codex", "mistral-vibe", "opencode", "pi"):
         selection = _selection(tmp_path)
         selected = selection.get(name)
         assert selected is not None
@@ -165,7 +165,7 @@ def test_harness_install_skips_cached_layers_without_sandbox(
     assert result.exit_code == 0, result.output
     assert calls["base_loaded"] == 0
     assert calls["installer_runs"] == 0
-    assert result.output.count("cached (") == 4
+    assert result.output.count("cached (") == 5
 
 
 def test_harness_install_installs_missing_layers(
@@ -183,7 +183,13 @@ def test_harness_install_installs_missing_layers(
     assert result.exit_code == 0, result.output
     assert calls["base_loaded"] == 1
     assert calls["installer_runs"] == 1
-    assert calls["installed"] == ["claude-code", "codex", "opencode", "pi"]
+    assert calls["installed"] == [
+        "claude-code",
+        "codex",
+        "mistral-vibe",
+        "opencode",
+        "pi",
+    ]
     assert "installing ..." in result.output
 
 

@@ -91,8 +91,9 @@ base = "ghcr.io/embedded-focus/agent-circus-base:1"  # the published base
                                         # override it with --pull
 
 [harnesses]
-# enabled = ["pi", "opencode", "claude-code", "codex"]  # default: all four
-                                        # built-in harnesses; see "Harnesses"
+# enabled = ["pi", "opencode", "claude-code", "codex",
+#            "mistral-vibe"]      # default: all five
+                                  # built-in harnesses; see "Harnesses"
 
 [harnesses.codex.versions]
 # codex = "0.176.0"                     # pin a version key of the harness

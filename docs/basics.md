@@ -105,7 +105,7 @@ vendor-specific integrations:
 - [ACP — Agent Client Protocol](https://agentclientprotocol.com/) connects
   editors and IDEs to coding agents through a shared client protocol.
   The image contains an ACP entry point for every harness (`opencode acp`,
-  `pi-acp`, `claude-agent-acp`, `codex-acp`); see
+  `pi-acp`, `claude-agent-acp`, `codex-acp`, `vibe-acp`); see
   [Setting up Editors to Work with ACP](agents.md#setting-up-editors-to-work-with-acp).
 - [MCP — Model Context Protocol](https://modelcontextprotocol.io/) connects
   agents to tools, services, and contextual data sources. The agents

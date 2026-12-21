@@ -26,7 +26,7 @@ licenses of some agents require.
 
 ## The Built-in Harnesses
 
-Four definitions ship with agent-circus:
+Five definitions ship with agent-circus:
 
 | Harness | What it brings |
 | --- | --- |
@@ -34,14 +34,15 @@ Four definitions ship with agent-circus:
 | `opencode` | [OpenCode](https://opencode.ai/) (SST), which has ACP support built in |
 | `claude-code` | [Claude Code](https://github.com/anthropics/claude-code) (Anthropic) and the `claude-agent-acp` ACP adapter |
 | `codex` | [Codex](https://github.com/openai/codex) (OpenAI) and the `codex-acp` ACP adapter |
+| `mistral-vibe` | [Mistral Vibe](https://github.com/mistralai/mistral-vibe) (Mistral AI), which has ACP support built in |
 
-`agent-circus harness list` shows the four with their source, versions,
+`agent-circus harness list` shows the five with their source, versions,
 and layer state.
 
 ## Selection and Version Pins
 
 The `[harnesses]` table selects the harnesses and pins their versions.
-By default all four built-ins are enabled. The keys:
+By default all five built-ins are enabled. The keys:
 
 ``` toml
 [harnesses]
@@ -140,14 +141,19 @@ sandbox, in a **copy** of the definition folder. The contract:
 
 The npm-based built-ins install with `npm ci` (when the lockfile
 matches the pins) or `npm install --save-exact`, then verify with the
-recorded versions.
+recorded versions. `mistral-vibe` installs from PyPI instead: `uv sync`
+with the frozen `uv.lock` (or `uv add` for a pin or `latest`), into a
+`.venv` below the prefix, and records the installed version the same
+way.
 
 ### Lockfiles and .npmrc
 
 A `package-lock.json` pins the npm dependency tree of the harness, and
 `.npmrc` can carry npm settings such as registry or script permissions.
 Both are part of the definition and go into the layer key, so a change
-to either builds a new layer. The maintainer script
+to either builds a new layer. The PyPI-based `mistral-vibe` definition
+ships a `pyproject.toml` and a `uv.lock` instead of npm files; they
+enter the layer key the same way. The maintainer script
 `scripts/update_templates.py` (see
 [Operations](operations.md#updating-versions-maintainers)) keeps the
 lockfiles in step with the pinned versions.
@@ -244,7 +250,7 @@ printf '{"myagent": "%s", "myagent-acp": "%s"}\n' \
 
 Add the definition folder files (`package.json`, `package-lock.json`)
 for the two npm packages, list `myagent` under `[harnesses] enabled`
-(the default selection covers only the four built-ins), then run
+(the default selection covers only the five built-ins), then run
 `agent-circus up`:
 
 ``` toml

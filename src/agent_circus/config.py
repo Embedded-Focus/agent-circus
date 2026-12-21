@@ -407,7 +407,13 @@ DAEMON_NAME_PATTERN = re.compile(r"^[a-z0-9][a-z0-9-]{0,39}$")
 _ENV_NAME_PATTERN = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 
 #: Built-in harnesses selected when ``[harnesses] enabled`` is not set.
-DEFAULT_HARNESSES: tuple[str, ...] = ("claude-code", "codex", "opencode", "pi")
+DEFAULT_HARNESSES: tuple[str, ...] = (
+    "claude-code",
+    "codex",
+    "mistral-vibe",
+    "opencode",
+    "pi",
+)
 
 #: Harness names: lower case, digits, and "-", at most 40 characters.
 HARNESS_NAME_PATTERN = re.compile(r"[a-z0-9][a-z0-9-]{0,39}")
