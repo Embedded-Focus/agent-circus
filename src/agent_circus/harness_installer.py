@@ -32,7 +32,6 @@ from agent_circus.msb_sdk import (
     create_gateway,
     exec_outcome_from_completed,
     run_async,
-    sdk_backend_selected,
 )
 from agent_circus.oci.blobs import BlobCache
 from agent_circus.sandbox import (
@@ -279,9 +278,7 @@ def run_harness_installer(
             # Pin the same binary the invoker uses, so the SDK runtime
             # and the cli-backend binary calls share one runtime home
             # ([msb] binary, MSB_PATH, or the wheel bundle).
-            gateway = (
-                create_gateway(str(invoker.binary)) if sdk_backend_selected() else None
-            )
+            gateway = create_gateway(str(invoker.binary))
             return run_async(
                 _run_locked(
                     invoker,

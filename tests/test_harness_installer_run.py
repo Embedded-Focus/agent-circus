@@ -103,8 +103,17 @@ def _completed(args: list[str], code: int = 0) -> Any:
     return subprocess.CompletedProcess(args, code, stdout="[]", stderr="")
 
 
-def test_run_with_no_jobs_does_nothing(builtins, cache) -> None:
+def test_run_with_no_jobs_does_nothing(
+    builtins, cache, monkeypatch: pytest.MonkeyPatch
+) -> None:
     invoker = FakeInvoker([])
+    from conftest import CallsGateway
+
+    import agent_circus.harness_installer as installer_module
+
+    monkeypatch.setattr(
+        installer_module, "create_gateway", lambda b: CallsGateway(invoker.run)
+    )
     records = run_harness_installer(
         cast(MsbInvoker, invoker),
         AgentCircusConfig(),
@@ -119,7 +128,13 @@ def test_run_with_no_jobs_does_nothing(builtins, cache) -> None:
     assert invoker.calls == []
 
 
-def test_run_boots_with_installer_settings(builtins, cache, tmp_path: Path) -> None:
+def test_run_boots_with_installer_settings(
+    builtins, cache, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from conftest import CallsGateway
+
+    import agent_circus.harness_installer as installer_module
+
     key = _key_for(cache, builtins, "pi")
     invoker = FakeInvoker(
         [
@@ -132,6 +147,12 @@ def test_run_boots_with_installer_settings(builtins, cache, tmp_path: Path) -> N
             _completed([]),
         ]
     )
+    gateways: list[CallsGateway] = []
+    monkeypatch.setattr(
+        installer_module,
+        "create_gateway",
+        lambda b: gateways.append(CallsGateway(invoker.run)) or gateways[-1],
+    )
     records = run_harness_installer(
         cast(MsbInvoker, invoker),
         AgentCircusConfig(),
@@ -143,17 +164,15 @@ def test_run_boots_with_installer_settings(builtins, cache, tmp_path: Path) -> N
         environ=_installer_environ(tmp_path),
     )
     assert len(records) == 1
-    run_args = next(call for call in invoker.calls if call[0] == "run")
-    assert run_args[run_args.index("--name") + 1] == INSTALLER_SANDBOX_NAME
-    assert run_args[-1] == "localhost/agent-circus-base:abc"
-    assert run_args[run_args.index("--memory") + 1] == "4G"
-    assert run_args[run_args.index("--cpus") + 1] == "2"
-    assert run_args[run_args.index("--root-disk") + 1] == "16G"
-    volumes = [
-        run_args[index + 1] for index, arg in enumerate(run_args) if arg == "--volume"
-    ]
-    assert f"{cache.staging_dir}:/harness-input:ro" in volumes
-    assert f"{cache.incoming_dir}:/harness-output" in volumes
+    boot = gateways[0].boot_calls[0]
+    assert boot["name"] == INSTALLER_SANDBOX_NAME
+    assert boot["image"] == "localhost/agent-circus-base:abc"
+    assert boot["memory_mib"] == 4096
+    assert boot["cpus"] == 2
+    assert boot["root_disk_size_mib"] == 16384
+    mounts = boot["mounts"]
+    assert (f"{cache.staging_dir}", "/harness-input", True) in mounts
+    assert (f"{cache.incoming_dir}", "/harness-output", False) in mounts
 
 
 def _simulated_boot(
@@ -184,6 +203,13 @@ def test_run_installs_jobs_in_order_and_returns_records(
         [_completed([]), _completed([]), fake_exec, fake_exec, _completed([])]
     )
     started: list[str] = []
+    from conftest import CallsGateway
+
+    import agent_circus.harness_installer as installer_module
+
+    monkeypatch.setattr(
+        installer_module, "create_gateway", lambda b: CallsGateway(invoker.run)
+    )
     records = run_harness_installer(
         cast(MsbInvoker, invoker),
         AgentCircusConfig(),
@@ -205,7 +231,9 @@ def test_run_installs_jobs_in_order_and_returns_records(
     assert len(exec_calls) == 2
 
 
-def test_run_removes_sandbox_after_success(builtins, cache, tmp_path: Path) -> None:
+def test_run_removes_sandbox_after_success(
+    builtins, cache, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     key = _key_for(cache, builtins, "pi")
     invoker = FakeInvoker(
         [
@@ -217,6 +245,13 @@ def test_run_removes_sandbox_after_success(builtins, cache, tmp_path: Path) -> N
             )[1],
             _completed([]),
         ]
+    )
+    from conftest import CallsGateway
+
+    import agent_circus.harness_installer as installer_module
+
+    monkeypatch.setattr(
+        installer_module, "create_gateway", lambda b: CallsGateway(invoker.run)
     )
     run_harness_installer(
         cast(MsbInvoker, invoker),
@@ -233,13 +268,21 @@ def test_run_removes_sandbox_after_success(builtins, cache, tmp_path: Path) -> N
     assert invoker.calls[-1] == build_remove_args(INSTALLER_SANDBOX_NAME, force=True)
 
 
-def test_run_removes_sandbox_after_failure(builtins, cache, tmp_path: Path) -> None:
+def test_run_removes_sandbox_after_failure(
+    builtins, cache, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     key = _key_for(cache, builtins, "pi")
     invoker = FakeInvoker(
         [_completed([]), _completed([]), _completed([], code=10), _completed([])]
     )
+    from conftest import CallsGateway
+
+    import agent_circus.harness_installer as installer_module
     from agent_circus.exceptions import HarnessInstallError
 
+    monkeypatch.setattr(
+        installer_module, "create_gateway", lambda b: CallsGateway(invoker.run)
+    )
     with pytest.raises(HarnessInstallError, match=r"install\.sh failed"):
         run_harness_installer(
             cast(MsbInvoker, invoker),
@@ -257,8 +300,10 @@ def test_run_removes_sandbox_after_failure(builtins, cache, tmp_path: Path) -> N
 
 
 def test_run_stops_at_first_failure_and_keeps_earlier_layers(
-    builtins, cache, tmp_path: Path
+    builtins, cache, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    import agent_circus.harness_installer as installer_module
+
     key_pi = _key_for(cache, builtins, "pi")
     key_codex = _key_for(cache, builtins, "codex")
     from agent_circus.exceptions import HarnessInstallError
@@ -275,6 +320,11 @@ def test_run_stops_at_first_failure_and_keeps_earlier_layers(
 
     invoker = FakeInvoker(
         [_completed([]), _completed([]), fake_exec, fake_exec, _completed([])]
+    )
+    from conftest import CallsGateway
+
+    monkeypatch.setattr(
+        installer_module, "create_gateway", lambda b: CallsGateway(invoker.run)
     )
     with pytest.raises(HarnessInstallError) as excinfo:
         run_harness_installer(
@@ -315,6 +365,13 @@ def test_run_removes_leftover_installer_sandbox(
             _completed([]),
             _completed([]),
         ]
+    )
+    from conftest import CallsGateway
+
+    import agent_circus.harness_installer as installer_module
+
+    monkeypatch.setattr(
+        installer_module, "create_gateway", lambda b: CallsGateway(invoker.run)
     )
     run_harness_installer(
         cast(MsbInvoker, invoker),
@@ -363,7 +420,10 @@ def test_run_reports_busy_lock(builtins, cache, tmp_path: Path) -> None:
         assert invoker.calls == []
 
 
-def test_run_detects_definition_change(builtins, cache, tmp_path: Path) -> None:
+def test_run_detects_definition_change(
+    builtins, cache, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import agent_circus.harness_installer as installer_module
     from agent_circus.exceptions import HarnessInstallError
 
     key = _key_for(cache, builtins, "pi")
@@ -372,6 +432,11 @@ def test_run_detects_definition_change(builtins, cache, tmp_path: Path) -> None:
         "#!/bin/sh\n# changed\n"
     )
     invoker = FakeInvoker([])
+    from conftest import CallsGateway
+
+    monkeypatch.setattr(
+        installer_module, "create_gateway", lambda b: CallsGateway(invoker.run)
+    )
     with pytest.raises(HarnessInstallError, match="changed during the install"):
         run_harness_installer(
             cast(MsbInvoker, invoker),
@@ -387,7 +452,9 @@ def test_run_detects_definition_change(builtins, cache, tmp_path: Path) -> None:
     assert not [call for call in invoker.calls if call[0] in ("run", "exec")]
 
 
-def test_run_reports_timeout(builtins, cache, tmp_path: Path) -> None:
+def test_run_reports_timeout(
+    builtins, cache, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     from agent_circus.exceptions import HarnessInstallError
 
     key = _key_for(cache, builtins, "pi")
@@ -398,6 +465,13 @@ def test_run_reports_timeout(builtins, cache, tmp_path: Path) -> None:
             MsbCommandError("timeout", returncode=1),
             _completed([]),
         ]
+    )
+    from conftest import CallsGateway
+
+    import agent_circus.harness_installer as installer_module
+
+    monkeypatch.setattr(
+        installer_module, "create_gateway", lambda b: CallsGateway(invoker.run)
     )
     with pytest.raises(HarnessInstallError, match="pi"):
         run_harness_installer(
@@ -412,14 +486,24 @@ def test_run_reports_timeout(builtins, cache, tmp_path: Path) -> None:
         )
     # The log of the failed harness is moved into the cache.
     assert not (cache.incoming_dir / f"{key}.log").exists()
+    import agent_circus.harness_installer as installer_module
 
 
-def test_run_reports_missing_log_with_stderr(builtins, cache, tmp_path: Path) -> None:
+def test_run_reports_missing_log_with_stderr(
+    builtins, cache, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     from agent_circus.exceptions import HarnessInstallError
 
     key = _key_for(cache, builtins, "pi")
     failed = subprocess_completed(args=[], code=3, stderr="boom")
     invoker = FakeInvoker([_completed([]), _completed([]), failed, _completed([])])
+    from conftest import CallsGateway
+
+    import agent_circus.harness_installer as installer_module
+
+    monkeypatch.setattr(
+        installer_module, "create_gateway", lambda b: CallsGateway(invoker.run)
+    )
     with pytest.raises(HarnessInstallError, match="boom") as excinfo:
         run_harness_installer(
             cast(MsbInvoker, invoker),
@@ -492,7 +576,6 @@ def test_run_sdk_backend_boots_and_installs_through_the_gateway(
             return gateway
 
     factory = FakeSdkGatewayFactory()
-    monkeypatch.setenv("AGENT_CIRCUS_MSB_BACKEND", "sdk")
     monkeypatch.setattr(installer_module, "create_gateway", factory)
     original_exec = gateway.exec
 

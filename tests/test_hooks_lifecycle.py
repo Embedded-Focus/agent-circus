@@ -9,6 +9,7 @@ from types import SimpleNamespace
 from typing import ClassVar, cast
 
 import pytest
+from conftest import CallsGateway
 from harness_helpers import builtin_selection
 from typer.testing import CliRunner
 
@@ -188,6 +189,9 @@ def fake_msb(monkeypatch, tmp_path):
             }
         }
     )
+    fake_gateway = CallsGateway(FakeInvoker(Path("/fake")).run, FakeInvoker.behavior)
+    monkeypatch.setattr(cli_module, "create_gateway", lambda b: fake_gateway)
+    FakeInvoker.behavior["gateway"] = fake_gateway
     return FakeInvoker.behavior
 
 
@@ -475,14 +479,13 @@ def test_hook_run_passes_env_workdir_and_mode(tmp_path, fake_msb):
     fake_msb["check_stdout"] = "provision new\n"
     result = runner.invoke(app, ["up", "--workspace", str(tmp_path)])
     assert result.exit_code == 0
+    gateway = fake_msb["gateway"]
     run_calls = [
-        c
-        for c in fake_msb["calls"]
-        if c[0] == "exec" and c[-2:] == ["provision", "ensure"]
+        (c, e)
+        for c, e in zip(gateway.exec_calls, gateway.exec_envs)
+        if c[-2:] == ["provision", "ensure"]
     ]
     assert len(run_calls) == 1
-    args = run_calls[0]
-    envs = [args[i + 1] for i, a in enumerate(args) if a == "--env"]
-    assert "FOO=bar" in envs
-    assert args[args.index("--workdir") + 1] == "/tmp"
-    assert args[-2:] == ["provision", "ensure"]
+    command, env = run_calls[0]
+    assert env is not None and env.get("FOO") == "bar"
+    assert command[-2:] == ["provision", "ensure"]

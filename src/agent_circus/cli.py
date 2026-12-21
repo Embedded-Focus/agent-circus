@@ -218,7 +218,6 @@ from .msb_sdk import (
     create_gateway,
     exec_outcome_from_completed,
     run_async,
-    sdk_backend_selected,
 )
 from .oci.blobs import BlobCache, default_blob_cache_dir
 from .oci.platform import host_platform
@@ -748,27 +747,18 @@ def ps(
         print(f"Error: unsupported --format {format_!r} (expected table or json)")
         raise typer.Exit(code=1)
 
-    config, invoker = _resolve_invoker(workspace)
+    config, _invoker = _resolve_invoker(workspace)
     identity = resolve_project_identity(config, workspace)
     try:
-        if sdk_backend_selected():
-            selected = run_async(
-                _ps_via_sdk(
-                    config.binary,
-                    identity,
-                    workspace,
-                    show_all=show_all,
-                    running_only=running_only,
-                )
+        selected = run_async(
+            _ps_via_sdk(
+                config.binary,
+                identity,
+                workspace,
+                show_all=show_all,
+                running_only=running_only,
             )
-        else:
-            sandboxes = _list_sandboxes(invoker, running_only=running_only)
-            if show_all:
-                selected = _collect_all_project_statuses(invoker, sandboxes)
-            else:
-                selected = _collect_workspace_project_status(
-                    invoker, identity, workspace, sandboxes
-                )
+        )
     except AgentCircusError as e:
         print(f"Error: {e}")
         raise typer.Exit(code=1) from e
@@ -1195,13 +1185,8 @@ def volumes(
     config = load_config(workspace)
     binary = resolve_msb_binary(config.binary)
     check_version(binary)
-    invoker = MsbInvoker(binary)
     try:
-        if sdk_backend_selected():
-            volumes = run_async(create_gateway(config.binary).list_volumes())
-        else:
-            result = invoker.run(build_volume_list_args())
-            volumes = parse_volume_list_output(result.stdout)
+        volumes = run_async(create_gateway(config.binary).list_volumes())
     except (MsbCommandError, ConfigurationError) as e:
         print(f"Error: {e}")
         raise typer.Exit(code=1) from e
@@ -1248,16 +1233,12 @@ def _dashboard_backend(config: AgentCircusConfig | None) -> MsbGateway | None:
 
     The sdk backend shares one gateway between the dashboard collector
     and the proxy resolver, so both read through the pinned binary in
-    the running loop. The cli backend returns ``None``, which keeps the
-    worker-thread invoker calls.
+    the running loop.
 
     :param config: Loaded configuration, or ``None`` when unreadable.
-    :returns: The SDK gateway, or ``None`` on the cli backend.
-    :raises AgentCircusError: If the binary cannot be resolved on the
-        sdk backend.
+    :returns: The SDK gateway.
+    :raises AgentCircusError: If the binary cannot be resolved.
     """
-    if not sdk_backend_selected():
-        return None
     return create_gateway(config.binary if config else None)
 
 
@@ -1393,12 +1374,7 @@ def remove(
     for target in targets:
         sandbox_name = target.identity.sandbox_name
         try:
-            if sdk_backend_selected():
-                run_async(
-                    create_gateway(_config.binary).remove(sandbox_name, force=force)
-                )
-            else:
-                invoker.run(build_remove_args(sandbox_name, force=force))
+            run_async(create_gateway(_config.binary).remove(sandbox_name, force=force))
         except AgentCircusError as e:
             typer.echo(f"Error: {e}", err=True)
             raise typer.Exit(code=1) from e
@@ -1920,17 +1896,14 @@ def _collect_prune_inputs(
     :returns: The inputs for :func:`plan_prune`.
     :raises AgentCircusError: When a list call fails.
     """
-    if sdk_backend_selected():
-        return run_async(
-            _prune_inputs_sdk(
-                config.binary if config else None,
-                current_tag,
-                current_keys,
-                legacy,
-            )
+    return run_async(
+        _prune_inputs_sdk(
+            config.binary if config else None,
+            current_tag,
+            current_keys,
+            legacy,
         )
-    binary = resolve_msb_binary(config.binary if config else None)
-    return _prune_inputs(MsbInvoker(binary), current_tag, current_keys, legacy)
+    )
 
 
 async def _prune_inputs_sdk(
@@ -4941,7 +4914,7 @@ def _ensure_sandbox_running(
 
     sandboxes = _list_sandboxes(invoker, running_only=False)
     existing = {s.name: s for s in sandboxes}.get(name)
-    gateway = create_gateway(config.binary) if sdk_backend_selected() else None
+    gateway = create_gateway(config.binary)
     if existing is not None and (existing.status or "").lower() == "running":
         logger.info("Sandbox %s is already running; reusing it.", name)
         run_async(
@@ -5166,7 +5139,7 @@ def _stop_sandbox(invoker: MsbInvoker, config: AgentCircusConfig, name: str) -> 
     :param name: Sandbox name.
     :raises MsbCommandError: If the plain or forced stop fails.
     """
-    gateway = create_gateway(config.binary) if sdk_backend_selected() else None
+    gateway = create_gateway(config.binary)
     guest_exec = _guest_exec(name, invoker, gateway)
 
     async def listed() -> list[SandboxInfo]:
@@ -5390,7 +5363,7 @@ def logs(
         raise typer.Exit(code=1) from e
     name = target.identity.sandbox_name
     _require_running_sandbox(invoker, name)
-    gateway = create_gateway(_config.binary) if sdk_backend_selected() else None
+    gateway = create_gateway(_config.binary)
     if follow:
         run_async(
             _logs_follow(invoker, gateway, name, selected, lines, labels, timestamps)
@@ -5675,7 +5648,7 @@ def start(
         _fail_on_occupied_ports(config)
         _warn_on_occupied_router_port(invoker, name)
     _prepare_ssh_agent(config)
-    gateway = create_gateway(config.binary) if sdk_backend_selected() else None
+    gateway = create_gateway(config.binary)
 
     async def start_and_provision() -> None:
         """Start the sandbox and refresh it, in one event loop."""
@@ -5820,10 +5793,7 @@ def destroy(
             typer.echo("Aborted.")
             raise typer.Exit(code=0)
     try:
-        if sdk_backend_selected():
-            run_async(create_gateway(config.binary).remove(name, force=True))
-        else:
-            invoker.run(build_remove_args(name, force=True))
+        run_async(create_gateway(config.binary).remove(name, force=True))
     except AgentCircusError as e:
         typer.echo(f"Error: {e}", err=True)
         raise typer.Exit(code=1) from e
@@ -6032,7 +6002,7 @@ def exec_(
             user=user,
         ),
     ]
-    gateway = create_gateway(config.binary) if sdk_backend_selected() else None
+    gateway = create_gateway(config.binary)
     returncode = 1
     try:
         if acp:
@@ -6307,7 +6277,7 @@ def daemons_list(
         raise typer.Exit(code=1) from e
     name = target.identity.sandbox_name
     _require_running_sandbox(invoker, name)
-    gateway = create_gateway(config.binary) if sdk_backend_selected() else None
+    gateway = create_gateway(config.binary)
     try:
         result = run_async(
             _guest_exec(name, invoker, gateway)(
@@ -6612,7 +6582,7 @@ def hooks_list(
         raise typer.Exit(code=1) from e
     name = target.identity.sandbox_name
     _require_running_sandbox(invoker, name)
-    gateway = create_gateway(config.binary) if sdk_backend_selected() else None
+    gateway = create_gateway(config.binary)
     try:
         result = run_async(
             _guest_exec(name, invoker, gateway)(
@@ -6692,7 +6662,7 @@ def daemon_start(
     daemon = _require_daemon(config, daemon_name)
     _require_running_sandbox(invoker, name)
     _ensure_shadow_masks(invoker, config, name, workspace, running=True)
-    gateway = create_gateway(config.binary) if sdk_backend_selected() else None
+    gateway = create_gateway(config.binary)
     run_async(_daemon_start_steps(invoker, gateway, name, daemon_name, config, daemon))
 
 
@@ -6751,7 +6721,7 @@ def daemon_stop(
     run_async(
         _run_daemon_script(
             invoker,
-            create_gateway(config.binary) if sdk_backend_selected() else None,
+            create_gateway(config.binary),
             name,
             daemon_name,
             build_stop_script(daemon_name),
@@ -6790,7 +6760,7 @@ def daemon_restart(
     daemon = _require_daemon(config, daemon_name)
     _require_running_sandbox(invoker, name)
     _ensure_shadow_masks(invoker, config, name, workspace, running=True)
-    gateway = create_gateway(config.binary) if sdk_backend_selected() else None
+    gateway = create_gateway(config.binary)
     run_async(
         _daemon_restart_steps(invoker, gateway, name, daemon_name, config, daemon)
     )
@@ -6856,7 +6826,7 @@ def daemon_logs(
     name = target.identity.sandbox_name
     _require_daemon(config, daemon_name)
     _require_running_sandbox(invoker, name)
-    gateway = create_gateway(config.binary) if sdk_backend_selected() else None
+    gateway = create_gateway(config.binary)
     try:
         returncode = run_async(
             _guest_exec_pass_through(name, invoker, gateway)(
@@ -6910,7 +6880,7 @@ def hook_run(
     except ConfigurationError as e:
         typer.echo(f"Error: {e}", err=True)
         raise typer.Exit(code=1) from e
-    gateway = create_gateway(config.binary) if sdk_backend_selected() else None
+    gateway = create_gateway(config.binary)
     guest_exec = _guest_exec(name, invoker, gateway)
     pass_through = _guest_exec_pass_through(name, invoker, gateway)
     ok = run_async(
@@ -6966,7 +6936,7 @@ def hook_logs(
     name = target.identity.sandbox_name
     _require_hook(config, hook_name)
     _require_running_sandbox(invoker, name)
-    gateway = create_gateway(config.binary) if sdk_backend_selected() else None
+    gateway = create_gateway(config.binary)
     try:
         returncode = run_async(
             _guest_exec_pass_through(name, invoker, gateway)(

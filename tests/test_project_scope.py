@@ -79,6 +79,13 @@ def conflict_msb(tmp_path, monkeypatch):
     monkeypatch.setattr(cli_module, "resolve_msb_binary", lambda b: Path("/fake"))
     monkeypatch.setattr(cli_module, "check_version", lambda binary: "0.7.12")
     monkeypatch.setattr(cli_module, "MsbInvoker", FakeInvoker)
+    from conftest import CallsGateway
+
+    monkeypatch.setattr(
+        cli_module,
+        "create_gateway",
+        lambda b: CallsGateway(FakeInvoker(Path("/fake")).run, FakeInvoker.behavior),
+    )
     monkeypatch.setattr(cli_module, "DAEMON_READY_TIMEOUT", 0)
     monkeypatch.setattr(cli_module, "DOCKERD_PROBE_ATTEMPTS", 1)
     return FakeInvoker.behavior

@@ -15,6 +15,7 @@ from types import SimpleNamespace
 from typing import ClassVar, cast
 
 import pytest
+from conftest import CallsGateway
 from harness_helpers import MINIMAL_HARNESS_TOML, builtin_selection, write_definition
 from typer.testing import CliRunner
 
@@ -461,6 +462,11 @@ def fake_msb(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setattr(cli_module, "check_version", lambda binary: "0.7.12")
     monkeypatch.setattr(cli_module, "MsbInvoker", LifecycleFakeInvoker)
     monkeypatch.setattr(cli_module, "DOCKERD_PROBE_ATTEMPTS", 1)
+    fake_gateway = CallsGateway(
+        LifecycleFakeInvoker(Path("/fake")).run, LifecycleFakeInvoker.behavior
+    )
+    monkeypatch.setattr(cli_module, "create_gateway", lambda b: fake_gateway)
+    LifecycleFakeInvoker.behavior["gateway"] = fake_gateway
     return LifecycleFakeInvoker.behavior
 
 
@@ -476,11 +482,9 @@ def test_up_boots_with_agent_config_dir_mounts(isolated_home, fake_msb):
     result = runner.invoke(app, ["up", "--workspace", str(workspace)])
 
     assert result.exit_code == 0
-    run_args = next(c for c in fake_msb["calls"] if c[0] == "run")
-    volumes = [run_args[i + 1] for i, arg in enumerate(run_args) if arg == "--volume"]
-    specs = [tuple(v.split(":", 1)) for v in volumes]
-    assert (str(workspace), "/workspace") in specs
-    assert (str(isolated_home / ".codex"), "/root/.codex") in specs
+    mounts = fake_msb["gateway"].boot_calls[0]["mounts"]
+    assert (str(workspace), "/workspace", False) in mounts
+    assert (str(isolated_home / ".codex"), "/root/.codex", False) in mounts
 
 
 def _calls_contain(calls: list[list[str]], marker: str) -> bool:

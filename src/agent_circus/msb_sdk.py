@@ -30,7 +30,7 @@ import threading
 from collections.abc import Callable, Coroutine, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
-from typing import Any, Literal, Protocol, TypeVar
+from typing import Any, Protocol, TypeVar
 
 import microsandbox
 from microsandbox_core._native import set_runtime_msb_path
@@ -47,13 +47,6 @@ from .msb import remediation_hint, resolve_msb_binary
 from .sandbox import SandboxInfo, SandboxMetrics, VolumeInfo
 
 logger = logging.getLogger(__name__)
-
-#: Values the backend switch accepts during the migration.
-BackendName = Literal["sdk", "cli"]
-
-#: Environment variable that selects the backend during the migration.
-#: Default ``cli`` until Phase 6; removed together with the switch.
-BACKEND_ENV_VAR = "AGENT_CIRCUS_MSB_BACKEND"
 
 T = TypeVar("T")
 
@@ -804,24 +797,6 @@ def _metrics_from_sdk(name: str, sample: Any) -> SandboxMetrics:
         root_used_bytes=sample.upper_used_bytes,
         root_free_bytes=sample.upper_free_bytes,
     )
-
-
-def resolve_backend(environ: Mapping[str, str] | None = None) -> BackendName:
-    """Read the backend switch from the environment.
-
-    :param environ: Mapping to read; defaults to :data:`os.environ`.
-    :returns: ``"sdk"`` or ``"cli"``.
-    :raises ConfigurationError: If the variable holds another value.
-    """
-    source = os.environ if environ is None else environ
-    value = source.get(BACKEND_ENV_VAR, "cli")
-    if value == "sdk":
-        return "sdk"
-    if value != "cli":
-        raise ConfigurationError(
-            f"{BACKEND_ENV_VAR} must be 'sdk' or 'cli', got {value!r}"
-        )
-    return "cli"
 
 
 def run_async(awaitable: Coroutine[Any, Any, T]) -> T:
@@ -1801,12 +1776,3 @@ def create_gateway(config_binary: str | None = None) -> MsbSdkGateway:
     :raises MsbNotFoundError: If no usable binary can be found.
     """
     return MsbSdkGateway(resolve_msb_binary(config_binary))
-
-
-def sdk_backend_selected(environ: Mapping[str, str] | None = None) -> bool:
-    """Return whether the backend switch selects the SDK gateway.
-
-    :param environ: Mapping to read; defaults to :data:`os.environ`.
-    :returns: True when ``AGENT_CIRCUS_MSB_BACKEND`` is ``sdk``.
-    """
-    return resolve_backend(environ) == "sdk"

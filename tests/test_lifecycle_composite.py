@@ -13,6 +13,7 @@ from types import SimpleNamespace
 from typing import ClassVar
 
 import pytest
+from conftest import CallsGateway
 from typer.testing import CliRunner
 
 import agent_circus.cli as cli_module
@@ -93,6 +94,9 @@ def fake_msb(monkeypatch, tmp_path):
             }
         }
     )
+    fake_gateway = CallsGateway(FakeInvoker(Path("/fake")).run, FakeInvoker.behavior)
+    monkeypatch.setattr(cli_module, "create_gateway", lambda b: fake_gateway)
+    FakeInvoker.behavior["gateway"] = fake_gateway
     return FakeInvoker.behavior
 
 
@@ -152,9 +156,10 @@ def messages(records: list[logging.LogRecord], level: int) -> list[str]:
     return [r.getMessage() for r in records if r.levelno >= level]
 
 
-def boot_calls(behavior: dict) -> list[list[str]]:
-    """Return the recorded ``msb run`` calls (the sandbox boots)."""
-    return [c for c in behavior.get("calls", []) if c[0] == "run"]
+def boot_calls(behavior: dict) -> list[dict]:
+    """Return the recorded gateway boot calls (the sandbox boots)."""
+    gateway = behavior.get("gateway")
+    return gateway.boot_calls if gateway is not None else []
 
 
 def running_sandbox_entry(tmp_path: Path, image: str) -> str:
@@ -178,7 +183,7 @@ def test_up_prepares_image_for_new_sandbox_and_boots_with_its_tag(
     assert len(preparations["calls"]) == 1
     boots = boot_calls(fake_msb)
     assert len(boots) == 1
-    assert boots[0][-1] == TAG
+    assert boots[0]["image"] == TAG
 
 
 def test_up_does_not_prepare_image_for_existing_sandbox(

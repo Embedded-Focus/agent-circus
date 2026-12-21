@@ -4,12 +4,12 @@ import contextlib
 import json
 import logging
 import socket
-from itertools import pairwise
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any, ClassVar
+from typing import ClassVar
 
 import pytest
+from conftest import CallsGateway
 from fake_gateway import FakeGateway, sandbox_entry
 from typer.testing import CliRunner
 
@@ -108,7 +108,9 @@ class FakeInvoker:
             )
         if args[0] == "run" and self.behavior.get("run_stderr"):
             raise MsbCommandError(
-                "msb run failed", returncode=1, stderr=self.behavior["run_stderr"]
+                f"msb run --detach failed: {self.behavior['run_stderr']}",
+                returncode=1,
+                stderr=self.behavior["run_stderr"],
             )
         if args[0] == "run" and self.behavior.get("run_error"):
             raise MsbCommandError(self.behavior["run_error"], returncode=1)
@@ -236,6 +238,9 @@ def fake_msb(monkeypatch, tmp_path):
             }
         }
     )
+    fake_gateway = CallsGateway(FakeInvoker(Path("/fake")).run, FakeInvoker.behavior)
+    monkeypatch.setattr(cli_module, "create_gateway", lambda b: fake_gateway)
+    FakeInvoker.behavior["gateway"] = fake_gateway
     return FakeInvoker.behavior
 
 
@@ -423,27 +428,23 @@ def test_up_boots_fresh_sandbox_with_documented_workflow(tmp_path, fake_msb):
     with capture_cli_debug_records() as records:
         result = runner.invoke(app, ["up", "--workspace", str(tmp_path)])
     assert result.exit_code == 0
-    run_calls = [c for c in fake_msb["calls"] if c[0] == "run"]
-    assert len(run_calls) == 1
-    args = run_calls[0]
-    assert args[args.index("--name") + 1] == name
-    assert args[args.index("--memory") + 1] == "4G"
-    assert args[args.index("--volume") + 1] == f"{tmp_path}:/workspace"
-    assert args[args.index("--net") + 1] == "public,private"
-    assert args[args.index("--workdir") + 1] == "/workspace"
-    assert args[args.index("--mount-owned") + 1] == (
-        "/var/lib/docker:kind=disk,size=10G"
-    )
-    assert args[args.index("--init") + 1] == "auto"
-    envs = [args[i + 1] for i, a in enumerate(args) if a == "--env"]
-    assert envs == [
-        f"UV_PROJECT_ENVIRONMENT={UV_PROJECT_ENVIRONMENT_DEFAULT}",
+    boots = fake_msb["gateway"].boot_calls
+    assert len(boots) == 1
+    boot = boots[0]
+    assert boot["name"] == name
+    assert boot["memory_mib"] == 4096
+    assert (str(tmp_path), "/workspace", False) in boot["mounts"]
+    assert boot["network_mode"] == "public,private"
+    assert boot["workdir"] == "/workspace"
+    assert boot["docker_disk_mib"] == 10240
+    assert boot["init"] == "auto"
+    assert boot["env"] == {
+        "UV_PROJECT_ENVIRONMENT": UV_PROJECT_ENVIRONMENT_DEFAULT,
         # From the [env] table of the selected claude-code harness.
-        "NODE_OPTIONS=--max-old-space-size=4096",
-        "CIRCUS_DOCKERD_SHUTDOWN_TIMEOUT=20",
-    ]
-    assert "--detach" in args
-    assert args[-1] == "localhost/agent-circus:aaaaaaaaaaaa"
+        "NODE_OPTIONS": "--max-old-space-size=4096",
+        "CIRCUS_DOCKERD_SHUTDOWN_TIMEOUT": "20",
+    }
+    assert boot["image"] == "localhost/agent-circus:aaaaaaaaaaaa"
     assert any("dockerd is ready" in message for message in debug_messages(records))
 
 
@@ -460,7 +461,6 @@ def test_up_reports_running_project_and_next_step(tmp_path, fake_msb):
 
 def test_up_sdk_backend_boots_through_the_gateway(tmp_path, fake_msb, monkeypatch):
     """The sdk backend maps the same boot settings into gateway.boot()."""
-    monkeypatch.setenv("AGENT_CIRCUS_MSB_BACKEND", "sdk")
     gateway = FakeGateway()
     monkeypatch.setattr(cli_module, "create_gateway", lambda b: gateway)
     name = sandbox_name_for_workspace(tmp_path)
@@ -524,10 +524,8 @@ def test_up_injects_uv_project_environment(tmp_path, fake_msb):
     """The default venv path is persisted in the sandbox environment."""
     result = runner.invoke(app, ["up", "--workspace", str(tmp_path)])
     assert result.exit_code == 0
-    run_calls = [c for c in fake_msb["calls"] if c[0] == "run"]
-    args = run_calls[0]
-    envs = [args[i + 1] for i, a in enumerate(args) if a == "--env"]
-    assert f"UV_PROJECT_ENVIRONMENT={UV_PROJECT_ENVIRONMENT_DEFAULT}" in envs
+    boot = fake_msb["gateway"].boot_calls[0]
+    assert boot["env"]["UV_PROJECT_ENVIRONMENT"] == UV_PROJECT_ENVIRONMENT_DEFAULT
 
 
 def test_up_skips_uv_project_environment_when_disabled(tmp_path, fake_msb):
@@ -537,10 +535,8 @@ def test_up_skips_uv_project_environment_when_disabled(tmp_path, fake_msb):
     (config_dir / "config.toml").write_bytes(b"[uv]\nproject_environment = false\n")
     result = runner.invoke(app, ["up", "--workspace", str(tmp_path)])
     assert result.exit_code == 0
-    run_calls = [c for c in fake_msb["calls"] if c[0] == "run"]
-    args = run_calls[0]
-    envs = [args[i + 1] for i, a in enumerate(args) if a == "--env"]
-    assert not any(e.startswith("UV_PROJECT_ENVIRONMENT=") for e in envs)
+    boot = fake_msb["gateway"].boot_calls[0]
+    assert "UV_PROJECT_ENVIRONMENT" not in boot["env"]
 
 
 def test_up_keeps_env_table_uv_project_environment(tmp_path, fake_msb):
@@ -552,13 +548,8 @@ def test_up_keeps_env_table_uv_project_environment(tmp_path, fake_msb):
     )
     result = runner.invoke(app, ["up", "--workspace", str(tmp_path)])
     assert result.exit_code == 0
-    run_calls = [c for c in fake_msb["calls"] if c[0] == "run"]
-    args = run_calls[0]
-    envs = [args[i + 1] for i, a in enumerate(args) if a == "--env"]
-    assert envs.count("UV_PROJECT_ENVIRONMENT=/root/venvs/workspaces") == 1
-    assert not any(
-        e == f"UV_PROJECT_ENVIRONMENT={UV_PROJECT_ENVIRONMENT_DEFAULT}" for e in envs
-    )
+    boot = fake_msb["gateway"].boot_calls[0]
+    assert boot["env"]["UV_PROJECT_ENVIRONMENT"] == "/root/venvs/workspaces"
 
 
 def test_boot_settings_sdk_maps_shadow_masks_read_only(tmp_path):
@@ -671,7 +662,6 @@ def test_up_sdk_backend_starts_stopped_sandbox_through_the_gateway(
     tmp_path, fake_msb, monkeypatch
 ):
     """An existing stopped sandbox starts through the gateway, like start."""
-    monkeypatch.setenv("AGENT_CIRCUS_MSB_BACKEND", "sdk")
     gateway = FakeGateway()
     monkeypatch.setattr(cli_module, "create_gateway", lambda b: gateway)
     name = sandbox_name_for_workspace(tmp_path)
@@ -691,9 +681,9 @@ def test_up_passes_trust_host_cas_when_configured(tmp_path, fake_msb):
     (config_dir / "config.toml").write_bytes(b"[msb.network]\ntrust_host_cas = true\n")
     result = runner.invoke(app, ["up", "--workspace", str(tmp_path)])
     assert result.exit_code == 0
-    run_calls = [c for c in fake_msb["calls"] if c[0] == "run"]
-    assert len(run_calls) == 1
-    assert "--trust-host-cas" in run_calls[0]
+    boots = fake_msb["gateway"].boot_calls
+    assert len(boots) == 1
+    assert boots[0]["trust_host_cas"] is True
 
 
 def test_up_warns_on_trust_host_cas_drift_when_enabled_but_absent(tmp_path, fake_msb):
@@ -1047,13 +1037,11 @@ def test_up_publishes_configured_port_forwards(tmp_path, fake_msb):
     )
     result = runner.invoke(app, ["up", "--workspace", str(tmp_path)])
     assert result.exit_code == 0
-    run_calls = [c for c in fake_msb["calls"] if c[0] == "run"]
-    assert len(run_calls) == 1
-    args = run_calls[0]
-    assert args[args.index("--port") + 1] == "127.0.0.1:8000:8000"
-    assert args[args.index("--port", args.index("--port") + 1) + 1] == (
-        "0.0.0.0:18080:8080/udp"
-    )
+    boots = fake_msb["gateway"].boot_calls
+    assert len(boots) == 1
+    ports = [(p[0], p[1], p[2], p[3]) for p in boots[0]["ports"]]
+    assert ("127.0.0.1", 8000, 8000, "tcp") in ports
+    assert ("0.0.0.0", 18080, 8080, "udp") in ports
 
 
 def test_up_fails_when_configured_port_is_already_bound(tmp_path, fake_msb):
@@ -1234,24 +1222,25 @@ def test_up_boots_with_git_worktree_mirror_mount(tmp_path, fake_msb, monkeypatch
     (config_dir / "config.toml").write_bytes(b"[git]\nworktree_mirror = true\n")
     result = runner.invoke(app, ["up", "--workspace", str(tmp_path)])
     assert result.exit_code == 0
-    run_calls = [c for c in fake_msb["calls"] if c[0] == "run"]
-    assert len(run_calls) == 1
-    volumes = [
-        run_calls[0][i + 1] for i, arg in enumerate(run_calls[0]) if arg == "--volume"
-    ]
-    assert volumes == [
-        f"{tmp_path}:/workspace",
-        f"{tmp_path}:{tmp_path}",
+    boots = fake_msb["gateway"].boot_calls
+    assert len(boots) == 1
+    boot = boots[0]
+    assert boot["name"] == name
+    # The mirror adds a second share of the workspace at its host path.
+    assert boot["mounts"] == [
+        (str(tmp_path), "/workspace", False),
+        (str(tmp_path), str(tmp_path), False),
         (
-            f"{tmp_path / 'xdg-data/agent-circus/system-skills/.agents/skills'}:"
-            "/root/.agents/skills:ro"
+            str(tmp_path / "xdg-data/agent-circus/system-skills/.agents/skills"),
+            "/root/.agents/skills",
+            True,
         ),
         (
-            f"{tmp_path / 'xdg-data/agent-circus/system-skills/.agents/skills'}:"
-            "/etc/claude-code/.claude/skills:ro"
+            str(tmp_path / "xdg-data/agent-circus/system-skills/.agents/skills"),
+            "/etc/claude-code/.claude/skills",
+            True,
         ),
     ]
-    assert run_calls[0][run_calls[0].index("--name") + 1] == name
 
 
 def test_up_uses_host_path_workdir_with_mirror(tmp_path, fake_msb, monkeypatch):
@@ -1262,8 +1251,7 @@ def test_up_uses_host_path_workdir_with_mirror(tmp_path, fake_msb, monkeypatch):
     (config_dir / "config.toml").write_bytes(b"[git]\nworktree_mirror = true\n")
     result = runner.invoke(app, ["up", "--workspace", str(tmp_path)])
     assert result.exit_code == 0
-    run_call = next(c for c in fake_msb["calls"] if c[0] == "run")
-    assert run_call[run_call.index("--workdir") + 1] == str(tmp_path)
+    assert fake_msb["gateway"].boot_calls[0]["workdir"] == str(tmp_path)
 
 
 def test_up_writes_pi_trust_for_mirror_path(tmp_path, fake_msb, monkeypatch):
@@ -1293,8 +1281,7 @@ def test_up_keeps_explicit_workdir_with_mirror(tmp_path, fake_msb, monkeypatch):
     )
     result = runner.invoke(app, ["up", "--workspace", str(tmp_path)])
     assert result.exit_code == 0
-    run_call = next(c for c in fake_msb["calls"] if c[0] == "run")
-    assert run_call[run_call.index("--workdir") + 1] == "/workspace"
+    assert fake_msb["gateway"].boot_calls[0]["workdir"] == "/workspace"
 
 
 def test_up_warns_on_mount_drift_for_existing_sandbox(tmp_path, fake_msb):
@@ -1359,10 +1346,9 @@ def test_up_mounts_additional_dirs(tmp_path, fake_msb):
     )
     result = runner.invoke(app, ["up", "--workspace", str(tmp_path)])
     assert result.exit_code == 0
-    run_call = next(c for c in fake_msb["calls"] if c[0] == "run")
-    mount_dirs = [run_call[i + 1] for i, a in enumerate(run_call) if a == "--volume"]
-    assert f"{tmp_path / 'shared-libs'}:/workspaces/shared-libs:ro" in mount_dirs
-    assert f"{tmp_path / 'other-project'}:/workspaces/other" in mount_dirs
+    mounts = fake_msb["gateway"].boot_calls[0]["mounts"]
+    assert (str(tmp_path / "shared-libs"), "/workspaces/shared-libs", True) in mounts
+    assert (str(tmp_path / "other-project"), "/workspaces/other", False) in mounts
 
 
 def test_up_fails_when_additional_dir_does_not_exist(tmp_path, fake_msb):
@@ -1592,8 +1578,8 @@ def test_up_boots_without_init_when_none(tmp_path, fake_msb):
     (config_dir / "config.toml").write_bytes(b'[msb.sandbox]\ninit = "none"\n')
     result = runner.invoke(app, ["up", "--workspace", str(tmp_path)])
     assert result.exit_code == 0
-    run_calls = [c for c in fake_msb["calls"] if c[0] == "run"]
-    assert run_calls and "--init" not in run_calls[0]
+    boots = fake_msb["gateway"].boot_calls
+    assert boots and boots[0]["init"] is None
 
 
 def test_up_passes_docker_stop_timeout_env(tmp_path, fake_msb):
@@ -1604,9 +1590,8 @@ def test_up_passes_docker_stop_timeout_env(tmp_path, fake_msb):
     )
     result = runner.invoke(app, ["up", "--workspace", str(tmp_path)])
     assert result.exit_code == 0
-    run_calls = [c for c in fake_msb["calls"] if c[0] == "run"]
-    assert run_calls
-    assert "CIRCUS_DOCKERD_SHUTDOWN_TIMEOUT=30" in run_calls[0]
+    boot = fake_msb["gateway"].boot_calls[0]
+    assert boot["env"]["CIRCUS_DOCKERD_SHUTDOWN_TIMEOUT"] == "30"
 
 
 def test_stop_shuts_down_s6_sandbox_via_init(tmp_path, fake_msb):
@@ -1676,7 +1661,6 @@ def test_stop_skips_probe_when_init_none(tmp_path, fake_msb):
 
 def test_stop_sdk_backend_stops_through_the_gateway(tmp_path, fake_msb, monkeypatch):
     """Without s6 as PID 1, the sdk stop is one graceful gateway call."""
-    monkeypatch.setenv("AGENT_CIRCUS_MSB_BACKEND", "sdk")
     gateway = FakeGateway()
     monkeypatch.setattr(cli_module, "create_gateway", lambda b: gateway)
     existing_workspace_project(fake_msb, tmp_path, status="Running")
@@ -1697,7 +1681,6 @@ def test_stop_sdk_backend_forces_when_s6_shutdown_times_out(
     tmp_path, fake_msb, monkeypatch
 ):
     """The s6 workaround polls the gateway's list, then forces the stop."""
-    monkeypatch.setenv("AGENT_CIRCUS_MSB_BACKEND", "sdk")
     gateway = FakeGateway()
     monkeypatch.setattr(cli_module, "create_gateway", lambda b: gateway)
     name = sandbox_name_for_workspace(tmp_path)
@@ -1793,7 +1776,6 @@ def test_destroy_sdk_backend_removes_through_the_gateway(
     tmp_path, fake_msb, monkeypatch
 ):
     """The sdk backend destroys through gateway.remove(force=True)."""
-    monkeypatch.setenv("AGENT_CIRCUS_MSB_BACKEND", "sdk")
     gateway = FakeGateway()
     monkeypatch.setattr(cli_module, "create_gateway", lambda b: gateway)
     name = existing_workspace_project(fake_msb, tmp_path)
@@ -1958,23 +1940,21 @@ def test_up_with_ssh_boots_with_vsock_route_and_env(tmp_path, fake_msb, ssh_envi
     _enable_ssh(tmp_path)
     result = runner.invoke(app, ["up", "--workspace", str(tmp_path)])
     assert result.exit_code == 0
-    run_calls = [c for c in fake_msb["calls"] if c[0] == "run"]
-    assert len(run_calls) == 1
-    args = run_calls[0]
+    boots = fake_msb["gateway"].boot_calls
+    assert len(boots) == 1
+    boot = boots[0]
     link = agent_link_path()
-    assert args[args.index("--vsock") + 1] == f"{link}:22022"
-    envs = [args[i + 1] for i, a in enumerate(args) if a == "--env"]
-    assert envs == [
-        f"UV_PROJECT_ENVIRONMENT={UV_PROJECT_ENVIRONMENT_DEFAULT}",
+    assert boot["vsock"] == {str(link): 22022}
+    assert boot["env"] == {
+        "UV_PROJECT_ENVIRONMENT": UV_PROJECT_ENVIRONMENT_DEFAULT,
         # From the [env] table of the selected claude-code harness.
-        "NODE_OPTIONS=--max-old-space-size=4096",
-        "CIRCUS_DOCKERD_SHUTDOWN_TIMEOUT=20",
-        "SSH_AUTH_SOCK=/run/ssh-agent.sock",
-        "CIRCUS_SSH_AGENT_VSOCK_PORT=22022",
-    ]
+        "NODE_OPTIONS": "--max-old-space-size=4096",
+        "CIRCUS_DOCKERD_SHUTDOWN_TIMEOUT": "20",
+        "SSH_AUTH_SOCK": "/run/ssh-agent.sock",
+        "CIRCUS_SSH_AGENT_VSOCK_PORT": "22022",
+    }
     # msb rejects --env values with the reserved MSB_ prefix.
-    env_values = [v for k, v in pairwise(args) if k == "--env"]
-    assert not any(v.startswith("MSB_") for v in env_values)
+    assert not any(key.startswith("MSB_") for key in boot["env"])
 
 
 def test_up_with_ssh_fails_without_agent(tmp_path, fake_msb, monkeypatch):
@@ -1989,11 +1969,10 @@ def test_up_with_ssh_fails_without_agent(tmp_path, fake_msb, monkeypatch):
 def test_up_without_ssh_has_no_vsock_route(tmp_path, fake_msb, ssh_environ):
     result = runner.invoke(app, ["up", "--workspace", str(tmp_path)])
     assert result.exit_code == 0
-    run_calls = [c for c in fake_msb["calls"] if c[0] == "run"]
-    assert len(run_calls) == 1
-    args = run_calls[0]
-    assert "--vsock" not in args
-    assert "CIRCUS_SSH_AGENT_VSOCK_PORT" not in args
+    boots = fake_msb["gateway"].boot_calls
+    assert len(boots) == 1
+    assert boots[0]["vsock"] is None
+    assert "CIRCUS_SSH_AGENT_VSOCK_PORT" not in boots[0]["env"]
 
 
 def test_up_with_ssh_warns_when_agent_unreachable(tmp_path, fake_msb, ssh_environ):
@@ -2314,12 +2293,10 @@ def test_up_boots_with_persistent_docker_volume(tmp_path, fake_msb):
     _enable_persistent_docker(tmp_path)
     result = runner.invoke(app, ["up", "--workspace", str(tmp_path)])
     assert result.exit_code == 0
-    run_calls = [c for c in fake_msb["calls"] if c[0] == "run"]
-    assert len(run_calls) == 1
-    args = run_calls[0]
-    idx = args.index("--mount-named")
-    assert args[idx + 1] == f"{vol}:/var/lib/docker:kind=disk,size=10G"
-    assert "--mount-owned" not in args
+    boots = fake_msb["gateway"].boot_calls
+    assert len(boots) == 1
+    assert boots[0]["docker_volume"] == vol
+    assert boots[0]["docker_disk_mib"] == 10240
 
 
 def test_up_reuses_matching_docker_volume(tmp_path, fake_msb):
@@ -2368,9 +2345,10 @@ def test_up_removes_leftover_sandbox_when_docker_volume_in_use(tmp_path, fake_ms
     result = runner.invoke(app, ["up", "--workspace", str(tmp_path)])
     assert result.exit_code == 1
     assert "in use by another" in result.output
-    assert ["remove", "--force", name] in fake_msb["calls"]
-    run_calls = [c for c in fake_msb["calls"] if c[0] == "run"]
-    assert run_calls and "--mount-named" in run_calls[0]
+    gateway = fake_msb["gateway"]
+    assert gateway.remove_calls == [(name, {"force": True})]
+    boots = gateway.boot_calls
+    assert boots and boots[0]["docker_volume"] is not None
 
 
 def test_up_sdk_backend_removes_leftover_sandbox_when_docker_volume_in_use(
@@ -2381,7 +2359,6 @@ def test_up_sdk_backend_removes_leftover_sandbox_when_docker_volume_in_use(
     The SDK error text for an attached volume is only host-verified by
     manual test M12b; the gateway error carries it in its message.
     """
-    monkeypatch.setenv("AGENT_CIRCUS_MSB_BACKEND", "sdk")
     gateway = FakeGateway()
     monkeypatch.setattr(cli_module, "create_gateway", lambda b: gateway)
     name = sandbox_name_for_workspace(tmp_path)
@@ -2411,10 +2388,10 @@ def test_up_without_persist_still_uses_mount_owned(tmp_path, fake_msb):
     _enable_docker(tmp_path)
     result = runner.invoke(app, ["up", "--workspace", str(tmp_path)])
     assert result.exit_code == 0
-    run_calls = [c for c in fake_msb["calls"] if c[0] == "run"]
-    assert len(run_calls) == 1
-    assert "--mount-owned" in run_calls[0]
-    assert "--mount-named" not in run_calls[0]
+    boots = fake_msb["gateway"].boot_calls
+    assert len(boots) == 1
+    assert boots[0]["docker_disk_mib"] == 10240
+    assert boots[0]["docker_volume"] is None
     assert ["volume", "list", "--format", "json"] not in fake_msb["calls"]
 
 
@@ -2519,8 +2496,12 @@ def test_up_registers_daemons_on_new_sandbox(tmp_path, fake_msb):
     assert result.exit_code == 0
     installs = _install_calls(fake_msb)
     assert len(installs) == 1
-    envs = [installs[0][i + 1] for i, a in enumerate(installs[0]) if a == "--env"]
-    assert any(v.startswith("CIRCUS_DAEMON_ENV_WEB=") for v in envs)
+    gateway = fake_msb["gateway"]
+    # The gateway records the bare command list; strip the argv prefix.
+    command = installs[0][installs[0].index("--") + 1 :]
+    index = gateway.exec_calls.index(command)
+    env = gateway.exec_envs[index] or {}
+    assert "CIRCUS_DAEMON_ENV_WEB" in env
     waits = [
         c for c in fake_msb["calls"] if c[0] == "exec" and "TCP:127.0.0.1:4096" in c[-1]
     ]
@@ -2612,27 +2593,26 @@ def test_stop_sync_failure_does_not_block_the_stop(tmp_path, fake_msb):
         json.dumps([{"name": name, "status": "Running"}]),
         json.dumps([{"name": name, "status": "Stopped"}]),
     ]
-    original_run = cli_module.MsbInvoker.run
-    seen_kwargs: dict[str, Any] = {}
+    gateway = fake_msb["gateway"]
+    seen_timeouts: list[float | None] = []
+    real_exec = gateway.exec
 
-    def run_without_sync(self, args, **kwargs):
-        if args[0] == "exec" and args[-1:] == ["sync"]:
-            seen_kwargs.update(kwargs)
-            # The timeout kills the process; invoker.run surfaces that
-            # as MsbCommandError.
+    async def exec_with_failing_sync(sandbox_name, command, **kwargs):
+        if command == ["sync"]:
+            seen_timeouts.append(kwargs.get("timeout"))
             raise MsbCommandError("exec timed out", returncode=-1)
-        return original_run(self, args, **kwargs)
+        return await real_exec(sandbox_name, command, **kwargs)
 
     monkeypatch = pytest.MonkeyPatch()
-    monkeypatch.setattr(cli_module.MsbInvoker, "run", run_without_sync)
+    monkeypatch.setattr(gateway, "exec", exec_with_failing_sync)
     try:
         result = runner.invoke(app, ["stop", "--workspace", str(tmp_path)])
     finally:
         monkeypatch.undo()
 
     assert result.exit_code == 0
-    # The sync's bound lives in the subprocess, not around the thread.
-    assert seen_kwargs.get("timeout") == cli_module.STOP_SYNC_TIMEOUT_S
+    # The sync's bound rides the exec call, so the work really stops.
+    assert seen_timeouts == [cli_module.STOP_SYNC_TIMEOUT_S]
     calls = fake_msb["calls"]
     kill = [i for i, c in enumerate(calls) if c[-3:] == ["sh", "-c", "kill -TERM 1"]]
     assert kill
@@ -2706,10 +2686,9 @@ def test_up_boot_adds_router_port_forward(tmp_path, fake_msb, monkeypatch):
     monkeypatch.setattr(cli_module, "pick_free_port", lambda: 51234)
     result = runner.invoke(app, ["up", "--workspace", str(tmp_path)])
     assert result.exit_code == 0
-    run_calls = [c for c in fake_msb["calls"] if c[0] == "run"]
-    assert len(run_calls) == 1
-    ports = [run_calls[0][i + 1] for i, a in enumerate(run_calls[0]) if a == "--port"]
-    assert "127.0.0.1:51234:7780" in ports
+    boots = fake_msb["gateway"].boot_calls
+    assert len(boots) == 1
+    assert ("127.0.0.1", 51234, ROUTER_GUEST_PORT, "tcp") in boots[0]["ports"]
 
 
 def test_up_boot_without_init_has_no_router_forward(tmp_path, fake_msb):
@@ -2719,9 +2698,8 @@ def test_up_boot_without_init_has_no_router_forward(tmp_path, fake_msb):
     (config_dir / "config.toml").write_bytes(b'[msb.sandbox]\ninit = "none"\n')
     result = runner.invoke(app, ["up", "--workspace", str(tmp_path)])
     assert result.exit_code == 0
-    run_calls = [c for c in fake_msb["calls"] if c[0] == "run"]
-    ports = [run_calls[0][i + 1] for i, a in enumerate(run_calls[0]) if a == "--port"]
-    assert not any(p.endswith(":7780") for p in ports)
+    boots = fake_msb["gateway"].boot_calls
+    assert not [p for p in boots[0]["ports"] if p[2] == ROUTER_GUEST_PORT]
 
 
 def test_port_drift_ignores_router_forward(tmp_path, fake_msb):
@@ -2866,13 +2844,11 @@ def test_up_accepts_extra_mounts_next_to_workspace_mount(tmp_path, fake_msb):
     )
     result = runner.invoke(app, ["up", "--workspace", str(tmp_path)])
     assert result.exit_code == 0
-    run_calls = [c for c in fake_msb["calls"] if c[0] == "run"]
-    assert len(run_calls) == 1
-    volume_flags = [
-        run_calls[0][i + 1] for i, a in enumerate(run_calls[0]) if a == "--volume"
-    ]
-    assert f"{tmp_path}:/workspace" in volume_flags
-    assert "/data:/data:ro" in volume_flags
+    boots = fake_msb["gateway"].boot_calls
+    assert len(boots) == 1
+    mounts = boots[0]["mounts"]
+    assert (str(tmp_path), "/workspace", False) in mounts
+    assert ("/data", "/data", True) in mounts
 
 
 def test_up_reuse_verifies_masks_against_sandbox_not_prospective_mounts(

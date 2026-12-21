@@ -28,7 +28,6 @@ from .msb_sdk import (
     MsbGateway,
     create_gateway,
     run_async,
-    sdk_backend_selected,
 )
 from .oci.blobs import BlobCache, default_blob_cache_dir
 from .oci.state import default_state_path
@@ -155,9 +154,7 @@ def run_skills_installer(
         # Pin the same binary the invoker uses, so the SDK runtime and
         # the cli-backend binary calls share one runtime home ([msb]
         # binary, MSB_PATH, or the wheel bundle).
-        gateway = (
-            create_gateway(str(invoker.binary)) if sdk_backend_selected() else None
-        )
+        gateway = create_gateway(str(invoker.binary))
         try:
             returncode = run_async(
                 _run_locked(invoker, gateway, config, image_tag, store, command)

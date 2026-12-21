@@ -6,6 +6,7 @@ from types import SimpleNamespace
 from typing import ClassVar
 
 import pytest
+from conftest import CallsGateway
 from typer.testing import CliRunner
 
 import agent_circus.cli as cli_module
@@ -78,6 +79,9 @@ def fake_msb(tmp_path, monkeypatch):
     monkeypatch.setattr(cli_module, "resolve_msb_binary", lambda b: Path("/fake"))
     monkeypatch.setattr(cli_module, "check_version", lambda binary: "0.7.12")
     monkeypatch.setattr(cli_module, "MsbInvoker", FakeInvoker)
+    fake_gateway = CallsGateway(FakeInvoker(Path("/fake")).run, FakeInvoker.behavior)
+    monkeypatch.setattr(cli_module, "create_gateway", lambda b: fake_gateway)
+    FakeInvoker.behavior["gateway"] = fake_gateway
     return FakeInvoker.behavior
 
 

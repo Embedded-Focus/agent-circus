@@ -28,12 +28,10 @@ from agent_circus.exceptions import ConfigurationError, MsbCommandError
 from agent_circus.exec_ import remove_guest_symlink_command
 from agent_circus.images import ImageEntry
 from agent_circus.msb_sdk import (
-    BACKEND_ENV_VAR,
     COPY_REPAIR_TIMEOUT_S,
     ExecOutcome,
     MsbSdkGateway,
     create_gateway,
-    resolve_backend,
     run_async,
 )
 from agent_circus.projects import project_root_mount_sources
@@ -502,23 +500,6 @@ def make_gateway(monkeypatch: pytest.MonkeyPatch, sdk: FakeSdkModule) -> MsbSdkG
     gateway = MsbSdkGateway(Path("/fake/msb"))
     assert recorded == ["/fake/msb"]
     return gateway
-
-
-class TestResolveBackend:
-    def test_resolve_backend_defaults_to_cli(self) -> None:
-        assert resolve_backend({}) == "cli"
-
-    def test_resolve_backend_reads_sdk_value(self) -> None:
-        assert resolve_backend({BACKEND_ENV_VAR: "sdk"}) == "sdk"
-
-    def test_resolve_backend_reads_cli_value(self) -> None:
-        assert resolve_backend({BACKEND_ENV_VAR: "cli"}) == "cli"
-
-    def test_resolve_backend_rejects_unknown_value(self) -> None:
-        with pytest.raises(ConfigurationError) as excinfo:
-            resolve_backend({BACKEND_ENV_VAR: "both"})
-        assert "both" in str(excinfo.value)
-        assert BACKEND_ENV_VAR in str(excinfo.value)
 
 
 class TestRunAsync:

@@ -86,6 +86,11 @@ def installer(tmp_path, monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "xdg-state"))
     monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "xdg-cache"))
     monkeypatch.setattr(skills_installer, "MsbInvoker", FakeInvoker)
+    from conftest import CallsGateway
+
+    gateway = CallsGateway(FakeInvoker(Path("/fake")).run, FakeInvoker.behavior)
+    monkeypatch.setattr(skills_installer, "create_gateway", lambda binary: gateway)
+    FakeInvoker.behavior["gateway"] = gateway
     # A stored base without the network: the installer boots from it.
     monkeypatch.setattr(
         skills_installer,
@@ -114,6 +119,20 @@ def _kinds(calls: list[list]) -> list[str]:
     return [c[1] if str(c[0]) == "/fake" else c[0] for c in calls]
 
 
+def _gateway_kinds(behavior: dict) -> list[str]:
+    """Return the gateway operation kinds in the order they ran.
+
+    The gateway fake records the boot, exec, and remove calls in
+    separate lists, but each call also lands in the invoker's argv
+    record; this helper reads that record the way the sdk path wrote it
+    (``run``/``exec``/``remove`` argv).
+
+    :param behavior: Behavior dict of the installer fixture.
+    :returns: Subcommand names in run order.
+    """
+    return [c[0] for c in behavior["calls"] if c and isinstance(c[0], str)]
+
+
 def test_installer_happy_path_boots_mounts_and_removes(installer) -> None:
     """inspect, list, run, exec and remove run in that order."""
     behavior, config, store = installer
@@ -123,20 +142,17 @@ def test_installer_happy_path_boots_mounts_and_removes(installer) -> None:
     assert rc == 0
     kinds = _kinds(behavior["calls"])
     assert kinds == ["image", "list", "run", "exec", "remove"]
-    run_call = behavior["calls"][2]
+    boot = behavior["gateway"].boot_calls[0]
     # The installer sandbox boots from the stored base tag.
-    assert run_call[-1] == "localhost/agent-circus-base:abababababab"
-    assert run_call[run_call.index("--name") + 1] == "circus-skills"
-    assert run_call[run_call.index("--volume") + 1] == (
-        f"{store / '.agents'}:/root/.agents"
-    )
-    envs = [run_call[i + 1] for i, arg in enumerate(run_call) if arg == "--env"]
-    assert sorted(envs) == [
-        "DISABLE_TELEMETRY=1",
-        "DO_NOT_TRACK=1",
-    ]
-    for flag in ("--mount-owned", "--mount-named", "--port", "--vsock"):
-        assert flag not in run_call
+    assert boot["image"] == "localhost/agent-circus-base:abababababab"
+    assert boot["name"] == "circus-skills"
+    assert (f"{store / '.agents'}", "/root/.agents", False) in boot["mounts"]
+    assert boot["network_mode"] == config.network.mode
+    assert boot["env"] == {
+        "DISABLE_TELEMETRY": "1",
+        "DO_NOT_TRACK": "1",
+    }
+    assert boot["workdir"] == "/root"
 
 
 def test_installer_exec_receives_built_command(installer) -> None:
@@ -145,7 +161,9 @@ def test_installer_exec_receives_built_command(installer) -> None:
     run_skills_installer(
         cast(MsbInvoker, FakeInvoker(Path("/fake"))), config, ["add", "owner/repo"]
     )
-    exec_argv = behavior["calls"][3]
+    # The interactive skills run is the installer's one exec call; its
+    # argv ends with the built command after the `--` separator.
+    exec_argv = next(c for c in behavior["calls"] if c[:1] == ["/fake"])
     assert exec_argv[-5:] == ["--", "skills", "add", "-g", "owner/repo"]
 
 
@@ -385,7 +403,6 @@ def test_installer_sdk_backend_boots_and_removes_through_the_gateway(
 
     behavior, config, store = installer
     gateway = FakeGateway()
-    monkeypatch.setenv("AGENT_CIRCUS_MSB_BACKEND", "sdk")
 
     captured_binaries: list[str | None] = []
 

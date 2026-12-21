@@ -6,6 +6,7 @@ from types import SimpleNamespace
 from typing import ClassVar
 
 import pytest
+from conftest import CallsGateway
 from fake_gateway import FakeGateway
 from typer.testing import CliRunner
 
@@ -82,6 +83,9 @@ def fake_msb(monkeypatch):
     monkeypatch.setattr(cli_module, "resolve_msb_binary", lambda b: Path("/fake"))
     monkeypatch.setattr(cli_module, "check_version", lambda binary: "0.7.12")
     monkeypatch.setattr(cli_module, "MsbInvoker", FakeInvoker)
+    fake_gateway = CallsGateway(FakeInvoker(Path("/fake")).run, FakeInvoker.behavior)
+    monkeypatch.setattr(cli_module, "create_gateway", lambda b: fake_gateway)
+    FakeInvoker.behavior["gateway"] = fake_gateway
     return FakeInvoker.behavior
 
 
@@ -112,7 +116,6 @@ def test_remove_sdk_backend_removes_through_the_gateway(
     tmp_path, fake_msb, monkeypatch
 ):
     """The sdk backend removes through gateway.remove(force=True)."""
-    monkeypatch.setenv("AGENT_CIRCUS_MSB_BACKEND", "sdk")
     gateway = FakeGateway()
     monkeypatch.setattr(cli_module, "create_gateway", lambda b: gateway)
     name = existing_workspace_project(fake_msb, tmp_path)
@@ -261,7 +264,7 @@ def test_remove_volume_failure_exits_nonzero(tmp_path, fake_msb):
 
 
 def test_remove_failure_shows_remediation_hint(tmp_path, monkeypatch):
-    """Full path: a real MsbInvoker surfaces the remediation hint."""
+    """A gateway failure carrying the raw msb stderr keeps the hint."""
     fake = tmp_path / "msb"
     fake.write_text(
         "#!/bin/sh\n"
@@ -281,6 +284,24 @@ def test_remove_failure_shows_remediation_hint(tmp_path, monkeypatch):
     monkeypatch.setattr(cli_module, "resolve_msb_binary", lambda b: fake)
     monkeypatch.setattr(cli_module, "check_version", lambda binary: None)
 
+    class FailingGateway:
+        async def list_sandboxes(self, *, running_only: bool = False):
+            from agent_circus.sandbox import parse_sandbox_list_output
+
+            return parse_sandbox_list_output(list_output("agents-doomed"))
+
+        async def saved_config(self, name: str) -> str:
+            return inspect_output(Path("/somewhere/doomed"))
+
+        async def remove(self, name: str, *, force: bool = False) -> None:
+            raise MsbCommandError(
+                "msb remove --force failed with exit code 1: error: sandbox "
+                "agents-doomed is running",
+                returncode=1,
+                stderr="error: sandbox agents-doomed is running",
+            )
+
+    monkeypatch.setattr(cli_module, "create_gateway", lambda b: FailingGateway())
     result = runner.invoke(app, ["rm", "-f", "--workspace", str(tmp_path), "doomed"])
     assert result.exit_code == 1
     assert "is running" in result.output
