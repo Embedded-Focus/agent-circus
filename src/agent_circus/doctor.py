@@ -292,7 +292,9 @@ def safe_error_detail(error: BaseException, limit: int = _MAX_DETAIL_CHARS) -> s
         parts = [f"msb command failed (exit code {error.returncode})"]
         hint = remediation_hint(error.stderr or "")
         if hint:
-            parts.append(hint.removeprefix(" Hint:").strip())
+            # The hint texts end with a period; the join below adds the
+            # sentence separator, so drop the hint's own one first.
+            parts.append(hint.removeprefix(" Hint:").strip().rstrip("."))
         text = ". ".join(parts) + "."
     elif isinstance(error, MsbPathNotFoundError):
         text = (

@@ -283,6 +283,8 @@ def test_safe_error_detail_keeps_known_msb_remediation_hint():
     text = safe_error_detail(error)
     assert "owned by another account" in text
     assert "'/msb'" not in text
+    # The hint ends with a period; the detail must not double it.
+    assert not text.endswith("..")
 
 
 def test_safe_error_detail_for_msb_not_found_is_static():
