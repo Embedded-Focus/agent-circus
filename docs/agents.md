@@ -183,7 +183,7 @@ mount in the sandbox. The same code is available as a package in
 [`emacs/agent-shell-circus.el`](../emacs/agent-shell-circus.el); put it on
 your `load-path` and add `(require 'agent-shell-circus)` to your init file.
 
-The sandbox carries Pi, OpenCode, Claude Code, and Codex. agent-shell
+The sandbox carries Pi, OpenCode, Claude Code, Codex, and Mistral Vibe. agent-shell
 knows the harness command for every agent it supports (for example
 `'("opencode" "acp")` for OpenCode); these defaults name the harnesses
 that ship in the sandbox image, so the runner returns the exec prefix
@@ -192,6 +192,11 @@ from `env_passthrough` on the host. The workspace guest path is fixed at
 `/workspace` and cannot be remounted elsewhere.
 The runner writes the agent-circus log to `/tmp/agent-circus.log`; see
 [Configuration](configuration.md#configuration) for logging in ACP mode.
+
+For Mistral Vibe, agent-shell starts `vibe-acp` through the same runner.
+Create `~/.vibe` on your host before creating the sandbox, then sign in
+once with `agent-circus exec -- vibe --setup`. To use that saved login
+in Emacs, follow the optional Mistral Vibe setup in the sample file.
 
 ``` emacs-lisp
 (defvar rpo/agent-shell-circus-workspace-path "/workspace/"
