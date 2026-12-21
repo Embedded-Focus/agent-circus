@@ -10,10 +10,8 @@ store. This module is the orchestration layer: the typer command in
 
 from __future__ import annotations
 
-import asyncio
 import fcntl
 import logging
-import subprocess
 import sys
 from collections.abc import Generator, Sequence
 from contextlib import contextmanager
@@ -22,7 +20,6 @@ from pathlib import Path
 from .base_image import ensure_base_loaded, ensure_stored_base
 from .config import INIT_NONE, AgentCircusConfig
 from .exceptions import AgentCircusError, OciError
-from .exec_ import build_exec_args
 from .msb import MsbCommandError, MsbInvoker
 from .msb_sdk import (
     MsbGateway,
@@ -112,8 +109,8 @@ def run_skills_installer(
     and always remove the sandbox afterwards (also on Ctrl-C or a failed
     boot). The sandbox boots from the stored base image, which carries
     the ``skills`` CLI; a missing base is pulled (pull policy
-    ``missing``). The interactive exec deliberately bypasses
-    :meth:`MsbInvoker.run`, which captures output and closes stdin.
+    ``missing``). The interactive run goes through the gateway, so the
+    guest terminal reaches the host terminal when one exists.
 
     :param invoker: Invoker bound to the resolved msb binary.
     :param config: Resolved agent-circus configuration.
@@ -170,11 +167,13 @@ async def _run_locked(
 ) -> int:
     """Run the installer sandbox lifecycle while the host lock is held.
 
-    The list, the leftover removal, and the boot go through the
-    gateway. The ``skills`` CLI itself runs interactively through the
-    msb binary (an interactive ``attach`` session).
+    The list, the leftover removal, the boot, and the ``skills`` CLI
+    run go through the gateway: attach when the host offers a terminal
+    (the same split as the exec command), a piped session otherwise.
 
-    :param invoker: Invoker holding the resolved msb binary.
+    :param invoker: Invoker holding the resolved msb binary; unused,
+        kept so callers can pass their resolved invoker (the gateway
+        pins the same binary at creation).
     :param gateway: SDK gateway.
     :param config: Resolved agent-circus configuration.
     :param image_tag: Tag of the stored base image to boot.
@@ -239,14 +238,25 @@ async def _run_locked(
             raise InstallerError(
                 f"cannot boot the installer sandbox {INSTALLER_SANDBOX_NAME}: {e}"
             ) from e
-        tty = True if sys.stdin.isatty() and sys.stdout.isatty() else None
-        argv = [
-            str(invoker.binary),
-            *build_exec_args(
-                INSTALLER_SANDBOX_NAME, list(command), workdir="/root", tty=tty
-            ),
-        ]
-        return (await asyncio.to_thread(subprocess.run, argv, check=False)).returncode
+        # The skills CLI talks to the user. Attach connects the host
+        # terminal to a guest PTY and needs a TTY on both sides; with
+        # pipes (scripts, CI) attach would hang, so the run goes
+        # through a piped session instead (same split as the exec
+        # command).
+        if sys.stdin.isatty() and sys.stdout.isatty():
+            returncode = await gateway.attach(
+                INSTALLER_SANDBOX_NAME, list(command), workdir="/root"
+            )
+        else:
+            returncode = await gateway.exec_piped(
+                INSTALLER_SANDBOX_NAME,
+                list(command),
+                workdir="/root",
+                stdin=sys.stdin.buffer,
+                stdout=sys.stdout.buffer,
+                stderr=sys.stderr.buffer,
+            )
+        return returncode
     finally:
         try:
             await gateway.remove(INSTALLER_SANDBOX_NAME, force=True)

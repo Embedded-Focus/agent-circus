@@ -9,9 +9,7 @@ Only the calls the plan lists as final may run the binary directly:
 - ``msb inspect`` for ``active_config`` only (gap G1: the SDK has no
   live-config view), plus the doctor's one live-config read,
 - the image operations inside the sync prune/pull executors, where per-
-  call event loops would break the one-``run_async`` rule,
-- the interactive ``skills`` CLI run of the skills installer (a plain
-  attach session driven through a subprocess).
+  call event loops would break the one-``run_async`` rule.
 
 This module fails when a module outside the allowed set spawns the
 binary itself (``subprocess``, ``os.exec*``, or ``pty`` with the msb
@@ -35,7 +33,6 @@ ALLOWED_SPAWNERS = frozenset(
         "msb.py",
         "msb_sdk.py",
         "exec_.py",
-        "skills_installer.py",
         "webshell.py",
         "cli.py",
     }
@@ -54,11 +51,6 @@ SPAWNER_REASONS: dict[str, str] = {
     "exec_.py": (
         "keeps the shared exec helpers (argv builders, stdin pump "
         "chunks); the binary exec pumps were removed in Phase 6"
-    ),
-    "skills_installer.py": (
-        "the interactive ``skills`` CLI run needs a real terminal for "
-        "its prompts and runs as one subprocess; the gateway "
-        "attach/exec_piped migration is pending"
     ),
     "webshell.py": (
         "keeps the ShellProcess protocol glue after the PTY proxy "
