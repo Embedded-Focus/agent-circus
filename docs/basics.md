@@ -23,10 +23,16 @@ uv run agent-circus version
 ### Version Information
 
 The `version` command prints the version of agent-circus, the path of the msb
-binary, and the msb version. agent-circus expects the msb version that matches
-the installed `microsandbox` package. It logs a warning when a msb binary on
-your `PATH` differs from that version, because command line flags can
-change between releases.
+binary, and the msb version. agent-circus talks to the msb runtime through the
+Python SDK of the `microsandbox` package. The SDK runs an msb binary, and
+agent-circus finds that binary through `MSB_PATH` in the environment, `binary`
+in the `[msb]` section of your configuration, the binary bundled in the
+`microsandbox` package, or `msb` on your `PATH`, in that order. `MSB_PATH` and
+`binary` together must name the same file. When they name different files,
+agent-circus stops with an error that names both paths. agent-circus expects
+the msb version that matches the installed `microsandbox` package. It logs a
+warning when a binary from `MSB_PATH`, the configuration, or `PATH` differs
+from that version, because command line flags can change between releases.
 
 To run the msb binary that agent-circus uses, run `agent-circus msb`
 followed by the msb arguments, for example `agent-circus msb image ls`.
@@ -82,12 +88,14 @@ The first `up` takes about a minute: it pulls the base image and
 installs the harnesses. Later boots reuse the cached layers and take
 about 2 seconds.
 
-The sandbox boots with `msb run --detach --init auto`. That hands PID 1
-to s6-overlay, the init system in the image. s6 starts and supervises
-the services of the image: the SSH agent bridge, the TLS CA import, and
-the Docker engine. The services start on every boot, including
-`agent-circus start`, and s6 restarts them when they crash. A
-`msb create` boot skips this hand-off. agent-circus never uses it.
+agent-circus boots the sandbox through the Python SDK of the
+`microsandbox` package, detached, with the `init` option set. That hands
+PID 1 to s6-overlay, the init system in the image. s6 starts and
+supervises the services of the image: the SSH agent bridge, the TLS CA
+import, and the Docker engine. The services start on every boot,
+including `agent-circus start`, and s6 restarts them when they crash. A
+boot without the `init` option skips this hand-off. agent-circus never
+uses it.
 
 After a boot or a start, agent-circus asks the guest for `docker info` until
 the Docker engine answers. If the engine does not answer within the probe

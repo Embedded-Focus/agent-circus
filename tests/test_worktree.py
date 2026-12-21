@@ -11,14 +11,13 @@ from agent_circus.cli import _warn_on_mount_drift
 from agent_circus.config import effective_mounts, parse_config, resolve_agent_workdir
 from agent_circus.exceptions import ConfigurationError, MsbCommandError
 from agent_circus.msb import MsbInvoker
-from agent_circus.sandbox import parse_inspect_bind_mounts
+from agent_circus.sandbox import build_inspect_args, parse_inspect_bind_mounts
 
 
-class StubInvoker(MsbInvoker):
+class StubInvoker:
     """Returns a canned inspect response."""
 
     def __init__(self, stdout: str) -> None:
-        super().__init__(binary=Path("/fake/msb"))
         self.stdout = stdout
 
     def run(
@@ -26,6 +25,7 @@ class StubInvoker(MsbInvoker):
         args: list[str],
         **kwargs: object,
     ) -> subprocess.CompletedProcess[str]:
+        assert args == build_inspect_args("agents-x")
         return subprocess.CompletedProcess(args, 0, self.stdout, "")
 
 
@@ -132,7 +132,12 @@ def test_warn_on_mount_drift_warns_when_mirror_mount_missing(tmp_path, caplog):
     config = parse_config({"git": {"worktree_mirror": True}})
     invoker = StubInvoker(json.dumps({"config": {"unrelated": 1}}))
     with caplog.at_level(logging.WARNING):
-        _warn_on_mount_drift(invoker, config, "agents-x", tmp_path)
+        _warn_on_mount_drift(
+            config,
+            "agents-x",
+            tmp_path,
+            invoker.run(build_inspect_args("agents-x")).stdout,
+        )
     assert any("worktree_mirror" in record.getMessage() for record in caplog.records)
     assert any("agents-x" in record.getMessage() for record in caplog.records)
 
@@ -155,7 +160,12 @@ def test_warn_on_mount_drift_silent_when_mirror_mount_present(tmp_path, caplog):
         )
     )
     with caplog.at_level(logging.WARNING):
-        _warn_on_mount_drift(invoker, config, "agents-x", tmp_path)
+        _warn_on_mount_drift(
+            config,
+            "agents-x",
+            tmp_path,
+            invoker.run(build_inspect_args("agents-x")).stdout,
+        )
     assert caplog.records == []
 
 
@@ -163,14 +173,19 @@ def test_warn_on_mount_drift_noop_when_disabled(tmp_path, caplog):
     config = parse_config({"git": {"worktree_mirror": False}})
     invoker = StubInvoker(json.dumps({"config": {}}))
     with caplog.at_level(logging.WARNING):
-        _warn_on_mount_drift(invoker, config, "agents-x", tmp_path)
+        _warn_on_mount_drift(
+            config,
+            "agents-x",
+            tmp_path,
+            invoker.run(build_inspect_args("agents-x")).stdout,
+        )
     assert caplog.records == []
 
 
 def test_warn_on_mount_drift_skips_on_inspect_failure(tmp_path, caplog):
     config = parse_config({"git": {"worktree_mirror": True}})
     with caplog.at_level(logging.WARNING):
-        _warn_on_mount_drift(FailingInvoker(), config, "agents-x", tmp_path)
+        _warn_on_mount_drift(config, "agents-x", tmp_path, "broken")
     assert caplog.records == []
 
 

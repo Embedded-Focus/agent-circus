@@ -12,7 +12,6 @@ from __future__ import annotations
 
 import fcntl
 import logging
-import subprocess
 import sys
 from collections.abc import Generator, Sequence
 from contextlib import contextmanager
@@ -21,15 +20,17 @@ from pathlib import Path
 from .base_image import ensure_base_loaded, ensure_stored_base
 from .config import INIT_NONE, AgentCircusConfig
 from .exceptions import AgentCircusError, OciError
-from .exec_ import build_exec_args
 from .msb import MsbCommandError, MsbInvoker
+from .msb_sdk import (
+    MsbGateway,
+    create_gateway,
+    run_async,
+)
 from .oci.blobs import BlobCache, default_blob_cache_dir
 from .oci.state import default_state_path
 from .sandbox import (
-    build_list_args,
-    build_remove_args,
-    build_run_args,
-    parse_sandbox_list_output,
+    parse_root_disk_spec,
+    parse_size_mib,
 )
 from .system_skills import (
     INSTALLER_ENV,
@@ -108,8 +109,8 @@ def run_skills_installer(
     and always remove the sandbox afterwards (also on Ctrl-C or a failed
     boot). The sandbox boots from the stored base image, which carries
     the ``skills`` CLI; a missing base is pulled (pull policy
-    ``missing``). The interactive exec deliberately bypasses
-    :meth:`MsbInvoker.run`, which captures output and closes stdin.
+    ``missing``). The interactive run goes through the gateway, so the
+    guest terminal reaches the host terminal when one exists.
 
     :param invoker: Invoker bound to the resolved msb binary.
     :param config: Resolved agent-circus configuration.
@@ -143,69 +144,125 @@ def run_skills_installer(
             f"cannot create the system skill store {store}: {e}"
         ) from e
     with installer_lock(installer_lock_path()):
+        # Pin the same binary the invoker uses, so the SDK runtime and
+        # the cli-backend binary calls share one runtime home ([msb]
+        # binary, MSB_PATH, or the wheel bundle).
+        gateway = create_gateway(str(invoker.binary))
         try:
-            result = invoker.run(build_list_args(running_only=False))
-            sandboxes = parse_sandbox_list_output(result.stdout)
+            returncode = run_async(
+                _run_locked(invoker, gateway, config, image_tag, store, command)
+            )
         except AgentCircusError as e:
             raise InstallerError(str(e)) from e
-        # The lock is held, so any leftover installer sandbox is from a
-        # dead run: remove it whatever its status.
-        if any(s.name == INSTALLER_SANDBOX_NAME for s in sandboxes):
-            try:
-                invoker.run(build_remove_args(INSTALLER_SANDBOX_NAME, force=True))
-            except AgentCircusError as e:
-                raise InstallerError(
-                    "cannot remove the leftover installer sandbox "
-                    f"{INSTALLER_SANDBOX_NAME}: {e}"
-                ) from e
-        logger.info(
-            "Running the skills CLI in sandbox %s (store: %s)...",
-            INSTALLER_SANDBOX_NAME,
-            store,
-        )
-        # The boot is inside the try: a failed or interrupted boot can leave
-        # the sandbox behind, and the finally block removes it.
-        try:
-            try:
-                invoker.run(
-                    build_run_args(
-                        name=INSTALLER_SANDBOX_NAME,
-                        image=image_tag,
-                        memory=config.sandbox.memory,
-                        cpus=config.sandbox.cpus,
-                        mounts=installer_mounts(store),
-                        net=config.network.mode,
-                        init=(
-                            None
-                            if config.sandbox.init == INIT_NONE
-                            else config.sandbox.init
-                        ),
-                        trust_host_cas=config.network.trust_host_cas,
-                        env=INSTALLER_ENV,
-                        workdir="/root",
-                    )
-                )
-            except AgentCircusError as e:
-                raise InstallerError(
-                    f"cannot boot the installer sandbox {INSTALLER_SANDBOX_NAME}: {e}"
-                ) from e
-            tty = True if sys.stdin.isatty() and sys.stdout.isatty() else None
-            argv = [
-                str(invoker.binary),
-                *build_exec_args(
-                    INSTALLER_SANDBOX_NAME, command, workdir="/root", tty=tty
-                ),
-            ]
-            returncode = subprocess.run(argv, check=False).returncode
-        finally:
-            try:
-                invoker.run(
-                    build_remove_args(INSTALLER_SANDBOX_NAME, force=True), check=False
-                )
-            except AgentCircusError as e:
-                logger.debug(
-                    "Removing the installer sandbox %s failed: %s",
-                    INSTALLER_SANDBOX_NAME,
-                    e,
-                )
     return returncode
+
+
+async def _run_locked(
+    invoker: MsbInvoker,
+    gateway: MsbGateway,
+    config: AgentCircusConfig,
+    image_tag: str,
+    store: Path,
+    command: Sequence[str],
+) -> int:
+    """Run the installer sandbox lifecycle while the host lock is held.
+
+    The list, the leftover removal, the boot, and the ``skills`` CLI
+    run go through the gateway: attach when the host offers a terminal
+    (the same split as the exec command), a piped session otherwise.
+
+    :param invoker: Invoker holding the resolved msb binary; unused,
+        kept so callers can pass their resolved invoker (the gateway
+        pins the same binary at creation).
+    :param gateway: SDK gateway.
+    :param config: Resolved agent-circus configuration.
+    :param image_tag: Tag of the stored base image to boot.
+    :param store: System skill store root.
+    :param command: Guest command of the ``skills`` CLI run.
+    :returns: Exit code of the ``skills`` CLI.
+    :raises InstallerError: When the list, the leftover removal, or the
+        boot fails.
+    """
+    try:
+        sandboxes = await gateway.list_sandboxes(running_only=False)
+    except AgentCircusError as e:
+        raise InstallerError(str(e)) from e
+    # The lock is held, so any leftover installer sandbox is from a
+    # dead run: remove it whatever its status.
+    if any(s.name == INSTALLER_SANDBOX_NAME for s in sandboxes):
+        try:
+            await gateway.remove(INSTALLER_SANDBOX_NAME, force=True)
+        except AgentCircusError as e:
+            raise InstallerError(
+                "cannot remove the leftover installer sandbox "
+                f"{INSTALLER_SANDBOX_NAME}: {e}"
+            ) from e
+    logger.info(
+        "Running the skills CLI in sandbox %s (store: %s)...",
+        INSTALLER_SANDBOX_NAME,
+        store,
+    )
+    # The boot is inside the try: a failed or interrupted boot can leave
+    # the sandbox behind, and the finally block removes it.
+    try:
+        try:
+            memory_mib = parse_size_mib(config.sandbox.memory)
+            if memory_mib is None:
+                raise InstallerError(
+                    f"cannot parse msb.sandbox.memory {config.sandbox.memory!r} as a size"
+                )
+            root_disk_kind, root_disk_size_mib = (
+                parse_root_disk_spec(config.sandbox.root_disk)
+                if config.sandbox.root_disk
+                else (None, None)
+            )
+            await gateway.boot(
+                INSTALLER_SANDBOX_NAME,
+                image=image_tag,
+                memory_mib=memory_mib,
+                cpus=config.sandbox.cpus,
+                mounts=[
+                    (host, guest, False) for host, guest in installer_mounts(store)
+                ],
+                network_mode=config.network.mode,
+                init=(
+                    None if config.sandbox.init == INIT_NONE else config.sandbox.init
+                ),
+                root_disk_kind=root_disk_kind,
+                root_disk_size_mib=root_disk_size_mib,
+                trust_host_cas=config.network.trust_host_cas,
+                env=INSTALLER_ENV,
+                workdir="/root",
+            )
+        except AgentCircusError as e:
+            raise InstallerError(
+                f"cannot boot the installer sandbox {INSTALLER_SANDBOX_NAME}: {e}"
+            ) from e
+        # The skills CLI talks to the user. Attach connects the host
+        # terminal to a guest PTY and needs a TTY on both sides; with
+        # pipes (scripts, CI) attach would hang, so the run goes
+        # through a piped session instead (same split as the exec
+        # command).
+        if sys.stdin.isatty() and sys.stdout.isatty():
+            returncode = await gateway.attach(
+                INSTALLER_SANDBOX_NAME, list(command), workdir="/root"
+            )
+        else:
+            returncode = await gateway.exec_piped(
+                INSTALLER_SANDBOX_NAME,
+                list(command),
+                workdir="/root",
+                stdin=sys.stdin.buffer,
+                stdout=sys.stdout.buffer,
+                stderr=sys.stderr.buffer,
+            )
+        return returncode
+    finally:
+        try:
+            await gateway.remove(INSTALLER_SANDBOX_NAME, force=True)
+        except AgentCircusError as e:
+            logger.debug(
+                "Removing the installer sandbox %s failed: %s",
+                INSTALLER_SANDBOX_NAME,
+                e,
+            )

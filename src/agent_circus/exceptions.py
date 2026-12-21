@@ -74,6 +74,18 @@ class MsbNotFoundError(AgentCircusError):
     """Raised when no usable ``msb`` binary can be located."""
 
 
+class MsbPathNotFoundError(MsbNotFoundError):
+    """Raised when ``MSB_PATH`` names a file that does not exist."""
+
+
+class MsbPathConflictError(ConfigurationError):
+    """Raised when ``MSB_PATH`` and the configured binary differ.
+
+    The SDK resolver and the direct binary calls must run the same
+    ``msb`` binary, so both settings together must name the same file.
+    """
+
+
 class MsbCommandError(AgentCircusError):
     """Raised when an ``msb`` invocation fails.
 

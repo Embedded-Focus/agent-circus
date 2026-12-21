@@ -1,5 +1,6 @@
 """Tests for project hooks during the agent-circus lifecycle commands."""
 
+import asyncio
 import contextlib
 import json
 import logging
@@ -8,6 +9,7 @@ from types import SimpleNamespace
 from typing import ClassVar, cast
 
 import pytest
+from conftest import CallsGateway
 from harness_helpers import builtin_selection
 from typer.testing import CliRunner
 
@@ -187,6 +189,9 @@ def fake_msb(monkeypatch, tmp_path):
             }
         }
     )
+    fake_gateway = CallsGateway(FakeInvoker(Path("/fake")).run, FakeInvoker.behavior)
+    monkeypatch.setattr(cli_module, "create_gateway", lambda b: fake_gateway)
+    FakeInvoker.behavior["gateway"] = fake_gateway
     return FakeInvoker.behavior
 
 
@@ -357,19 +362,45 @@ def test_hooks_show_output_unless_quiet(tmp_path):
     for quiet, expected in ((False, False), (True, True)):
         FakeInvoker.behavior = {"check_stdout": "provision new\n"}
         invoker = cast(MsbInvoker, FakeInvoker(Path("/fake")))
-        ok = cli_module._ensure_hooks(
-            invoker,
-            config,
-            "sbx",
-            tmp_path,
-            builtin_selection(tmp_path),
-            run_provision=True,
-            quiet=quiet,
+        gateway = CallsGateway(invoker.run, FakeInvoker.behavior)
+        # Record which runner the quiet flag picks: quiet mode captures
+        # through gateway.exec, live mode streams through
+        # gateway.exec_pass_through. The defaults bind the loop
+        # variables so the closures do not share them.
+        runner_used: list[str] = []
+        real_exec = gateway.exec
+
+        async def exec_capture(
+            name, command, *, _real_exec=real_exec, _runner_used=runner_used, **kwargs
+        ):
+            _runner_used.append("exec")
+            return await _real_exec(name, command, **kwargs)
+
+        async def pass_through(name, command, *, _runner_used=runner_used, **kwargs):
+            _runner_used.append("exec_pass_through")
+            FakeInvoker.behavior.setdefault("hook_runs", []).append(
+                ("provision", command[-1], {})
+            )
+            return 0
+
+        gateway.exec = exec_capture
+        gateway.exec_pass_through = pass_through
+        ok = asyncio.run(
+            cli_module._ensure_hooks(
+                cli_module._guest_exec("sbx", invoker, gateway),
+                cli_module._guest_exec_pass_through("sbx", invoker, gateway),
+                config,
+                "sbx",
+                tmp_path,
+                builtin_selection(tmp_path),
+                run_provision=True,
+                quiet=quiet,
+            )
         )
         assert ok
-        ((hook, mode, kwargs),) = FakeInvoker.behavior["hook_runs"]
+        ((hook, mode, _kwargs),) = FakeInvoker.behavior["hook_runs"]
         assert (hook, mode) == ("provision", "ensure")
-        assert kwargs["capture_output"] is expected
+        assert runner_used[-1] == ("exec_pass_through" if not expected else "exec")
 
 
 def test_required_provision_failure_skips_startup_and_daemons_and_exits_1(
@@ -471,14 +502,13 @@ def test_hook_run_passes_env_workdir_and_mode(tmp_path, fake_msb):
     fake_msb["check_stdout"] = "provision new\n"
     result = runner.invoke(app, ["up", "--workspace", str(tmp_path)])
     assert result.exit_code == 0
+    gateway = fake_msb["gateway"]
     run_calls = [
-        c
-        for c in fake_msb["calls"]
-        if c[0] == "exec" and c[-2:] == ["provision", "ensure"]
+        (c, e)
+        for c, e in zip(gateway.exec_calls, gateway.exec_envs)
+        if c[-2:] == ["provision", "ensure"]
     ]
     assert len(run_calls) == 1
-    args = run_calls[0]
-    envs = [args[i + 1] for i, a in enumerate(args) if a == "--env"]
-    assert "FOO=bar" in envs
-    assert args[args.index("--workdir") + 1] == "/tmp"
-    assert args[-2:] == ["provision", "ensure"]
+    command, env = run_calls[0]
+    assert env is not None and env.get("FOO") == "bar"
+    assert command[-2:] == ["provision", "ensure"]

@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import subprocess
 from pathlib import Path
 from types import SimpleNamespace
 from typing import ClassVar, cast
 
+from conftest import CallsGateway
 from harness_helpers import write_definition
 from typer.testing import CliRunner
 
@@ -114,8 +116,19 @@ def test_harness_hooks_run_before_project_hooks_in_name_order(tmp_path):
     config = parse_config({"hooks": {"startup": "echo project"}})
     FakeInvoker.behavior = {"check_stdout": "startup due\n"}
     invoker = cast(MsbInvoker, FakeInvoker(Path("/fake")))
-    ok = cli_module._ensure_hooks(
-        invoker, config, "sbx", tmp_path, selection, run_provision=True, quiet=False
+    ok = asyncio.run(
+        cli_module._ensure_hooks(
+            cli_module._guest_exec("sbx", invoker, CallsGateway(invoker.run)),
+            cli_module._guest_exec_pass_through(
+                "sbx", invoker, CallsGateway(invoker.run)
+            ),
+            config,
+            "sbx",
+            tmp_path,
+            selection,
+            run_provision=True,
+            quiet=False,
+        )
     )
     assert ok
     runs = [hook for hook, _, _ in FakeInvoker.behavior["hook_runs"]]
@@ -127,8 +140,19 @@ def test_harness_hook_runs_without_project_hooks(tmp_path):
     config = parse_config({})
     FakeInvoker.behavior = {}
     invoker = cast(MsbInvoker, FakeInvoker(Path("/fake")))
-    ok = cli_module._ensure_hooks(
-        invoker, config, "sbx", tmp_path, selection, run_provision=True, quiet=False
+    ok = asyncio.run(
+        cli_module._ensure_hooks(
+            cli_module._guest_exec("sbx", invoker, CallsGateway(invoker.run)),
+            cli_module._guest_exec_pass_through(
+                "sbx", invoker, CallsGateway(invoker.run)
+            ),
+            config,
+            "sbx",
+            tmp_path,
+            selection,
+            run_provision=True,
+            quiet=False,
+        )
     )
     assert ok
     assert [hook for hook, _, _ in FakeInvoker.behavior["hook_runs"]] == [
@@ -148,8 +172,19 @@ def test_required_harness_hook_failure_stops(tmp_path):
     selection = select_harnesses(config.harnesses, tmp_path)
     FakeInvoker.behavior = {"hook_rcs": {"harness-alpha": 1}}
     invoker = cast(MsbInvoker, FakeInvoker(Path("/fake")))
-    ok = cli_module._ensure_hooks(
-        invoker, config, "sbx", tmp_path, selection, run_provision=True, quiet=False
+    ok = asyncio.run(
+        cli_module._ensure_hooks(
+            cli_module._guest_exec("sbx", invoker, CallsGateway(invoker.run)),
+            cli_module._guest_exec_pass_through(
+                "sbx", invoker, CallsGateway(invoker.run)
+            ),
+            config,
+            "sbx",
+            tmp_path,
+            selection,
+            run_provision=True,
+            quiet=False,
+        )
     )
     assert not ok
 
@@ -160,8 +195,19 @@ def test_harness_hook_failure_names_guest_log(tmp_path, caplog):
     FakeInvoker.behavior = {"hook_rcs": {"harness-alpha": 1}}
     invoker = cast(MsbInvoker, FakeInvoker(Path("/fake")))
     with caplog.at_level(logging.WARNING, logger="agent_circus.cli"):
-        cli_module._ensure_hooks(
-            invoker, config, "sbx", tmp_path, selection, run_provision=True, quiet=False
+        asyncio.run(
+            cli_module._ensure_hooks(
+                cli_module._guest_exec("sbx", invoker, CallsGateway(invoker.run)),
+                cli_module._guest_exec_pass_through(
+                    "sbx", invoker, CallsGateway(invoker.run)
+                ),
+                config,
+                "sbx",
+                tmp_path,
+                selection,
+                run_provision=True,
+                quiet=False,
+            )
         )
     assert any(HARNESS_LOG in message for message in caplog.messages)
     assert "agent-circus hook logs" not in "\n".join(caplog.messages)

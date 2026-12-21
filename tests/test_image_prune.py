@@ -377,7 +377,14 @@ def _patch_invoker(
     monkeypatch: pytest.MonkeyPatch, behavior: dict[str, Any]
 ) -> PruneInvoker:
     invoker = PruneInvoker(behavior)
+    from conftest import CallsGateway
+
     monkeypatch.setattr(cli_module, "MsbInvoker", lambda binary: invoker)
+    monkeypatch.setattr(
+        cli_module,
+        "create_gateway",
+        lambda b: CallsGateway(invoker.run),
+    )
     return invoker
 
 
@@ -400,9 +407,11 @@ def test_image_prune_dry_run_changes_nothing(
     assert "Would remove 1 base blob (" in result.output
     assert "Would free about" in result.output
     # Nothing changed: only the two list calls ran.
+    # The sandbox list and the image list both go through the gateway,
+    # whose fake records them as plain list calls.
     assert invoker.calls == [
-        ["image", "list", "--format", "json"],
         ["list", "--format", "json"],
+        ["image", "list", "--format", "json"],
     ]
     assert cache.tar_path(KEY_1).exists()
     assert (default_blob_cache_dir(_environ(pruner)) / "sha256" / BLOB_HEX).exists()

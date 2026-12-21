@@ -2,10 +2,17 @@
 
 Resolution order (first match wins):
 
-1. Explicit ``[msb] binary`` from configuration.
-2. The binary bundled in the ``microsandbox`` wheel
-   (``microsandbox._microsandbox.resolved_cli_msb_path()``).
-3. ``msb`` on ``PATH``.
+1. ``MSB_PATH`` from the environment. The SDK's Rust resolver gives it
+   the highest precedence, so the direct binary calls honour it first
+   too and both paths run the same binary.
+2. Explicit ``[msb] binary`` from configuration.
+3. The binary bundled in the ``microsandbox`` wheel
+   (``_bundled/bin/msb`` inside the package).
+4. ``msb`` on ``PATH``.
+
+``MSB_PATH`` and ``[msb] binary`` together must name the same file; a
+mismatch is a configuration error, because the SDK would run a
+different binary than the direct calls.
 """
 
 from __future__ import annotations
@@ -16,14 +23,25 @@ import re
 import shutil
 import subprocess
 import sys
+from collections.abc import Mapping
 from dataclasses import dataclass
 from importlib.metadata import PackageNotFoundError
 from importlib.metadata import version as _dist_version
 from pathlib import Path
 
-from .exceptions import MsbCommandError, MsbNotFoundError
+from .exceptions import (
+    MsbCommandError,
+    MsbNotFoundError,
+    MsbPathConflictError,
+    MsbPathNotFoundError,
+)
 
 logger = logging.getLogger(__name__)
+
+#: Environment variable that overrides the msb binary. The SDK's Rust
+#: resolver honours it with the highest precedence, so agent-circus
+#: reads it first as well.
+MSB_PATH_ENV_VAR = "MSB_PATH"
 
 #: The KVM device a sandbox needs on the host.
 KVM_DEVICE = Path("/dev/kvm")
@@ -94,9 +112,22 @@ def kvm_access_problem(
 
 _VERSION_PATTERN = re.compile(r"\d+\.\d+\.\d+(?:[+-][\w.]+)?")
 
+#: Substring that identifies an incomplete msb runtime in an SDK error:
+#: the selected msb binary has no matching libkrunfw library next to it
+#: (the SDK resolves libkrunfw relative to the binary, in ``../lib``).
+RUNTIME_INCOMPLETE_NEEDLE = "libkrunfw"
+
+#: Remedy for a runtime whose selected binary lacks its libkrunfw library.
+RUNTIME_INCOMPLETE_REMEDY = (
+    "Put the matching libkrunfw library in the lib directory next to "
+    "the msb binary (<binary dir>/../lib), or unset MSB_PATH and the "
+    "[msb] binary setting so the wheel's bundled runtime is used."
+)
+
 #: Known msb failures and actionable host-side remedies, matched against
 #: stderr substrings. Order matters: first match wins.
 REMEDIATION_HINTS: tuple[tuple[str, str], ...] = (
+    (RUNTIME_INCOMPLETE_NEEDLE, RUNTIME_INCOMPLETE_REMEDY),
     (
         "permits path substitution",
         (
@@ -148,46 +179,133 @@ def expected_msb_version() -> str | None:
 def _bundled_msb_path() -> Path | None:
     """Return the msb binary bundled in the microsandbox wheel, if any.
 
+    The wheel layout is ``microsandbox/_bundled/bin/msb`` plus the
+    matching ``_bundled/lib/libkrunfw.*``. The SDK's
+    ``resolved_cli_msb_path()`` is not used here: it returns the binary
+    the SDK will run, which follows ``MSB_PATH`` and the path pinned
+    with ``set_runtime_msb_path()``, so it names the bundled binary
+    only when no other binary was selected.
+
     :returns: Path to the bundled binary, or ``None`` if unavailable.
     """
     try:
-        # Compiled extension module without type stubs; the runtime import
-        # is real and guarded below.
-        from microsandbox._microsandbox import resolved_cli_msb_path  # ty: ignore[import-not-found]
+        import microsandbox
     except ImportError:
         return None
-    path = Path(resolved_cli_msb_path())
+    if microsandbox.__file__ is None:
+        return None
+    path = Path(microsandbox.__file__).parent / "_bundled" / "bin" / "msb"
     return path if path.is_file() else None
 
 
-def resolve_msb_binary(config_binary: str | None = None) -> Path:
-    """Locate a usable ``msb`` binary.
+@dataclass(frozen=True)
+class MsbBinary:
+    """A resolved ``msb`` binary and the source that selected it.
+
+    :ivar path: Path of the binary.
+    :ivar source: Human-readable name of the resolution source, one of
+        ``"MSB_PATH"``, ``"[msb] binary"``, ``"bundled in the
+        microsandbox package"``, or ``"PATH"``.
+    """
+
+    path: Path
+    source: str
+
+
+def _same_msb_file(a: Path, b: Path) -> bool:
+    """Check whether two paths name the same file.
+
+    Symbolic links and non-normalized paths that reach the same file
+    count as the same binary.
+
+    :param a: First path.
+    :param b: Second path.
+    :returns: True if both paths resolve to the same file.
+    """
+    return os.path.realpath(a) == os.path.realpath(b)
+
+
+def resolve_msb_binary_details(
+    config_binary: str | None = None,
+    *,
+    environ: Mapping[str, str] | None = None,
+) -> MsbBinary:
+    """Locate a usable ``msb`` binary and name the source that chose it.
+
+    See the module docstring for the resolution order. ``MSB_PATH`` and
+    *config_binary* together must name the same file.
 
     :param config_binary: Explicit binary path from configuration.
-    :returns: Path to the resolved binary.
+    :param environ: Mapping to read ``MSB_PATH`` from; defaults to
+        :data:`os.environ`.
+    :returns: The resolved binary with its source.
+    :raises MsbPathConflictError: If ``MSB_PATH`` and *config_binary*
+        are both set and name different files.
     :raises MsbNotFoundError: If no usable binary can be found.
     """
+    source = os.environ if environ is None else environ
+    msb_path_value = source.get(MSB_PATH_ENV_VAR) or None
+
+    if msb_path_value and config_binary:
+        env_path = Path(msb_path_value)
+        config_path = Path(config_binary)
+        if not _same_msb_file(env_path, config_path):
+            raise MsbPathConflictError(
+                f"MSB_PATH ({env_path}) and the configured [msb] binary "
+                f"({config_path}) point to different msb binaries. "
+                "agent-circus must run one binary for its SDK calls and "
+                "its direct msb calls. Unset MSB_PATH, or set [msb] "
+                f"binary to {env_path}."
+            )
+
+    if msb_path_value:
+        path = Path(msb_path_value)
+        if not path.is_file():
+            raise MsbPathNotFoundError(
+                f"MSB_PATH points to {msb_path_value!r}, which does not "
+                "exist or is not a file"
+            )
+        return MsbBinary(path, "MSB_PATH")
+
     if config_binary:
         path = Path(config_binary)
         if not path.is_file():
             raise MsbNotFoundError(
                 f"Configured msb binary {config_binary!r} does not exist"
             )
-        return path
+        return MsbBinary(path, "[msb] binary")
 
     bundled = _bundled_msb_path()
     if bundled is not None:
-        return bundled
+        return MsbBinary(bundled, "bundled in the microsandbox package")
 
     on_path = shutil.which("msb")
     if on_path:
-        return Path(on_path)
+        return MsbBinary(Path(on_path), "PATH")
 
     raise MsbNotFoundError(
         "No msb binary found: install the 'microsandbox' Python package "
         "(which bundles msb), put 'msb' on PATH, or set [msb] binary in "
         "the config file"
     )
+
+
+def resolve_msb_binary(
+    config_binary: str | None = None,
+    *,
+    environ: Mapping[str, str] | None = None,
+) -> Path:
+    """Locate a usable ``msb`` binary.
+
+    :param config_binary: Explicit binary path from configuration.
+    :param environ: Mapping to read ``MSB_PATH`` from; defaults to
+        :data:`os.environ`.
+    :returns: Path to the resolved binary.
+    :raises MsbPathConflictError: If ``MSB_PATH`` and *config_binary*
+        are both set and name different files.
+    :raises MsbNotFoundError: If no usable binary can be found.
+    """
+    return resolve_msb_binary_details(config_binary, environ=environ).path
 
 
 def probe_version(binary: Path) -> str | None:

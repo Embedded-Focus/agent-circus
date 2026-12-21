@@ -11,7 +11,7 @@ import agent_circus.doctor as doctor_module
 from agent_circus.cli import app
 from agent_circus.exceptions import AgentCircusError
 from agent_circus.hostports import pick_free_port
-from agent_circus.msb import MsbCommandError
+from agent_circus.msb import MsbBinary, MsbCommandError
 
 runner = CliRunner()
 
@@ -63,10 +63,47 @@ class FakeInvoker:
         return type("R", (), {"returncode": 0, "stdout": "", "stderr": ""})()
 
 
+class FakeGateway:
+    """Async gateway for the doctor CLI tests, driven by ``behavior``.
+
+    Serves the sandbox list and saved-config reads from the same
+    ``behavior`` mapping the fake invoker uses, so the doctor command
+    never touches the real SDK.
+    """
+
+    behavior: ClassVar[dict] = {}
+
+    async def list_sandboxes(self, *, running_only: bool = False):
+        from agent_circus.sandbox import parse_sandbox_list_output
+
+        self.behavior.setdefault("invocations", []).append(["list"])
+        if self.behavior.get("fail_list"):
+            raise AgentCircusError(
+                "msb list failed with exit code 1: '/msb' is not owned by this account"
+            )
+        return parse_sandbox_list_output(self.behavior.get("list_output", "[]"))
+
+    async def saved_config(self, name: str) -> str:
+        return self.behavior.get("inspect_json", "{}")
+
+    async def exec(self, name, command, *, check=True, timeout=None, **kwargs):
+        from agent_circus.msb_sdk import ExecOutcome
+
+        text = " ".join(command)
+        for marker, (rc, out) in self.behavior.get("exec_handlers", {}).items():
+            if marker in text:
+                return ExecOutcome(exit_code=rc, stdout=out, stderr="")
+        return ExecOutcome(exit_code=0, stdout="", stderr="")
+
+    async def image_exists(self, reference: str) -> bool:
+        return self.behavior.get("image_present", True)
+
+
 @pytest.fixture
 def doctor_env(tmp_path, monkeypatch):
     """Isolate config and fake the msb binary for doctor runs."""
     FakeInvoker.behavior = {}
+    FakeGateway.behavior = FakeInvoker.behavior
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "xdg-config"))
     monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "xdg-data"))
     fake_binary = tmp_path / "bin" / "msb"
@@ -74,10 +111,13 @@ def doctor_env(tmp_path, monkeypatch):
     fake_binary.write_text("#!/bin/sh\necho 'msb 0.7.12'\n")
     fake_binary.chmod(0o755)
     monkeypatch.setattr(
-        doctor_module, "resolve_msb_binary", lambda _binary: fake_binary
+        doctor_module,
+        "resolve_msb_binary_details",
+        lambda _binary: MsbBinary(fake_binary, "[msb] binary"),
     )
     monkeypatch.setattr(doctor_module, "expected_msb_version", lambda: "0.7.12")
     monkeypatch.setattr(doctor_module, "MsbInvoker", FakeInvoker)
+    monkeypatch.setattr(doctor_module, "MsbSdkGateway", lambda _b: FakeGateway())
     return tmp_path
 
 
@@ -127,7 +167,9 @@ def test_doctor_json_exit_one_and_ok_false(doctor_env):
     assert result.exit_code == 1
     document = json.loads(result.output)
     assert document["ok"] is False
-    assert document["summary"]["fail"] == 1
+    # The failing list is reported twice: the runtime probe and the
+    # storage check both read it through the gateway.
+    assert document["summary"]["fail"] == 2
 
 
 def test_doctor_json_verbose_stays_valid_json(doctor_env):
@@ -195,7 +237,7 @@ def test_doctor_uses_workspace_sandbox_from_single_list(doctor_env):
     )
     assert result.exit_code == 0
     list_calls = [
-        args for args in FakeInvoker.behavior["invocations"] if args[0] == "list"
+        args for args in FakeGateway.behavior["invocations"] if args == ["list"]
     ]
     assert len(list_calls) == 1
 
@@ -313,16 +355,11 @@ def test_doctor_json_verbose_never_leaks_command_error_secrets(doctor_env):
     secret_message = "msb list failed with exit code 1: token MSG-SECRET-1"
     secret_stderr = "substitution trace STDERR-SECRET-2"
 
-    class CommandErrorInvoker(FakeInvoker):
-        def run(self, args, **kwargs):
-            self.behavior.setdefault("invocations", []).append(args)
-            if args[0] == "list":
-                raise MsbCommandError(
-                    secret_message, returncode=1, stderr=secret_stderr
-                )
-            return super().run(args, **kwargs)
+    class CommandErrorGateway(FakeGateway):
+        async def list_sandboxes(self, *, running_only: bool = False):
+            raise MsbCommandError(secret_message, returncode=1, stderr=secret_stderr)
 
-    doctor_module.MsbInvoker = cast("Any", CommandErrorInvoker)
+    doctor_module.MsbSdkGateway = cast("Any", lambda _b: CommandErrorGateway())
     result = runner.invoke(
         app,
         ["doctor", "--workspace", str(doctor_env), "--format", "json", "--verbose"],
@@ -352,18 +389,15 @@ def test_doctor_text_keeps_safe_permission_remedy(doctor_env):
     import agent_circus.doctor as dm
     from agent_circus.msb import MsbCommandError
 
-    class PermissionInvoker(FakeInvoker):
-        def run(self, args, **kwargs):
-            self.behavior.setdefault("invocations", []).append(args)
-            if args[0] == "list":
-                raise MsbCommandError(
-                    "msb list failed with exit code 1",
-                    returncode=1,
-                    stderr="'/msb' is not owned by this account",
-                )
-            return super().run(args, **kwargs)
+    class PermissionGateway(FakeGateway):
+        async def list_sandboxes(self, *, running_only: bool = False):
+            raise MsbCommandError(
+                "msb list failed with exit code 1",
+                returncode=1,
+                stderr="'/msb' is not owned by this account",
+            )
 
-    dm.MsbInvoker = cast("Any", PermissionInvoker)
+    dm.MsbSdkGateway = cast("Any", lambda _b: PermissionGateway())
     result = runner.invoke(app, ["doctor", "--workspace", str(doctor_env)])
     assert result.exit_code == 1
     assert "owned by another account" in result.output

@@ -7,6 +7,7 @@ import json
 import tarfile
 from pathlib import Path
 from typing import Any, cast
+from unittest.mock import patch
 
 import pytest
 from harness_helpers import FakeInvoker, builtin_selection
@@ -110,16 +111,25 @@ def test_install_layers_installs_missing_layers(builtins, base, tmp_path: Path) 
     ]
     progress: list[str] = []
 
-    records = install_layers(
-        cast(MsbInvoker, invoker),
-        _config(tmp_path),
-        harnesses,
-        stored,
-        cache,
-        blob_cache,
-        progress=progress.append,
-        environ={"XDG_STATE_HOME": str(tmp_path / "state")},
-    )
+    from conftest import CallsGateway
+
+    import agent_circus.harness_installer as installer_module
+
+    with patch.object(
+        installer_module,
+        "create_gateway",
+        lambda binary: CallsGateway(invoker.run),
+    ):
+        records = install_layers(
+            cast(MsbInvoker, invoker),
+            _config(tmp_path),
+            harnesses,
+            stored,
+            cache,
+            blob_cache,
+            progress=progress.append,
+            environ={"XDG_STATE_HOME": str(tmp_path / "state")},
+        )
 
     assert sorted(records) == sorted(s.name for s in harnesses)
     assert any("installing ..." in line for line in progress)
@@ -149,16 +159,25 @@ def test_install_layers_refresh_reinstalls_cached(
         ]
     )
 
-    records = install_layers(
-        cast(MsbInvoker, invoker),
-        _config(tmp_path),
-        [selected],
-        stored,
-        cache,
-        blob_cache,
-        refresh=True,
-        environ={"XDG_STATE_HOME": str(tmp_path / "state")},
-    )
+    from conftest import CallsGateway
+
+    import agent_circus.harness_installer as installer_module
+
+    with patch.object(
+        installer_module,
+        "create_gateway",
+        lambda binary: CallsGateway(invoker.run),
+    ):
+        records = install_layers(
+            cast(MsbInvoker, invoker),
+            _config(tmp_path),
+            [selected],
+            stored,
+            cache,
+            blob_cache,
+            refresh=True,
+            environ={"XDG_STATE_HOME": str(tmp_path / "state")},
+        )
 
     assert "pi" in records
 

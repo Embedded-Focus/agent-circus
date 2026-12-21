@@ -6,44 +6,111 @@ from pathlib import Path
 import pytest
 
 import agent_circus.msb as msb_module
-from agent_circus.exceptions import MsbCommandError, MsbNotFoundError
+from agent_circus.exceptions import (
+    MsbCommandError,
+    MsbNotFoundError,
+    MsbPathConflictError,
+)
 from agent_circus.msb import (
     MsbInvoker,
     check_version,
     probe_version,
     resolve_msb_binary,
+    resolve_msb_binary_details,
 )
 
 
 def test_resolve_msb_binary_prefers_config_path(tmp_path):
     binary = tmp_path / "msb"
     binary.touch()
-    assert resolve_msb_binary(str(binary)) == binary
+    assert resolve_msb_binary(str(binary), environ={}) == binary
 
 
 def test_resolve_msb_binary_rejects_missing_config_path(tmp_path):
     with pytest.raises(MsbNotFoundError, match="does not exist"):
-        resolve_msb_binary(str(tmp_path / "absent"))
+        resolve_msb_binary(str(tmp_path / "absent"), environ={})
 
 
 def test_resolve_msb_binary_falls_back_to_bundled(monkeypatch):
     bundled = Path("/bundled/msb")
     monkeypatch.setattr(msb_module, "_bundled_msb_path", lambda: bundled)
     monkeypatch.setattr(msb_module.shutil, "which", lambda name: None)
-    assert resolve_msb_binary(None) == bundled
+    assert resolve_msb_binary(None, environ={}) == bundled
 
 
 def test_resolve_msb_binary_falls_back_to_path(monkeypatch):
     monkeypatch.setattr(msb_module, "_bundled_msb_path", lambda: None)
     monkeypatch.setattr(msb_module.shutil, "which", lambda name: "/usr/bin/msb")
-    assert resolve_msb_binary(None) == Path("/usr/bin/msb")
+    assert resolve_msb_binary(None, environ={}) == Path("/usr/bin/msb")
 
 
 def test_resolve_msb_binary_raises_when_nothing_found(monkeypatch):
     monkeypatch.setattr(msb_module, "_bundled_msb_path", lambda: None)
     monkeypatch.setattr(msb_module.shutil, "which", lambda name: None)
     with pytest.raises(MsbNotFoundError, match="No msb binary found"):
-        resolve_msb_binary(None)
+        resolve_msb_binary(None, environ={})
+
+
+def test_resolve_msb_binary_honours_msb_path_first(tmp_path, monkeypatch):
+    binary = tmp_path / "msb"
+    binary.touch()
+    monkeypatch.setattr(msb_module, "_bundled_msb_path", lambda: Path("/bundled/msb"))
+    monkeypatch.setattr(msb_module.shutil, "which", lambda name: "/usr/bin/msb")
+    resolved = resolve_msb_binary_details(None, environ={"MSB_PATH": str(binary)})
+    assert resolved.path == binary
+    assert resolved.source == "MSB_PATH"
+
+
+def test_resolve_msb_binary_config_beats_bundled(tmp_path, monkeypatch):
+    config_binary = tmp_path / "msb"
+    config_binary.touch()
+    monkeypatch.setattr(msb_module, "_bundled_msb_path", lambda: Path("/bundled/msb"))
+    monkeypatch.setattr(msb_module.shutil, "which", lambda name: "/usr/bin/msb")
+    resolved = resolve_msb_binary_details(str(config_binary), environ={})
+    assert resolved.path == config_binary
+    assert resolved.source == "[msb] binary"
+
+
+def test_resolve_msb_binary_bundled_beats_path(tmp_path, monkeypatch):
+    monkeypatch.setattr(msb_module, "_bundled_msb_path", lambda: Path("/bundled/msb"))
+    monkeypatch.setattr(msb_module.shutil, "which", lambda name: "/usr/bin/msb")
+    resolved = resolve_msb_binary_details(None, environ={})
+    assert resolved.path == Path("/bundled/msb")
+    assert resolved.source == "bundled in the microsandbox package"
+
+
+def test_resolve_msb_binary_rejects_msb_path_that_does_not_exist(tmp_path):
+    with pytest.raises(MsbNotFoundError, match="MSB_PATH"):
+        resolve_msb_binary(None, environ={"MSB_PATH": str(tmp_path / "absent")})
+
+
+def test_resolve_msb_binary_rejects_msb_path_conflicting_with_config(tmp_path):
+    env_binary = tmp_path / "env-msb"
+    env_binary.touch()
+    config_binary = tmp_path / "config-msb"
+    config_binary.touch()
+    with pytest.raises(MsbPathConflictError) as excinfo:
+        resolve_msb_binary(str(config_binary), environ={"MSB_PATH": str(env_binary)})
+    message = str(excinfo.value)
+    assert str(env_binary) in message
+    assert str(config_binary) in message
+    assert "Unset MSB_PATH" in message
+
+
+def test_resolve_msb_binary_accepts_msb_path_matching_config_via_symlink(
+    tmp_path,
+):
+    target = tmp_path / "real-msb"
+    target.touch()
+    env_link = tmp_path / "env-link"
+    env_link.symlink_to(target)
+    config_link = tmp_path / "config-link"
+    config_link.symlink_to(target)
+    resolved = resolve_msb_binary_details(
+        str(config_link), environ={"MSB_PATH": str(env_link)}
+    )
+    assert resolved.path == env_link
+    assert resolved.source == "MSB_PATH"
 
 
 def test_probe_version_parses_semver(tmp_path):
@@ -88,6 +155,80 @@ def test_check_version_skips_drift_check_for_bundled_binary(
     # The skip is silent: no per-invocation noise for the (correct)
     # bundled-binary path, even at DEBUG level.
     assert not caplog.records
+
+
+def test_bundled_msb_path_is_the_wheel_binary():
+    """The bundled path comes from the wheel layout, not the SDK resolver."""
+    pytest.importorskip("microsandbox")
+    import microsandbox
+
+    expected = Path(microsandbox.__file__).parent / "_bundled" / "bin" / "msb"
+    assert msb_module._bundled_msb_path() == expected
+    assert expected.is_file()
+
+
+def test_bundled_msb_path_ignores_msb_path(tmp_path, monkeypatch):
+    """MSB_PATH selects the runtime binary; the wheel binary stays the same."""
+    pytest.importorskip("microsandbox")
+    import microsandbox
+
+    other = tmp_path / "bin" / "msb"
+    other.parent.mkdir()
+    # The layout msb accepts: a lib directory with libkrunfw next to bin.
+    (tmp_path / "lib").mkdir()
+    other.touch()
+    monkeypatch.setenv("MSB_PATH", str(other))
+    expected = Path(microsandbox.__file__).parent / "_bundled" / "bin" / "msb"
+    assert msb_module._bundled_msb_path() == expected
+
+
+def test_is_bundled_msb_false_for_the_msb_path_binary(tmp_path, monkeypatch):
+    """A binary selected through MSB_PATH is not the bundled one."""
+    bundled = tmp_path / "wheel" / "msb"
+    bundled.parent.mkdir()
+    bundled.touch()
+    other = tmp_path / "bin" / "msb"
+    other.parent.mkdir()
+    other.touch()
+    monkeypatch.setattr(msb_module, "_bundled_msb_path", lambda: bundled)
+    monkeypatch.setenv("MSB_PATH", str(other))
+    assert msb_module.is_bundled_msb(other) is False
+    assert msb_module.is_bundled_msb(bundled) is True
+
+
+def test_is_bundled_msb_false_after_the_runtime_was_pinned(tmp_path):
+    """A pinned runtime path does not turn that binary into the bundled one."""
+    pytest.importorskip("microsandbox")
+    from agent_circus.msb_sdk import set_runtime_msb_path
+
+    pinned = tmp_path / "pinned" / "msb"
+    pinned.parent.mkdir()
+    pinned.touch()
+    set_runtime_msb_path(str(pinned))
+    try:
+        assert msb_module.is_bundled_msb(pinned) is False
+    finally:
+        restore = msb_module._bundled_msb_path()
+        if restore is not None:
+            set_runtime_msb_path(str(restore))
+
+
+def test_check_version_warns_for_the_msb_path_binary(tmp_path, monkeypatch, caplog):
+    """The drift check stays on for a binary selected through MSB_PATH."""
+    import logging
+
+    bundled = tmp_path / "wheel" / "msb"
+    bundled.parent.mkdir()
+    other = tmp_path / "bin" / "msb"
+    other.parent.mkdir()
+    other.write_text("#!/bin/sh\necho 'msb 9.9.9'\n")
+    other.chmod(0o755)
+    monkeypatch.setattr(msb_module, "_bundled_msb_path", lambda: bundled)
+    monkeypatch.setenv("MSB_PATH", str(other))
+    with caplog.at_level(logging.WARNING):
+        version = check_version(other, expected="0.7.11")
+    assert version == "9.9.9"
+    assert any("differs" in record.getMessage() for record in caplog.records)
 
 
 def test_check_version_passes_when_versions_match(tmp_path, caplog):
@@ -179,6 +320,19 @@ def test_remediation_hint_empty_for_unknown_errors():
     from agent_circus.msb import remediation_hint
 
     assert remediation_hint("some unrelated failure") == ""
+
+
+def test_remediation_hint_names_the_libkrunfw_fix():
+    from agent_circus.msb import remediation_hint
+
+    stderr = (
+        "RuntimeIncompleteError: /tmp/fake/bin/msb has no matching "
+        "libkrunfw; run setup::install_runtime or set MSB_PATH and "
+        "MSB_LIBKRUNFW_PATH"
+    )
+    hint = remediation_hint(stderr)
+    assert "libkrunfw library in the lib directory" in hint
+    assert "unset MSB_PATH" in hint
 
 
 def test_invoker_reports_missing_binary(tmp_path):

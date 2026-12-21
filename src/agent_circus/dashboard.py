@@ -17,9 +17,9 @@ import logging
 import re
 import shlex
 import time
-from collections.abc import Callable
-from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any, Literal
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass, field, replace
+from typing import TYPE_CHECKING, Any, Literal, Protocol
 
 from .config import (
     ROUTER_GUEST_PORT,
@@ -31,18 +31,15 @@ from .config import (
 from .daemons import parse_status_output
 from .dashboard_history import ResourceHistory
 from .exceptions import ConfigurationError, MsbCommandError
+from .msb_sdk import ExecOutcome
 from .projects import classify_project_sandbox, project_root_mount_sources
 from .sandbox import (
     DOCKER_DATA_GUEST_PATH,
     SandboxInfo,
     SandboxMetrics,
-    build_inspect_args,
-    build_list_args,
-    build_metrics_args,
+    inspect_resources_cpus,
     parse_inspect_bind_mounts,
     parse_inspect_ports_ordered,
-    parse_metrics_output,
-    parse_sandbox_list_output,
     router_forward,
 )
 
@@ -55,7 +52,28 @@ REFRESH_INTERVAL_S = 3.0
 #: Seconds to wait for one bulk ``msb metrics`` command.
 METRICS_TIMEOUT_S = 10.0
 
-#: Router state as shown per sandbox.
+
+class DashboardBackend(Protocol):
+    """Async reads the dashboard collector needs from msb.
+
+    The SDK gateway implements this directly. Methods raise
+    :class:`MsbCommandError` (or :class:`ConfigurationError` for
+    unusable output) on failure.
+    """
+
+    async def list_sandboxes(self) -> list[SandboxInfo]: ...
+
+    async def saved_config(self, name: str) -> str: ...
+
+    async def metrics(
+        self, *, timeout: float | None = None
+    ) -> dict[str, SandboxMetrics]: ...
+
+    async def read_log(
+        self, name: str, command: Sequence[str], *, timeout: float
+    ) -> ExecOutcome: ...
+
+
 RouterState = Literal["ok", "stopped", "no-router", "unreachable", "outdated"]
 
 _DAEMON_NAME = re.compile(r"^[a-z0-9][a-z0-9-]{0,39}$")
@@ -208,20 +226,26 @@ class InspectFacts:
     :ivar workspace: Host path of the workspace bind mount, or ``None``.
     :ivar binds: All ``(host path, guest path)`` bind mounts, the input
         of the shared project classifier.
+    :ivar cpus: Allocated CPU count from ``spec.resources.cpus``, or
+        ``None`` when the config does not report one. The bulk metrics
+        report carries no CPU count (G11), so the dashboard merges it
+        from here.
     """
 
     ports: tuple[tuple[str, int, int, str], ...]
     workspace: str | None
     binds: tuple[tuple[str, str], ...] = ()
+    cpus: int | None = None
 
 
 def inspect_facts(output: str) -> InspectFacts:
-    """Extract ports and the workspace host path from msb inspect JSON.
+    """Extract ports, the workspace host path, and the CPU count.
 
     The workspace is the host path of the bind mount whose guest path is
     the canonical guest project root (``/workspace``).
 
-    :param output: Raw stdout of ``msb inspect --format json``.
+    :param output: Raw stdout of ``msb inspect --format json`` (the SDK
+        backend serves the saved config document instead).
     :returns: The extracted facts.
     :raises ConfigurationError: If the output cannot be parsed.
     """
@@ -231,7 +255,12 @@ def inspect_facts(output: str) -> InspectFacts:
     # source is the recorded workspace of the sandbox.
     sources = project_root_mount_sources(binds)
     workspace = sources[0] if sources else None
-    return InspectFacts(ports=tuple(ports), workspace=workspace, binds=tuple(binds))
+    return InspectFacts(
+        ports=tuple(ports),
+        workspace=workspace,
+        binds=tuple(binds),
+        cpus=inspect_resources_cpus(output),
+    )
 
 
 def build_daemon_views(
@@ -562,8 +591,13 @@ class DashboardCollector:
         router_fetch=fetch_router_status,
         history: ResourceHistory | None = None,
         sleep: Callable[[float], Any] = asyncio.sleep,
+        backend: DashboardBackend,
     ) -> None:
-        """Store the invoker and settings.
+        """Store the invoker, the backend, and the settings.
+
+        The invoker stays for the guest exec calls (daemon logs), which
+        are not part of the backend seam. *backend* serves the list,
+        saved-config, and metrics reads.
 
         :param invoker: Invoker bound to the resolved msb binary.
         :param proxy_port: Host port of the central proxy.
@@ -574,8 +608,10 @@ class DashboardCollector:
             ``None`` creates one bound to *clock*.
         :param sleep: Awaitable delay used between collection rounds
             (injected for tests; production uses :func:`asyncio.sleep`).
+        :param backend: Read backend (the SDK gateway).
         """
         self._invoker = invoker
+        self._backend = backend
         self._proxy_port = proxy_port
         self._clock = clock
         self._router_fetch = router_fetch
@@ -589,48 +625,32 @@ class DashboardCollector:
         self._history = history if history is not None else ResourceHistory(clock=clock)
 
     async def _collect_metrics(self) -> dict[str, SandboxMetrics]:
-        """Run one bulk ``msb metrics`` command for all sandboxes.
+        """Fetch one bulk metrics sample for all sandboxes.
 
-        :returns: Valid samples by sandbox name; empty when the command
-            fails or the output is not a valid document. Sets
+        The fetch runs under :data:`METRICS_TIMEOUT_S`, so a sandbox
+        that does not answer cannot hang the refresh round.
+
+        :returns: Valid samples by sandbox name; empty when the fetch
+            fails or the report is not a usable document. Sets
             :attr:`_metrics_error` to a short safe message on failure
             (never raw stderr or exception details).
         """
         self._metrics_error = None
         try:
-            result = await asyncio.to_thread(
-                self._invoker.run,
-                build_metrics_args(),
-                check=False,
-                timeout=METRICS_TIMEOUT_S,
-            )
+            return await self._backend.metrics(timeout=METRICS_TIMEOUT_S)
         except (MsbCommandError, OSError, TimeoutError) as e:
             self._metrics_error = "msb metrics failed"
             logger.debug("msb metrics command failed: %s", e)
             return {}
-        if result.returncode != 0:
-            self._metrics_error = "msb metrics failed"
-            return {}
-        try:
-            return parse_metrics_output(result.stdout)
         except ConfigurationError as e:
             self._metrics_error = "msb metrics returned unusable output"
             logger.debug("msb metrics parse failed: %s", e)
             return {}
 
     async def _refresh(self) -> None:
-        """Run one ``msb list``, inspect, router-status and metrics round."""
+        """Run one list, inspect, router-status and metrics round."""
         try:
-            result = await asyncio.to_thread(
-                self._invoker.run, build_list_args(running_only=False), check=False
-            )
-            if result.returncode != 0:
-                raise MsbCommandError(
-                    "msb list failed",
-                    returncode=result.returncode,
-                    stderr=result.stderr or "",
-                )
-            infos = parse_sandbox_list_output(result.stdout)
+            infos = await self._backend.list_sandboxes()
         except (MsbCommandError, ConfigurationError) as e:
             stderr_line = str(getattr(e, "stderr", "") or "").strip().splitlines()
             detail = stderr_line[0] if stderr_line else str(e)
@@ -640,7 +660,7 @@ class DashboardCollector:
         self._generated_at = self._clock()
 
         async def facts_for(info: SandboxInfo) -> tuple[str, InspectFacts | None]:
-            """Inspect one sandbox, reusing the cache for the same creation."""
+            """Read one sandbox's saved config, reusing cached facts."""
             cached = self._facts_cache.get(info.name)
             if (
                 cached is not None
@@ -649,13 +669,7 @@ class DashboardCollector:
             ):
                 return info.name, cached[1]
             try:
-                result = await asyncio.to_thread(
-                    self._invoker.run, build_inspect_args(info.name), check=False
-                )
-                if result.returncode != 0:
-                    facts = None
-                else:
-                    facts = inspect_facts(result.stdout)
+                facts = inspect_facts(await self._backend.saved_config(info.name))
             except (MsbCommandError, ConfigurationError):
                 facts = None
             if info.created_at is not None and facts is not None:
@@ -682,6 +696,13 @@ class DashboardCollector:
 
         routers = await asyncio.gather(*(router_for(info) for info in infos))
         metrics = await self._collect_metrics()
+        # The bulk metrics report carries no CPU count (gap G11), so the
+        # saved config's spec.resources.cpus fills it. A sample the
+        # config cannot enrich keeps the CPU column empty, like before.
+        for name, sample in metrics.items():
+            facts = facts_by_name.get(name)
+            if sample.cpu_count is None and facts is not None and facts.cpus:
+                metrics[name] = replace(sample, cpu_count=facts.cpus)
         # Only a usable document can prove that a record is missing; a
         # failed command already shows the metrics banner instead.
         metrics_usable = self._metrics_error is None
@@ -812,14 +833,12 @@ class DashboardCollector:
             sandbox in the last views or the daemon is unknown.
         """
         from .daemons import build_logs_command
-        from .exec_ import build_exec_args
+        from .router import ROUTER_LOG_DIR
 
         view = await self.running_managed_view(sandbox)
         if view is None:
             raise KeyError(f"no running managed sandbox named {sandbox!r}")
         if daemon == "_router":
-            from .router import ROUTER_LOG_DIR
-
             command = ["tail", "-n", str(lines), f"{ROUTER_LOG_DIR}/current"]
         else:
             if not _DAEMON_NAME.fullmatch(daemon) or not any(
@@ -827,11 +846,8 @@ class DashboardCollector:
             ):
                 raise KeyError(f"no daemon named {daemon!r} in sandbox {sandbox!r}")
             command = build_logs_command(daemon, lines, follow=False)
-        args = build_exec_args(sandbox, command, tty=None)
-        result = await asyncio.to_thread(
-            self._invoker.run, args, check=False, timeout=10
-        )
-        text = result.stdout or ""
-        if result.returncode != 0 and result.stderr:
+        result = await self._backend.read_log(sandbox, command, timeout=10)
+        text = result.stdout
+        if result.exit_code != 0 and result.stderr:
             text += "\n--- stderr ---\n" + result.stderr
         return text

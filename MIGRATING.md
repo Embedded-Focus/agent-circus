@@ -27,6 +27,14 @@ and composes both into the image of each sandbox. This section moves a
 - **Version updates are yours to make.** 2.x shipped the agent versions
   inside the image. 3.0 installs them from definitions, so you pin a
   version or refresh it (see below).
+- **agent-circus talks to the runtime through the Python SDK.** It uses
+  the SDK of the `microsandbox` package instead of starting the `msb`
+  binary for every call. The `microsandbox` package must be version
+  0.8.5 or newer (0.8.x).
+- **`MSB_PATH` is honoured ahead of `[msb] binary`.** If you already
+  set `MSB_PATH`, agent-circus uses that binary too. When `MSB_PATH`
+  and `binary` name different files, agent-circus stops with an error
+  that names both paths.
 
 ### Removed Config Keys
 
@@ -90,6 +98,7 @@ renames:
 | `msb.image` | `image.composite` |
 | – | `image.base` (new) |
 | – | `harness.definitions` (new) |
+| – | `msb.runtime` (new) |
 
 ### Root Disks and Docker
 

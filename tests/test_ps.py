@@ -610,15 +610,11 @@ def test_format_project_table_is_column_aligned():
 def test_ps_fails_on_msb_error(tmp_path, monkeypatch):
     from agent_circus.exceptions import MsbCommandError
 
-    class FailingInvoker:
-        def __init__(self, binary: Path) -> None: ...
-
-        def run(self, args, **kwargs):
+    class FailingGateway:
+        async def list_sandboxes(self, *, running_only: bool = False):
             raise MsbCommandError("boom", returncode=1, stderr="boom")
 
-    monkeypatch.setattr(cli_module, "resolve_msb_binary", lambda b: Path("/fake"))
-    monkeypatch.setattr(cli_module, "check_version", lambda binary: None)
-    monkeypatch.setattr(cli_module, "MsbInvoker", FailingInvoker)
+    monkeypatch.setattr(cli_module, "create_gateway", lambda b: FailingGateway())
 
     result = runner.invoke(app, ["ps", "--workspace", str(tmp_path)])
     assert result.exit_code == 1

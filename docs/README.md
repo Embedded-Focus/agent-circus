@@ -132,7 +132,7 @@ below links to the section that explains it.
   sandbox](operations.md#doctor). It changes nothing.
 - An [execution trace](agents.md#execution-traces) records the resource use of one
   agent session and metadata about its ACP traffic.
-- `agent-circus msb` runs the [bundled msb binary](basics.md#version-information)
+- `agent-circus msb` runs the [resolved msb binary](basics.md#version-information)
   with your arguments.
 
 agent-circus also has limits. By default, the sandbox has open network

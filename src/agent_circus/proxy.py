@@ -33,7 +33,7 @@ from .dashboard_http import is_dashboard_host
 from .exceptions import MsbCommandError
 from .proxy_stats import parse_request_line
 from .public_url import PublicUrl, is_public_host, split_public_daemon_host
-from .sandbox import build_inspect_args, parse_inspect_ports_ordered, router_forward
+from .sandbox import parse_inspect_ports_ordered, router_forward
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
@@ -54,6 +54,15 @@ class _MsbRunner(Protocol):
         timeout: float | None = None,
         check: bool = True,
     ) -> CompletedProcess[str]: ...
+
+
+class RouterBackend(Protocol):
+    """Async read the router resolver needs from msb.
+
+    The SDK gateway implements this directly.
+    """
+
+    async def saved_config(self, name: str) -> str: ...
 
 
 class _RouterResolverLike(Protocol):
@@ -329,14 +338,25 @@ class RouterResolver:
     to one sandbox does not spawn an inspect per connection.
     """
 
-    def __init__(self, invoker: _MsbRunner, ttl: float = RESOLVER_TTL_S) -> None:
-        """Store the invoker and the cache TTL.
+    def __init__(
+        self,
+        invoker: _MsbRunner,
+        backend: RouterBackend,
+        ttl: float = RESOLVER_TTL_S,
+    ) -> None:
+        """Store the invoker and the read backend.
 
-        :param invoker: Invoker bound to the resolved msb binary.
+        :param invoker: Invoker bound to the resolved msb binary; kept
+            so the resolver's caller passes one resolved binary.
+        :param backend: Async read backend (the SDK gateway); serves
+            the saved-config reads.
         :param ttl: Seconds an inspect answer stays cached.
+        :param backend: Async read backend (the SDK gateway); serves
+            the saved-config reads.
         """
         self._invoker = invoker
         self._ttl = ttl
+        self._backend = backend
         self._cache: dict[str, tuple[float, RouterLookup]] = {}
 
     async def resolve(self, sandbox: str) -> RouterLookup:
@@ -354,22 +374,18 @@ class RouterResolver:
         return lookup
 
     async def _inspect(self, sandbox: str) -> RouterLookup:
-        """Run ``msb inspect`` in a worker thread and parse the ports.
+        """Read the sandbox's saved config and parse the ports.
 
         :param sandbox: Sandbox name.
         :returns: The lookup result; failures degrade to ``"unknown"``.
         """
         try:
-            result = await asyncio.to_thread(
-                self._invoker.run, build_inspect_args(sandbox), check=False
-            )
+            inspect_output = await self._backend.saved_config(sandbox)
         except MsbCommandError as e:
             logger.debug("Router inspect for %s failed: %s", sandbox, e)
             return RouterLookup(status="unknown")
-        if result.returncode != 0:
-            return RouterLookup(status="unknown")
         try:
-            ports = parse_inspect_ports_ordered(result.stdout)
+            ports = parse_inspect_ports_ordered(inspect_output)
         except ConfigurationError as e:
             logger.debug("Router inspect parse for %s failed: %s", sandbox, e)
             return RouterLookup(status="unknown")

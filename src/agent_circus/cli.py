@@ -14,10 +14,10 @@ import tempfile
 import time
 import urllib.parse
 import webbrowser
-from collections.abc import Callable, Mapping
+from collections.abc import Awaitable, Callable, Coroutine, Mapping, Sequence
 from dataclasses import replace
 from datetime import UTC, datetime
-from pathlib import Path, PurePosixPath
+from pathlib import Path
 from typing import Annotated, Any, NoReturn
 
 import typer
@@ -114,20 +114,17 @@ from .exceptions import (
 )
 from .exec_ import (
     S6_PID1_COMM,
-    build_exec_args,
-    build_host_cas_probe_args,
-    build_init_shutdown_args,
-    build_install_executable_args,
-    build_pid1_probe_args,
-    build_prepare_ssh_dir_args,
-    build_remove_guest_symlink_args,
-    build_repair_codex_daemon_args,
-    build_ssh_agent_probe_args,
-    build_write_claude_trust_args,
-    build_write_gitconfig_args,
-    build_write_hosts_args,
-    build_write_trust_args,
-    run_acp_stream,
+    SSH_AGENT_PROBE_ENV,
+    exec_command_with_env,
+    host_cas_probe_command,
+    install_executable_command,
+    prepare_ssh_dir_command,
+    repair_codex_daemon_command,
+    ssh_agent_probe_command,
+    write_claude_trust_command,
+    write_gitconfig_command,
+    write_hosts_command,
+    write_trust_command,
 )
 from .gitconfig import (
     GIT_GUEST_HOST_CONFIG,
@@ -184,6 +181,7 @@ from .hosts import (
     validate_host_lines,
 )
 from .images import (
+    ImageEntry,
     build_image_list_args,
     build_image_remove_args,
     parse_image_entries,
@@ -209,6 +207,13 @@ from .msb import (
     kvm_access_problem,
     probe_version,
     resolve_msb_binary,
+)
+from .msb_sdk import (
+    TRUST_HOST_CAS_LABEL,
+    ExecOutcome,
+    MsbGateway,
+    create_gateway,
+    run_async,
 )
 from .oci.blobs import BlobCache, default_blob_cache_dir
 from .oci.platform import host_platform
@@ -247,23 +252,15 @@ from .router import (
 from .sandbox import (
     SandboxInfo,
     VolumeInfo,
-    build_copy_args,
     build_inspect_args,
-    build_list_args,
-    build_remove_args,
-    build_run_args,
-    build_start_args,
-    build_stop_args,
-    build_volume_list_args,
     build_volume_remove_args,
     parse_inspect_bind_mounts,
     parse_inspect_disk_config,
     parse_inspect_mask_mounts,
     parse_inspect_ports,
     parse_inspect_ports_ordered,
-    parse_sandbox_list_output,
+    parse_root_disk_spec,
     parse_size_mib,
-    parse_volume_list_output,
     router_forward,
     sandbox_image,
 )
@@ -284,8 +281,10 @@ from .tracing import TraceSession
 from .utils import setup_logging
 from .volumes import format_capacity, format_volume_json, format_volume_table
 from .webshell import (
+    SHELL_SCRIPT,
+    ShellLaunch,
     ShellManager,
-    build_shell_argv,
+    ShellProcess,
     load_or_create_shell_token,
     read_shell_token,
     shell_launch_for_workspace,
@@ -324,8 +323,10 @@ app.add_typer(image_app, name="image")
 
 logger = logging.getLogger(__name__)
 
-#: Budget for the post-boot/start dockerd readiness probe.
+#: Attempts the dockerd readiness probe makes before giving up.
 DOCKERD_PROBE_ATTEMPTS = 20
+
+#: Seconds to wait for one dockerd probe attempt before retrying.
 DOCKERD_PROBE_DELAY = 1.5
 
 #: Retry budget for the ``ssh-add -l`` probe while the guest bridge starts.
@@ -334,6 +335,10 @@ SSH_AGENT_PROBE_DELAY = 0.5
 
 #: Seconds between ``msb list`` polls while waiting for an s6 shutdown.
 STOP_POLL_INTERVAL = 0.5
+
+#: Seconds the best-effort guest ``sync`` before a stop may take. Short,
+#: so a stuck guest delays the stop by at most this.
+STOP_SYNC_TIMEOUT_S = 5.0
 
 #: Seconds agent-circus waits for an autostarted daemon's port to open.
 DAEMON_READY_TIMEOUT = 30
@@ -369,6 +374,21 @@ def _configure_acp_logging(settings: object) -> None:
     level = options.get("log_level") or "INFO"
     log_file = options.get("log_file") or DEFAULT_ACP_LOG_FILE
     setup_logging(level=str(level), log_file=Path(log_file), to_stderr=False)
+
+
+def _acp_stderr_log_path(settings: object) -> Path:
+    """Return the log file that receives guest stderr in ACP mode.
+
+    The same file the ACP logging writes: the guest's stderr events
+    join the agent-circus log lines, and the terminal stays clean (the
+    ACP backend treats stderr as an error channel).
+
+    :param settings: Value of ``ctx.obj`` as set by the ``main``
+        callback.
+    :returns: The log file path.
+    """
+    options = settings if isinstance(settings, dict) else {}
+    return Path(options.get("log_file") or DEFAULT_ACP_LOG_FILE)
 
 
 @app.callback()
@@ -496,7 +516,7 @@ def version(
     try:
         binary = resolve_msb_binary(config.binary)
     except AgentCircusError as e:
-        print(f"msb binary: not found ({e})")
+        print(f"msb binary: not usable ({e})")
         raise typer.Exit(code=1) from e
     if msb_path:
         print(binary)
@@ -537,12 +557,13 @@ def msb_(
 
     Everything after 'msb' goes to msb unchanged, including --help; msb
     commands use the internal sandbox name agents-<project>. The binary
-    is the same one all other commands use: [msb] binary from the
-    configuration, then the bundled binary. The command replaces its
-    own process with msb, so msb gets the signals and the terminal and
-    sets the exit code. An invalid configuration does not block the
-    command; the default binary search (bundled binary, then ``msb`` on
-    ``PATH``) applies then.
+    is the same one all other commands use: MSB_PATH, then [msb]
+    binary from the configuration, then the bundled binary. MSB_PATH
+    and [msb] binary together must name the same file. The command
+    replaces its own process with msb, so msb gets the signals and the
+    terminal and sets the exit code. An invalid configuration does not
+    block the command; the default binary search (bundled binary, then
+    ``msb`` on ``PATH``) applies then.
     """
     try:
         config = load_config(workspace)
@@ -622,7 +643,8 @@ def doctor(
             f"unsupported --format {format_!r} (expected text or json)"
         )
     context = doctor_module.build_context(workspace, verbose=verbose)
-    report = doctor_module.DoctorReport(results=doctor_module.collect_results(context))
+    results = run_async(doctor_module.collect_results(context))
+    report = doctor_module.DoctorReport(results=results)
     if format_ == "json":
         print(json.dumps(report.to_json(), indent=2))
     else:
@@ -631,16 +653,15 @@ def doctor(
         raise typer.Exit(code=1)
 
 
-def _list_sandboxes(invoker: MsbInvoker, *, running_only: bool) -> list[SandboxInfo]:
-    """Query and parse ``msb list`` output.
+def _list_sandboxes(gateway: MsbGateway, *, running_only: bool) -> list[SandboxInfo]:
+    """List the sandboxes through the gateway (sync wrapper).
 
-    :param invoker: Invoker bound to the resolved msb binary.
+    :param gateway: The SDK gateway.
     :param running_only: Restrict the query to running sandboxes.
-    :returns: Parsed sandbox entries.
-    :raises AgentCircusError: If the msb invocation or parsing fails.
+    :returns: Sandbox entries.
+    :raises AgentCircusError: If the gateway list fails.
     """
-    result = invoker.run(build_list_args(running_only=running_only))
-    return parse_sandbox_list_output(result.stdout)
+    return run_async(gateway.list_sandboxes(running_only=running_only))
 
 
 @app.command(name="ps")
@@ -710,24 +731,21 @@ def ps(
         print(f"Error: unsupported --format {format_!r} (expected table or json)")
         raise typer.Exit(code=1)
 
-    config, invoker = _resolve_invoker(workspace)
+    config, _invoker = _resolve_invoker(workspace)
     identity = resolve_project_identity(config, workspace)
     try:
-        sandboxes = _list_sandboxes(invoker, running_only=running_only)
+        selected = run_async(
+            _ps_via_sdk(
+                config.binary,
+                identity,
+                workspace,
+                show_all=show_all,
+                running_only=running_only,
+            )
+        )
     except AgentCircusError as e:
         print(f"Error: {e}")
         raise typer.Exit(code=1) from e
-
-    if show_all:
-        selected = _collect_all_project_statuses(invoker, sandboxes)
-    else:
-        try:
-            selected = _collect_workspace_project_status(
-                invoker, identity, workspace, sandboxes
-            )
-        except AgentCircusError as e:
-            print(f"Error: {e}")
-            raise typer.Exit(code=1) from e
 
     # Machine-readable formats stay parseable: no prose on stdout.
     if quiet:
@@ -776,18 +794,16 @@ def _project_status_from_inspect(
     )
 
 
-def _collect_all_project_statuses(
-    invoker: MsbInvoker, sandboxes: list[SandboxInfo]
+async def _collect_all_project_statuses(
+    gateway: MsbGateway, sandboxes: list[SandboxInfo]
 ) -> list[ProjectStatus]:
-    """Classify every listed sandbox into valid project statuses.
+    """Classify every listed sandbox into project statuses via the SDK.
 
-    Candidates are pre-filtered by the internal name rule (a plain VM
-    name is never inspected). A candidate whose inspection fails is
-    excluded fail-closed: it is never shown as a managed project, and a
-    warning names the failed inspection.
+    The saved
+    config comes from the gateway.
 
-    :param invoker: Invoker bound to the resolved msb binary.
-    :param sandboxes: Parsed ``msb list`` entries.
+    :param gateway: The SDK gateway.
+    :param sandboxes: Gateway list entries.
     :returns: Statuses of valid agent-circus projects, in list order.
     """
     statuses: list[ProjectStatus] = []
@@ -795,8 +811,8 @@ def _collect_all_project_statuses(
         if project_name_from_sandbox_name(entry.name) is None:
             continue
         try:
-            result = invoker.run(build_inspect_args(entry.name))
-            status = _project_status_from_inspect(entry, result.stdout)
+            inspect_output = await gateway.saved_config(entry.name)
+            status = _project_status_from_inspect(entry, inspect_output)
         except AgentCircusError as e:
             typer.echo(
                 f"Warning: excluding sandbox {entry.name}: {e}",
@@ -808,21 +824,21 @@ def _collect_all_project_statuses(
     return statuses
 
 
-def _collect_workspace_project_status(
-    invoker: MsbInvoker,
+async def _collect_workspace_project_status(
+    gateway: MsbGateway,
     identity: ProjectIdentity,
     workspace: Path,
     sandboxes: list[SandboxInfo],
 ) -> list[ProjectStatus]:
-    """Build the project status of the current workspace, if any.
+    """Build the current workspace's project status via the SDK.
 
-    Verifies the recorded workspace before the status is shown, so a
-    same-named project from another workspace is reported as a conflict
-    instead of being displayed.
+    The saved
+    config comes from the gateway.
 
-    :param invoker: Invoker bound to the resolved msb binary.
+    :param gateway: The SDK gateway.
     :param identity: Project identity of the current workspace.
-    :param sandboxes: Parsed ``msb list`` entries.
+    :param workspace: Workspace the command runs for.
+    :param sandboxes: Gateway list entries.
     :returns: Zero or one status.
     :raises AgentCircusError: If the sandbox exists but its inspection,
         classification, or workspace ownership fails.
@@ -830,13 +846,210 @@ def _collect_workspace_project_status(
     entry = next((s for s in sandboxes if s.name == identity.sandbox_name), None)
     if entry is None:
         return []
-    result = invoker.run(build_inspect_args(identity.sandbox_name))
-    target = require_valid_project_sandbox(identity, result.stdout, workspace)
+    inspect_output = await gateway.saved_config(identity.sandbox_name)
+    target = require_valid_project_sandbox(identity, inspect_output, workspace)
     verify_workspace_ownership(
         identity, target.current_workspace, target.recorded_workspace
     )
-    status = _project_status_from_inspect(entry, result.stdout)
+    status = _project_status_from_inspect(entry, inspect_output)
     return [status] if status is not None else []
+
+
+def _boot_settings_sdk(
+    config: AgentCircusConfig,
+    workspace: Path,
+    link: Path | None,
+    *,
+    image: str,
+    sandbox_mounts: list[tuple[str, str]],
+    shadow_masks: list[tuple[str, str]],
+    port_forwards: tuple[PortForward, ...] | list[PortForward],
+    docker_volume: str | None,
+    uv_environment: str | None,
+) -> dict[str, Any]:
+    """Map the boot settings to the gateway's ``boot()`` arguments.
+
+    The same inputs :func:`agent_circus.sandbox.build_run_args` turns
+    into argv, parsed into the typed values the gateway maps further
+    into the SDK shapes. Parsing failures fail loudly (see the gateway
+    docstring): a setting the SDK cannot express must not boot with a
+    different shape than the binary backend would send.
+
+    :param config: Resolved agent-circus configuration.
+    :param workspace: Workspace directory.
+    :param link: Host agent link path for the vsock route, or ``None``.
+    :param image: Image reference to boot.
+    :param sandbox_mounts: ``(host, guest spec)`` directory shares.
+    :param shadow_masks: ``(host file, guest path)`` single-file binds.
+    :param port_forwards: Port forwards to publish.
+    :param docker_volume: Persistent docker volume name, or ``None``.
+    :param uv_environment: ``UV_PROJECT_ENVIRONMENT`` value, or ``None``.
+    :returns: Keyword arguments for :meth:`MsbGateway.boot`.
+    :raises ConfigurationError: If a setting cannot be parsed.
+    """
+    mounts: list[tuple[str, str, bool]] = []
+    for host, guest_spec in sandbox_mounts:
+        guest, _, options = guest_spec.partition(":")
+        if options not in ("", "ro", "rw"):
+            raise ConfigurationError(
+                f"Unsupported mount options {options!r} on {guest!r}; the "
+                "SDK backend knows ro and rw"
+            )
+        mounts.append((host, guest, options == "ro"))
+    # Shadow masks are always read-only, like the binary path's ":ro"
+    # suffix. Every mask shares one host file (shadow_source_file), so
+    # a guest write would leak into every other sandbox's masks.
+    for host, guest in shadow_masks:
+        mounts.append((host, guest, True))
+    memory_mib = parse_size_mib(config.sandbox.memory)
+    if memory_mib is None:
+        raise ConfigurationError(
+            f"Cannot parse msb.sandbox.memory {config.sandbox.memory!r} as a size"
+        )
+    root_disk_kind, root_disk_size_mib = (
+        parse_root_disk_spec(config.sandbox.root_disk)
+        if config.sandbox.root_disk
+        else (None, None)
+    )
+    if config.sandbox.root_disk and root_disk_kind is None:
+        raise ConfigurationError(
+            f"Root disk spec {config.sandbox.root_disk!r} cannot be "
+            "mapped on the sdk backend; use a size (16G) or a "
+            "flat:/tmpfs: prefix"
+        )
+    docker_disk_mib = (
+        parse_size_mib(config.sandbox.docker_disk)
+        if config.sandbox.docker_disk
+        else None
+    )
+    if config.sandbox.docker_disk and docker_disk_mib is None:
+        raise ConfigurationError(
+            f"Cannot parse msb.sandbox.docker_disk "
+            f"{config.sandbox.docker_disk!r} as a size"
+        )
+    env = {
+        **({"UV_PROJECT_ENVIRONMENT": uv_environment} if uv_environment else {}),
+        **_sandbox_creation_env(config.env),
+        DOCKERD_SHUTDOWN_TIMEOUT_ENV_VAR: str(config.sandbox.docker_stop_timeout),
+        **(ssh_sandbox_env() if link else {}),
+    }
+    vsock = {str(link): SSH_AGENT_VSOCK_PORT} if link else None
+    return {
+        "image": image,
+        "memory_mib": memory_mib,
+        "cpus": config.sandbox.cpus,
+        "mounts": mounts,
+        "docker_disk_mib": docker_disk_mib,
+        "docker_volume": docker_volume,
+        "network_mode": config.network.mode,
+        "ports": [
+            (f.host, f.host_port, f.guest_port, f.protocol) for f in port_forwards
+        ],
+        "env": env,
+        "workdir": resolve_agent_workdir(config, workspace),
+        "root_disk_kind": root_disk_kind,
+        "root_disk_size_mib": root_disk_size_mib,
+        "init": (None if config.sandbox.init == INIT_NONE else config.sandbox.init),
+        "trust_host_cas": config.network.trust_host_cas,
+        "vsock": vsock,
+    }
+
+
+async def _boot_via_sdk(
+    config: AgentCircusConfig,
+    workspace: Path,
+    name: str,
+    link: Path | None,
+    *,
+    image: str,
+    sandbox_mounts: list[tuple[str, str]],
+    shadow_masks: list[tuple[str, str]],
+    port_forwards: tuple[PortForward, ...] | list[PortForward],
+    docker_volume: str | None,
+    uv_environment: str | None,
+) -> None:
+    """Create and boot the sandbox through the SDK gateway.
+
+    One coroutine per command keeps the one-``run_async`` rule.
+
+    :param config: Resolved agent-circus configuration.
+    :param workspace: Workspace directory.
+    :param name: Internal sandbox name (``agents-<project>``).
+    :param link: Host agent link path for the vsock route, or ``None``.
+    :param image: Image reference to boot.
+    :param sandbox_mounts: ``(host, guest spec)`` directory shares.
+    :param shadow_masks: ``(host file, guest spec)`` single-file binds.
+    :param port_forwards: Port forwards to publish.
+    :param docker_volume: Persistent docker volume name, or ``None``.
+    :param uv_environment: ``UV_PROJECT_ENVIRONMENT`` value, or ``None``.
+    :raises ConfigurationError: If a setting cannot be mapped.
+    :raises AgentCircusError: If the boot fails. A boot that failed
+        because the docker volume is attached to another running
+        sandbox leaves no half-created sandbox behind: the failed
+        sandbox is removed best effort before the error re-raises.
+    """
+    gateway = create_gateway(config.binary)
+    try:
+        await gateway.boot(
+            name,
+            **_boot_settings_sdk(
+                config,
+                workspace,
+                link,
+                image=image,
+                sandbox_mounts=sandbox_mounts,
+                shadow_masks=shadow_masks,
+                port_forwards=port_forwards,
+                docker_volume=docker_volume,
+                uv_environment=uv_environment,
+            ),
+        )
+    except MsbCommandError as e:
+        if docker_volume is not None and "already attached" in str(e):
+            logger.debug(
+                "Removing the half-created sandbox %s after the docker "
+                "volume refused to attach",
+                name,
+            )
+            try:
+                await gateway.remove(name, force=True)
+            except AgentCircusError as cleanup_error:
+                logger.debug(
+                    "Removing the half-created sandbox %s failed: %s",
+                    name,
+                    cleanup_error,
+                )
+        raise
+
+
+async def _ps_via_sdk(
+    config_binary: str | None,
+    identity: ProjectIdentity,
+    workspace: Path,
+    *,
+    show_all: bool,
+    running_only: bool,
+) -> list[ProjectStatus]:
+    """Collect the ``ps`` statuses through the SDK gateway.
+
+    The whole command runs in this one coroutine, so the command keeps
+    the one-``run_async`` rule (see the plan's "Async rules").
+
+    :param config_binary: Configured ``[msb] binary`` setting.
+    :param identity: Project identity of the current workspace.
+    :param workspace: Workspace the command runs for.
+    :param show_all: List every project on the host.
+    :param running_only: Restrict the listing to running sandboxes.
+    :returns: The project statuses.
+    :raises AgentCircusError: If a gateway call fails.
+    """
+    gateway = create_gateway(config_binary)
+    sandboxes = await gateway.list_sandboxes(running_only=running_only)
+    if show_all:
+        return await _collect_all_project_statuses(gateway, sandboxes)
+    return await _collect_workspace_project_status(
+        gateway, identity, workspace, sandboxes
+    )
 
 
 @app.command()
@@ -893,10 +1106,8 @@ def volumes(
     config = load_config(workspace)
     binary = resolve_msb_binary(config.binary)
     check_version(binary)
-    invoker = MsbInvoker(binary)
     try:
-        result = invoker.run(build_volume_list_args())
-        volumes = parse_volume_list_output(result.stdout)
+        volumes = run_async(create_gateway(config.binary).list_volumes())
     except (MsbCommandError, ConfigurationError) as e:
         print(f"Error: {e}")
         raise typer.Exit(code=1) from e
@@ -938,16 +1149,28 @@ def _resolve_invoker(workspace: Path) -> tuple[AgentCircusConfig, MsbInvoker]:
     return config, MsbInvoker(binary)
 
 
-def _docker_volumes(invoker: MsbInvoker) -> dict[str, VolumeInfo] | None:
+def _dashboard_backend(config: AgentCircusConfig | None) -> MsbGateway:
+    """Return the dashboard/proxy read backend.
+
+    The dashboard collector and the proxy resolver share one gateway,
+    so both read through the pinned binary in the running loop.
+
+    :param config: Loaded configuration, or ``None`` when unreadable.
+    :returns: The SDK gateway.
+    :raises AgentCircusError: If the binary cannot be resolved.
+    """
+    return create_gateway(config.binary if config else None)
+
+
+def _docker_volumes(gateway: MsbGateway) -> dict[str, VolumeInfo] | None:
     """Return existing msb volumes by name.
 
-    :param invoker: Invoker bound to the resolved msb binary.
+    :param gateway: The SDK gateway.
     :returns: Volumes keyed by name, or ``None`` when the list could not
         be read (the failure is logged at debug level).
     """
     try:
-        result = invoker.run(build_volume_list_args())
-        volumes = parse_volume_list_output(result.stdout)
+        volumes = run_async(gateway.list_volumes())
     except (MsbCommandError, ConfigurationError) as e:
         logger.debug("Could not list msb volumes: %s", e)
         return None
@@ -962,6 +1185,10 @@ def _finish_docker_volume(
     delete: bool,
 ) -> None:
     """Delete or report the persistent docker volume of a removed sandbox.
+
+    The delete runs the msb binary directly: a volume removal has no
+    gateway operation, and the command already runs outside an event
+    loop at this point.
 
     :param invoker: Invoker bound to the resolved msb binary.
     :param volumes: Result of :func:`_docker_volumes` taken before removal.
@@ -1041,17 +1268,23 @@ def remove(
     _config, invoker = _resolve_invoker(workspace)
     try:
         if names:
-            targets = [resolve_named_project_target(invoker, name) for name in names]
+            targets = [
+                resolve_named_project_target(create_gateway(_config.binary), name)
+                for name in names
+            ]
         else:
             targets = [
                 resolve_workspace_project_target(
-                    invoker, _config, workspace, require_existing=True
+                    create_gateway(_config.binary),
+                    _config,
+                    workspace,
+                    require_existing=True,
                 )
             ]
     except AgentCircusError as e:
         typer.echo(f"Error: {e}", err=True)
         raise typer.Exit(code=1) from e
-    existing = _docker_volumes(invoker)
+    existing = _docker_volumes(create_gateway(_config.binary))
 
     if not force:
         _fail_on_running_targets(invoker, targets)
@@ -1070,7 +1303,7 @@ def remove(
     for target in targets:
         sandbox_name = target.identity.sandbox_name
         try:
-            invoker.run(build_remove_args(sandbox_name, force=force))
+            run_async(create_gateway(_config.binary).remove(sandbox_name, force=force))
         except AgentCircusError as e:
             typer.echo(f"Error: {e}", err=True)
             raise typer.Exit(code=1) from e
@@ -1097,7 +1330,12 @@ def _fail_on_running_targets(invoker: MsbInvoker, targets: list[ProjectTarget]) 
     :raises typer.Exit: With code 1 when a target project is running.
     """
     try:
-        running = {entry.name for entry in _list_sandboxes(invoker, running_only=True)}
+        running = {
+            entry.name
+            for entry in _list_sandboxes(
+                create_gateway(str(invoker.binary)), running_only=True
+            )
+        }
     except AgentCircusError as e:
         logger.debug("Cannot list running sandboxes before removal: %s", e)
         return
@@ -1508,7 +1746,7 @@ def image_prune(
     if dry_run:
         # The dry run only reads, so it needs no lock.
         try:
-            inputs = _prune_inputs(invoker, current_tag, current_keys, legacy)
+            inputs = _collect_prune_inputs(config, current_tag, current_keys, legacy)
         except AgentCircusError as e:
             typer.echo(f"Error: {e}", err=True)
             raise typer.Exit(code=1) from e
@@ -1521,7 +1759,7 @@ def image_prune(
         with installer_lock(
             harness_installer_lock_path(), description="agent-circus image prune"
         ):
-            inputs = _prune_inputs(invoker, current_tag, current_keys, legacy)
+            inputs = _collect_prune_inputs(config, current_tag, current_keys, legacy)
             plan = plan_prune(inputs)
             result = run_prune(
                 invoker,
@@ -1561,7 +1799,104 @@ def _prune_inputs(
     """
     image_result = invoker.run(build_image_list_args())
     images = parse_image_entries(image_result.stdout)
-    sandboxes = _list_sandboxes(invoker, running_only=False)
+    sandboxes = _list_sandboxes(create_gateway(str(invoker.binary)), running_only=False)
+    return _prune_inputs_from(
+        sandboxes,
+        images,
+        current_tag=current_tag,
+        current_keys=current_keys,
+        legacy=legacy,
+    )
+
+
+def _collect_prune_inputs(
+    config: AgentCircusConfig | None,
+    current_tag: str | None,
+    current_keys: frozenset[str] | None,
+    legacy: bool,
+) -> PruneInputs:
+    """Collect the prune plan inputs on the selected backend.
+
+    The sdk backend lists the sandboxes and images through the gateway
+    in one event loop; the cli backend runs the ``msb list`` and
+    ``msb image list`` calls.
+
+    :param config: Loaded configuration, or ``None`` when unreadable.
+    :param current_tag: Composite tag of the current workspace, or
+        ``None`` when the project configuration is unreadable.
+    :param current_keys: Layer keys of the current workspace, or
+        ``None`` when the project configuration is unreadable.
+    :param legacy: Also remove unused 2.x images.
+    :returns: The inputs for :func:`plan_prune`.
+    :raises AgentCircusError: When a list call fails.
+    """
+    return run_async(
+        _prune_inputs_sdk(
+            config.binary if config else None,
+            current_tag,
+            current_keys,
+            legacy,
+        )
+    )
+
+
+async def _prune_inputs_sdk(
+    config_binary: str | None,
+    current_tag: str | None,
+    current_keys: frozenset[str] | None,
+    legacy: bool,
+) -> PruneInputs:
+    """Collect the prune plan inputs through the SDK gateway.
+
+    Same result as :func:`_prune_inputs`; the sandbox and image lists
+    come from the gateway. Image removal during the prune stays on the
+    binary invoker (see the Phase 2 task list in the plan).
+
+    :param config_binary: Configured ``[msb] binary`` setting.
+    :param current_tag: Composite tag of the current workspace, or
+        ``None`` when the project configuration is unreadable.
+    :param current_keys: Layer keys of the current workspace, or
+        ``None`` when the project configuration is unreadable.
+    :param legacy: Also remove unused 2.x images.
+    :returns: The inputs for :func:`plan_prune`.
+    :raises AgentCircusError: When a gateway call fails.
+    """
+    gateway = create_gateway(config_binary)
+    sandboxes = await gateway.list_sandboxes(running_only=False)
+    images = await gateway.list_images()
+    return _prune_inputs_from(
+        sandboxes,
+        images,
+        current_tag=current_tag,
+        current_keys=current_keys,
+        legacy=legacy,
+    )
+
+
+def _prune_inputs_from(
+    sandboxes: list[SandboxInfo],
+    images: list[ImageEntry],
+    *,
+    current_tag: str | None,
+    current_keys: frozenset[str] | None,
+    legacy: bool,
+) -> PruneInputs:
+    """Build the prune inputs from listed sandboxes and images.
+
+    Reads the base image state file and snapshots the caches; one
+    state file holds the stored base for all projects, so the stored
+    base comes from the state file, not from the project
+    configuration.
+
+    :param sandboxes: All sandbox entries.
+    :param images: All cached images.
+    :param current_tag: Composite tag of the current workspace, or
+        ``None`` when the project configuration is unreadable.
+    :param current_keys: Layer keys of the current workspace, or
+        ``None`` when the project configuration is unreadable.
+    :param legacy: Also remove unused 2.x images.
+    :returns: The inputs for :func:`plan_prune`.
+    """
     images_in_use = frozenset(
         reference
         for sandbox in sandboxes
@@ -1789,8 +2124,96 @@ def skills(ctx: typer.Context) -> None:
         raise typer.Exit(code=returncode)
 
 
-def _probe_dockerd(
+#: Async runner for one captured guest command, built by
+#: :func:`_guest_exec`. Takes the command list (what the argv builders
+#: carry after the ``--`` separator) and returns the outcome.
+GuestExec = Callable[..., Coroutine[Any, Any, ExecOutcome]]
+
+
+def _guest_exec(
+    name: str,
     invoker: MsbInvoker,
+    gateway: MsbGateway,
+) -> GuestExec:
+    """Return an async runner for one captured guest command.
+
+    The command runs through :meth:`agent_circus.msb_sdk.MsbGateway.exec`.
+    The runner keeps the host stdin isolated from the guest command and
+    bounds the run with the given timeout. ``check=True`` raises
+    :class:`MsbCommandError` on a non-zero exit.
+
+    :param name: Sandbox name.
+    :param invoker: Invoker bound to the resolved msb binary; unused,
+        kept so callers can pass their resolved invoker.
+    :param gateway: SDK gateway.
+    :returns: The runner; it takes the command list and the ``check``,
+        ``env``, and ``timeout`` keyword arguments.
+    """
+
+    async def run(
+        command: Sequence[str],
+        *,
+        check: bool = True,
+        env: Mapping[str, str] | None = None,
+        workdir: str | None = None,
+        timeout: float | None = None,
+    ) -> ExecOutcome:
+        return await gateway.exec(
+            name, command, env=env, workdir=workdir, timeout=timeout, check=check
+        )
+
+    return run
+
+
+def _host_tty() -> bool:
+    """Return whether the host terminal is attached to stdin and stdout.
+
+    The sdk backend runs the interactive exec through attach, which
+    connects the host terminal to a guest PTY; a pipe or a file on
+    either side would hang the session, so such a command runs as a
+    piped stream instead.
+
+    :returns: ``True`` when both stdin and stdout are TTYs.
+    """
+    return sys.stdin.isatty() and sys.stdout.isatty()
+
+
+def _guest_exec_pass_through(
+    name: str,
+    invoker: MsbInvoker,
+    gateway: MsbGateway,
+) -> Callable[..., Coroutine[Any, Any, int]]:
+    """Return an async runner for one guest command with live output.
+
+    The command streams through
+    :meth:`agent_circus.msb_sdk.MsbGateway.exec_pass_through`: the
+    output is written to the terminal as it arrives and the exit code
+    is returned.
+
+    :param name: Sandbox name.
+    :param invoker: Invoker bound to the resolved msb binary; unused,
+        kept so callers can pass their resolved invoker.
+    :param gateway: SDK gateway.
+    :returns: The runner; it takes the command list and the ``env``,
+        ``workdir``, and ``timeout`` keyword arguments.
+    """
+
+    async def run(
+        command: Sequence[str],
+        *,
+        env: Mapping[str, str] | None = None,
+        workdir: str | None = None,
+        timeout: float | None = None,
+    ) -> int:
+        return await gateway.exec_pass_through(
+            name, command, env=env, workdir=workdir, timeout=timeout
+        )
+
+    return run
+
+
+async def _probe_dockerd(
+    guest_exec: GuestExec,
     name: str,
     *,
     attempts: int | None = None,
@@ -1803,12 +2226,12 @@ def _probe_dockerd(
     item in the plan). This probe retries until the guest answers or the
     attempt budget is exhausted.
 
-    The probe deliberately uses plain ``msb exec <name> -- docker info``
-    (no ``--no-tty``): that is the invocation verified manually against
+    The probe deliberately uses plain ``docker info`` (no TTY flag on
+    the binary path): that is the invocation verified manually against
     the pinned msb release; ``--no-tty`` was observed to fail the probe
     consistently even with a healthy dockerd.
 
-    :param invoker: Invoker bound to the resolved msb binary.
+    :param guest_exec: Async runner for one captured guest command.
     :param name: Sandbox name.
     :param attempts: Maximum number of probes; defaults to
         :data:`DOCKERD_PROBE_ATTEMPTS`.
@@ -1820,15 +2243,21 @@ def _probe_dockerd(
     attempts = DOCKERD_PROBE_ATTEMPTS if attempts is None else attempts
     delay = DOCKERD_PROBE_DELAY if delay is None else delay
     last_error = ""
+    # One message before the loop, not per attempt: the probe can wait
+    # the delay budget plus the exec time of every attempt, so the real
+    # wait is longer; the message should not promise a maximum.
+    logger.info(
+        "Waiting for dockerd to become ready in %s (about %s s or more)...",
+        name,
+        round(attempts * delay),
+    )
     for attempt in range(attempts):
-        result = invoker.run(
-            build_exec_args(name, ["docker", "info"], tty=None), check=False
-        )
-        if result.returncode == 0:
+        result = await guest_exec(["docker", "info"], check=False)
+        if result.exit_code == 0:
             return True, ""
-        last_error = (result.stderr or result.stdout or "").strip()
+        last_error = (result.stderr or result.stdout).strip()
         if attempt < attempts - 1:
-            time.sleep(delay)
+            await asyncio.sleep(delay)
     return False, last_error
 
 
@@ -1852,7 +2281,9 @@ def _dockerd_warning(name: str, last_error: str) -> str:
     return "\n".join(lines)
 
 
-def _check_dockerd(invoker: MsbInvoker, config: AgentCircusConfig, name: str) -> None:
+async def _check_dockerd(
+    guest_exec: GuestExec, config: AgentCircusConfig, name: str
+) -> None:
     """Probe dockerd readiness or explain why docker is unavailable.
 
     When the sandbox has no usable docker storage backend (no docker
@@ -1864,7 +2295,7 @@ def _check_dockerd(invoker: MsbInvoker, config: AgentCircusConfig, name: str) ->
     Otherwise dockerd readiness is probed and a failure is logged at
     debug level with diagnostics.
 
-    :param invoker: Invoker bound to the resolved msb binary.
+    :param guest_exec: Async runner for one captured guest command.
     :param config: Resolved agent-circus configuration.
     :param name: Sandbox name.
     """
@@ -1878,7 +2309,7 @@ def _check_dockerd(invoker: MsbInvoker, config: AgentCircusConfig, name: str) ->
             name,
         )
         return
-    ready, last_error = _probe_dockerd(invoker, name)
+    ready, last_error = await _probe_dockerd(guest_exec, name)
     if ready:
         logger.debug("dockerd is ready in the guest.")
     else:
@@ -2077,6 +2508,204 @@ def harness_list(
         typer.echo("No base image is stored yet. Run agent-circus harness install.")
 
 
+async def _provision_reused_sandbox(
+    invoker: MsbInvoker,
+    gateway: MsbGateway,
+    config: AgentCircusConfig,
+    name: str,
+    workspace: Path,
+    harnesses: SelectedHarnesses,
+    *,
+    current: str | None,
+    existing: SandboxInfo,
+    sync_daemons: bool,
+    quiet: bool,
+) -> None:
+    """Refresh a running sandbox on ``up`` (the reuse path).
+
+    Runs the same steps as before, in the same order: the guest
+    commands (trust files, config copies, hosts, SSH, git) go through
+    the gateway exec on the sdk backend and through the binary invoker
+    on the cli backend, and the inspect-based drift checks keep their
+    binary invoker reads in worker threads.
+
+    :param invoker: Invoker bound to the resolved msb binary.
+    :param gateway: SDK gateway.
+    :param config: Resolved agent-circus configuration.
+    :param name: Sandbox name.
+    :param workspace: Workspace directory.
+    :param harnesses: The selected harnesses.
+    :param current: Current composite image tag, or ``None`` when unknown.
+    :param existing: The listed entry of the running sandbox.
+    :param sync_daemons: Install the router and daemons after the hooks.
+    :param quiet: Capture hook output instead of showing it.
+    """
+    guest_exec = _guest_exec(name, invoker, gateway)
+    pass_through = _guest_exec_pass_through(name, invoker, gateway)
+    if harnesses.is_selected("pi"):
+        await _ensure_pi_trust(guest_exec, config, name, workspace)
+    await _ensure_agent_config_copies(invoker, gateway, name, harnesses)
+    await _ensure_host_entries(guest_exec, config, name)
+    if harnesses.is_selected("claude-code"):
+        await _ensure_claude_trust(guest_exec, config, name, workspace)
+    if harnesses.is_selected("codex"):
+        await _repair_codex_daemon(guest_exec, name)
+    await _ensure_ssh_files(guest_exec, invoker, gateway, config, name)
+    await _ensure_git_config(guest_exec, invoker, gateway, config, name)
+    await _ensure_git_wrapper(guest_exec, config, name, workspace)
+    await _check_ssh_agent(guest_exec, config, name)
+    saved = await gateway.saved_config(name)
+    await asyncio.to_thread(_warn_on_agent_config_mount_drift, name, harnesses, saved)
+    await asyncio.to_thread(
+        _warn_on_agent_skill_mount_drift, config, name, harnesses, saved
+    )
+    await asyncio.to_thread(_warn_on_port_drift, config, name, saved)
+    await asyncio.to_thread(_warn_on_disk_drift, config, name, saved)
+    await asyncio.to_thread(_warn_on_mount_drift, config, name, workspace, saved)
+    await _warn_on_trust_host_cas_drift(guest_exec, config, name, saved)
+    await asyncio.to_thread(
+        _ensure_shadow_masks, invoker, gateway, config, name, workspace, running=True
+    )
+    if current is None:
+        logger.debug(
+            "The current composite image is unknown; skipping the image "
+            "drift check for %s.",
+            name,
+        )
+    else:
+        _warn_on_image_drift(existing, current)
+    await _check_dockerd(guest_exec, config, name)
+    if not await _ensure_hooks(
+        guest_exec,
+        pass_through,
+        config,
+        name,
+        workspace,
+        harnesses,
+        run_provision=sync_daemons,
+        quiet=quiet,
+    ):
+        _exit_on_hook_failure()
+    if sync_daemons:
+        await _ensure_router(guest_exec, config, name)
+        await _ensure_daemons(guest_exec, config, name, workspace)
+
+
+async def _provision_after_start(
+    invoker: MsbInvoker,
+    gateway: MsbGateway,
+    config: AgentCircusConfig,
+    name: str,
+    workspace: Path,
+    harnesses: SelectedHarnesses,
+) -> None:
+    """Refresh a just-started sandbox before the shared tail (drift checks).
+
+    :param invoker: Invoker bound to the resolved msb binary.
+    :param gateway: SDK gateway.
+    :param config: Resolved agent-circus configuration.
+    :param name: Sandbox name.
+    :param workspace: Workspace directory.
+    :param harnesses: The selected harnesses.
+    """
+    guest_exec = _guest_exec(name, invoker, gateway)
+    if harnesses.is_selected("pi"):
+        await _ensure_pi_trust(guest_exec, config, name, workspace)
+    await _ensure_agent_config_copies(invoker, gateway, name, harnesses)
+    await _ensure_host_entries(guest_exec, config, name)
+    if harnesses.is_selected("claude-code"):
+        await _ensure_claude_trust(guest_exec, config, name, workspace)
+    if harnesses.is_selected("codex"):
+        await _repair_codex_daemon(guest_exec, name)
+    await _ensure_ssh_files(guest_exec, invoker, gateway, config, name)
+    await _ensure_git_config(guest_exec, invoker, gateway, config, name)
+    await _ensure_git_wrapper(guest_exec, config, name, workspace)
+    await _check_ssh_agent(guest_exec, config, name)
+    saved = await gateway.saved_config(name)
+    await asyncio.to_thread(_warn_on_agent_config_mount_drift, name, harnesses, saved)
+    await asyncio.to_thread(
+        _warn_on_agent_skill_mount_drift, config, name, harnesses, saved
+    )
+    await asyncio.to_thread(_warn_on_port_drift, config, name, saved)
+    await asyncio.to_thread(_warn_on_disk_drift, config, name, saved)
+    await asyncio.to_thread(_warn_on_mount_drift, config, name, workspace, saved)
+    await _warn_on_trust_host_cas_drift(guest_exec, config, name, saved)
+
+
+async def _provision_after_boot(
+    invoker: MsbInvoker,
+    gateway: MsbGateway,
+    config: AgentCircusConfig,
+    name: str,
+    workspace: Path,
+    harnesses: SelectedHarnesses,
+) -> None:
+    """Refresh a freshly booted sandbox before the shared tail.
+
+    A new sandbox cannot drift, so this runs only the guest commands.
+
+    :param invoker: Invoker bound to the resolved msb binary.
+    :param gateway: SDK gateway.
+    :param config: Resolved agent-circus configuration.
+    :param name: Sandbox name.
+    :param workspace: Workspace directory.
+    :param harnesses: The selected harnesses.
+    """
+    guest_exec = _guest_exec(name, invoker, gateway)
+    if harnesses.is_selected("pi"):
+        await _ensure_pi_trust(guest_exec, config, name, workspace)
+    await _ensure_agent_config_copies(invoker, gateway, name, harnesses)
+    await _ensure_host_entries(guest_exec, config, name)
+    if harnesses.is_selected("claude-code"):
+        await _ensure_claude_trust(guest_exec, config, name, workspace)
+    if harnesses.is_selected("codex"):
+        await _repair_codex_daemon(guest_exec, name)
+    await _ensure_ssh_files(guest_exec, invoker, gateway, config, name)
+    await _ensure_git_config(guest_exec, invoker, gateway, config, name)
+    await _ensure_git_wrapper(guest_exec, config, name, workspace)
+    await _check_ssh_agent(guest_exec, config, name)
+
+
+async def _provision_shared_tail(
+    invoker: MsbInvoker,
+    gateway: MsbGateway,
+    config: AgentCircusConfig,
+    name: str,
+    workspace: Path,
+    harnesses: SelectedHarnesses,
+    *,
+    quiet: bool,
+) -> None:
+    """Run the dockerd check, the hooks, the router, and the daemons.
+
+    The tail of the start and create paths of ``up``.
+
+    :param invoker: Invoker bound to the resolved msb binary.
+    :param gateway: SDK gateway.
+    :param config: Resolved agent-circus configuration.
+    :param name: Sandbox name.
+    :param workspace: Workspace directory.
+    :param harnesses: The selected harnesses.
+    :param quiet: Capture hook output instead of showing it.
+    """
+    guest_exec = _guest_exec(name, invoker, gateway)
+    pass_through = _guest_exec_pass_through(name, invoker, gateway)
+    await _check_dockerd(guest_exec, config, name)
+    if not await _ensure_hooks(
+        guest_exec,
+        pass_through,
+        config,
+        name,
+        workspace,
+        harnesses,
+        run_provision=True,
+        quiet=quiet,
+    ):
+        _exit_on_hook_failure()
+    await _ensure_router(guest_exec, config, name)
+    await _ensure_daemons(guest_exec, config, name, workspace)
+
+
 @app.command()
 def up(
     workspace: Annotated[
@@ -2134,7 +2763,7 @@ def up(
     _fail_on_linked_worktree(workspace)
     try:
         target = resolve_workspace_project_target(
-            invoker, config, workspace, allow_create=True
+            create_gateway(config.binary), config, workspace, allow_create=True
         )
     except AgentCircusError as e:
         typer.echo(f"Error: {e}", err=True)
@@ -2156,7 +2785,7 @@ def up(
 
 
 def _warn_on_port_drift(
-    invoker: MsbInvoker, config: AgentCircusConfig, name: str
+    config: AgentCircusConfig, name: str, saved_config: str
 ) -> None:
     """Warn when configured port forwards differ from the sandbox's ports.
 
@@ -2167,13 +2796,13 @@ def _warn_on_port_drift(
     The router forward agent-circus itself adds at creation (guest port
     :data:`ROUTER_GUEST_PORT`) is filtered out before the compare.
 
-    :param invoker: Invoker bound to the resolved msb binary.
     :param config: Resolved agent-circus configuration.
-    :param name: Sandbox name to inspect.
+    :param name: Sandbox name the document belongs to.
+    :param saved_config: The sandbox's saved config as an inspect-shaped
+        JSON document (from the gateway).
     """
     try:
-        result = invoker.run(build_inspect_args(name))
-        published = parse_inspect_ports(result.stdout)
+        published = parse_inspect_ports(saved_config)
     except (MsbCommandError, ConfigurationError) as e:
         logger.debug("Port drift check for %s failed: %s", name, e)
         return
@@ -2192,44 +2821,43 @@ def _warn_on_port_drift(
 
 
 def _fetch_sandbox_ports(
-    invoker: MsbInvoker, name: str
+    gateway: MsbGateway, name: str
 ) -> tuple[tuple[str, int, int, str], ...]:
-    """Fetch a sandbox's published ports via ``msb inspect``.
+    """Fetch a sandbox's published ports through the gateway.
 
-    Failures are non-fatal: an unreadable inspect output is logged at
+    Failures are non-fatal: an unreadable saved config is logged at
     debug level and reported as no ports.
 
-    :param invoker: Invoker bound to the resolved msb binary.
-    :param name: Sandbox name to inspect.
+    :param gateway: The SDK gateway.
+    :param name: Sandbox name to read.
     :returns: ``(host, host_port, guest_port, protocol)`` tuples in
         msb's order; empty when the sandbox publishes nothing or the
-        inspect output could not be read.
+        saved config could not be read.
     """
     try:
-        result = invoker.run(build_inspect_args(name))
-        return tuple(parse_inspect_ports_ordered(result.stdout))
+        saved = run_async(gateway.saved_config(name))
+        return tuple(parse_inspect_ports_ordered(saved))
     except (MsbCommandError, ConfigurationError) as e:
         logger.debug("Port lookup for %s failed: %s", name, e)
         return ()
 
 
 def _warn_on_disk_drift(
-    invoker: MsbInvoker, config: AgentCircusConfig, name: str
+    config: AgentCircusConfig, name: str, saved_config: str
 ) -> None:
     """Warn when configured disk settings differ from the sandbox's disks.
 
     msb fixes disks at sandbox creation and ``msb modify`` cannot add
     mounts, so a config change only applies to a newly created sandbox.
-    Failures here are non-fatal: an unreadable or unrecognized inspect
-    output skips the check instead of reporting a false mismatch.
+    Failures here are non-fatal: an unreadable or unrecognized saved
+    config skips the check instead of reporting a false mismatch.
 
-    :param invoker: Invoker bound to the resolved msb binary.
     :param config: Resolved agent-circus configuration.
-    :param name: Sandbox name to inspect.
+    :param name: Sandbox name the document belongs to.
+    :param saved_config: The sandbox's saved config document.
     """
     try:
-        result = invoker.run(build_inspect_args(name))
-        guest = parse_inspect_disk_config(result.stdout)
+        guest = parse_inspect_disk_config(saved_config)
     except (MsbCommandError, ConfigurationError) as e:
         logger.debug("Disk drift check for %s failed: %s", name, e)
         return
@@ -2260,25 +2888,24 @@ def _warn_on_disk_drift(
 
 
 def _warn_on_mount_drift(
-    invoker: MsbInvoker, config: AgentCircusConfig, name: str, workspace: Path
+    config: AgentCircusConfig, name: str, workspace: Path, saved_config: str
 ) -> None:
     """Warn when the git worktree mirror is configured but the sandbox lacks it.
 
     msb fixes mounts at sandbox creation, so enabling
     ``[git] worktree_mirror`` only applies to a newly created sandbox.
-    Failures here are non-fatal: an unreadable or unrecognized inspect
-    output skips the check instead of reporting a false mismatch.
+    Failures here are non-fatal: an unreadable or unrecognized saved
+    config skips the check instead of reporting a false mismatch.
 
-    :param invoker: Invoker bound to the resolved msb binary.
     :param config: Resolved agent-circus configuration.
-    :param name: Sandbox name to inspect.
+    :param name: Sandbox name the document belongs to.
     :param workspace: Workspace directory whose host path should be mirrored.
+    :param saved_config: The sandbox's saved config document.
     """
     if not config.git_worktree_mirror:
         return
     try:
-        result = invoker.run(build_inspect_args(name))
-        binds = parse_inspect_bind_mounts(result.stdout)
+        binds = parse_inspect_bind_mounts(saved_config)
     except (MsbCommandError, ConfigurationError) as e:
         logger.debug("Mount drift check for %s failed: %s", name, e)
         return
@@ -2305,6 +2932,7 @@ def _warn_on_mount_drift(
 
 def _verify_shadow_masks(
     invoker: MsbInvoker,
+    gateway: MsbGateway,
     config: AgentCircusConfig,
     name: str,
     workspace: Path,
@@ -2321,16 +2949,21 @@ def _verify_shadow_masks(
     re-create; the caller fails instead of continuing with the secret
     readable. A stale mask (the sandbox still covers a removed entry)
     only warns, because it hides more than needed, not less. An
-    unreadable inspect output fails when masking is requested and is
-    skipped otherwise, mirroring :func:`_warn_on_mount_drift`.
+    unreadable config fails when masking is requested and is skipped
+    otherwise, mirroring :func:`_warn_on_mount_drift`.
 
     A running sandbox is checked against its live ``active_config``
-    mounts; a stopped one against its saved ``config`` mounts (see
-    :func:`agent_circus.sandbox.parse_inspect_mask_mounts`).
+    mounts, a stopped one against its saved ``config`` mounts (see
+    :func:`agent_circus.sandbox.parse_inspect_mask_mounts`). The saved
+    config comes from the gateway; the live mounts have no SDK view
+    (gap G1), so a running sandbox with configured masks costs one
+    binary inspect read here — the command's only one.
 
-    :param invoker: Invoker bound to the resolved msb binary.
+    :param invoker: Invoker holding the resolved msb binary (the
+        live-config read stays on the binary call, G1).
+    :param gateway: The SDK gateway.
     :param config: Resolved agent-circus configuration of *workspace*.
-    :param name: Sandbox name to inspect.
+    :param name: Sandbox name to check.
     :param workspace: Workspace directory (absolute host path).
     :param running: Whether the sandbox is running.
     :raises ConfigurationError: If a requested mask is missing, the
@@ -2342,8 +2975,11 @@ def _verify_shadow_masks(
     if masks:
         ensure_shadow_source_file()
     try:
-        result = invoker.run(build_inspect_args(name))
-        mounts = parse_inspect_mask_mounts(result.stdout, active=running)
+        if running:
+            document = _fetch_active_config(invoker, name)
+        else:
+            document = run_async(gateway.saved_config(name))
+        mounts = parse_inspect_mask_mounts(document, active=running)
     except (MsbCommandError, ConfigurationError) as e:
         if config.shadow:
             raise ConfigurationError(
@@ -2370,8 +3006,24 @@ def _verify_shadow_masks(
         )
 
 
+def _fetch_active_config(invoker: MsbInvoker, name: str) -> str:
+    """Read a sandbox's live config through one binary inspect.
+
+    The remaining direct ``msb inspect`` call: the shadow check needs
+    ``active_config`` for a running sandbox, which the SDK does not
+    expose (gap G1).
+
+    :param invoker: Invoker holding the resolved msb binary.
+    :param name: Sandbox name to inspect.
+    :returns: Raw ``msb inspect --format json`` output.
+    :raises MsbCommandError: If the inspect fails.
+    """
+    return invoker.run(build_inspect_args(name)).stdout
+
+
 def _ensure_shadow_masks(
     invoker: MsbInvoker,
+    gateway: MsbGateway,
     config: AgentCircusConfig,
     name: str,
     workspace: Path,
@@ -2383,16 +3035,17 @@ def _ensure_shadow_masks(
     CLI wrapper around :func:`_verify_shadow_masks`: prints the error and
     exits instead of raising.
 
-    :param invoker: Invoker bound to the resolved msb binary.
+    :param invoker: Invoker holding the resolved msb binary (G1 read).
+    :param gateway: The SDK gateway.
     :param config: Resolved agent-circus configuration of *workspace*.
-    :param name: Sandbox name to inspect.
+    :param name: Sandbox name to check.
     :param workspace: Workspace directory (absolute host path).
     :param running: Whether the sandbox is running.
     :raises typer.Exit: If the sandbox does not cover the configured
         shadow masks (see :func:`_verify_shadow_masks`).
     """
     try:
-        _verify_shadow_masks(invoker, config, name, workspace, running=running)
+        _verify_shadow_masks(invoker, gateway, config, name, workspace, running=running)
     except ConfigurationError as e:
         typer.echo(f"Error: {e}", err=True)
         raise typer.Exit(code=1) from e
@@ -2423,33 +3076,62 @@ def _warn_on_image_drift(sandbox: SandboxInfo, expected_tag: str) -> None:
     )
 
 
-def _warn_on_trust_host_cas_drift(
-    invoker: MsbInvoker, config: AgentCircusConfig, name: str
+def _inspect_trust_host_cas_label(inspect_output: str) -> str | None:
+    """Return the sandbox's trust-host-cas boot label, if recorded.
+
+    SDK boots record the setting as the
+    :data:`agent_circus.msb_sdk.TRUST_HOST_CAS_LABEL` label in the
+    saved config. Binary boots carry no such label, so the caller falls
+    back to the guest bundle probe.
+
+    :param inspect_output: Raw stdout of ``msb inspect --format json``.
+    :returns: The label value (``"true"`` or ``"false"``), or ``None``
+        when the document carries no label.
+    """
+    try:
+        document = json.loads(inspect_output)
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(document, dict):
+        return None
+    saved = document.get("config")
+    if not isinstance(saved, dict):
+        return None
+    labels = saved.get("labels")
+    if not isinstance(labels, dict):
+        # The saved config may nest the spec fields one level down.
+        spec = saved.get("spec")
+        labels = spec.get("labels") if isinstance(spec, dict) else None
+    if not isinstance(labels, dict):
+        return None
+    value = labels.get(TRUST_HOST_CAS_LABEL)
+    return value if isinstance(value, str) else None
+
+
+async def _warn_on_trust_host_cas_drift(
+    guest_exec: GuestExec, config: AgentCircusConfig, name: str, saved_config: str
 ) -> None:
     """Warn when ``trust_host_cas`` differs from the sandbox's setting.
 
-    msb applies ``--trust-host-cas`` at sandbox creation only, and
-    ``msb inspect`` does not report it. The guest bundle
-    ``/.msb/tls/host-cas.pem`` exists exactly when the flag was set.
-    Failures here are non-fatal (probes, never raises).
+    msb applies ``--trust-host-cas`` at sandbox creation only. An SDK
+    boot records the setting as a sandbox label, which is read from the
+    saved config; the guest bundle ``/.msb/tls/host-cas.pem`` exists
+    exactly when the binary flag was set, so sandboxes without the
+    label fall back to probing it. Failures here are non-fatal (probes, never
+    raises).
 
-    :param invoker: Invoker bound to the resolved msb binary.
+    :param guest_exec: Async runner for one captured guest command.
     :param config: Resolved agent-circus configuration.
-    :param name: Sandbox name to probe.
+    :param name: Sandbox name the document belongs to.
+    :param saved_config: The sandbox's saved config document.
     """
-    try:
-        result = invoker.run(build_host_cas_probe_args(name), check=False)
-    except MsbCommandError as e:
-        logger.debug("Host CA drift check for %s failed: %s", name, e)
-        return
-    answer = (result.stdout or "").strip()
-    if answer not in ("present", "absent"):
-        logger.debug(
-            "Host CA drift check for %s gave no answer (rc=%s)",
-            name,
-            result.returncode,
-        )
-        return
+    label = _inspect_trust_host_cas_label(saved_config or "")
+    if label is not None:
+        answer = "present" if label == "true" else "absent"
+    else:
+        answer = await _host_cas_probe_answer(guest_exec, name)
+        if answer is None:
+            return
     if not host_cas_drift(config, answer):
         return
     state = "enabled" if config.network.trust_host_cas else "disabled"
@@ -2461,6 +3143,30 @@ def _warn_on_trust_host_cas_drift(
         state,
         name,
     )
+
+
+async def _host_cas_probe_answer(guest_exec: GuestExec, name: str) -> str | None:
+    """Probe the guest for the binary boot's host CA bundle.
+
+    :param guest_exec: Async runner for one captured guest command.
+    :param name: Sandbox name to probe.
+    :returns: ``"present"``, ``"absent"``, or ``None`` when the probe
+        gave no answer.
+    """
+    try:
+        result = await guest_exec(host_cas_probe_command(), check=False)
+    except MsbCommandError as e:
+        logger.debug("Host CA drift check for %s failed: %s", name, e)
+        return None
+    answer = result.stdout.strip()
+    if answer not in ("present", "absent"):
+        logger.debug(
+            "Host CA drift check for %s gave no answer (rc=%s)",
+            name,
+            result.exit_code,
+        )
+        return None
+    return answer
 
 
 def boot_port_forwards(config: AgentCircusConfig) -> tuple[PortForward, ...]:
@@ -2493,10 +3199,10 @@ def _warn_on_occupied_router_port(invoker: MsbInvoker, name: str) -> None:
     cannot reach the sandbox. This is a warning only: the start itself
     proceeds and msb reports its own conflicts. Never raises.
 
-    :param invoker: Invoker bound to the resolved msb binary.
-    :param name: Sandbox name to inspect.
+    :param invoker: Invoker holding the resolved msb binary.
+    :param name: Sandbox name to read.
     """
-    ports = _fetch_sandbox_ports(invoker, name)
+    ports = _fetch_sandbox_ports(create_gateway(str(invoker.binary)), name)
     forward = router_forward(ports)
     if forward is None:
         return
@@ -2585,8 +3291,8 @@ def _trusted_guest_dirs(config: AgentCircusConfig, workspace: Path) -> list[str]
     return list(dict.fromkeys(dirs))
 
 
-def _ensure_pi_trust(
-    invoker: MsbInvoker, config: AgentCircusConfig, name: str, workspace: Path
+async def _ensure_pi_trust(
+    guest_exec: GuestExec, config: AgentCircusConfig, name: str, workspace: Path
 ) -> None:
     """Pre-trust the mounted work directories for pi and pi-acp.
 
@@ -2595,21 +3301,20 @@ def _ensure_pi_trust(
     is idempotent and overwrites an existing trust file. Failures are
     non-fatal: pi then simply asks on first start, as before.
 
-    :param invoker: Invoker bound to the resolved msb binary.
+    :param guest_exec: Async runner for one captured guest command.
     :param config: Resolved agent-circus configuration.
     :param name: Sandbox name.
     :param workspace: Workspace directory (absolute host path).
     """
     try:
-        result = invoker.run(
-            build_write_trust_args(name, _trusted_guest_dirs(config, workspace)),
-            check=False,
+        result = await guest_exec(
+            write_trust_command(_trusted_guest_dirs(config, workspace)), check=False
         )
-        if result.returncode == 0:
+        if result.exit_code == 0:
             return
         raise MsbCommandError(
-            (result.stderr or result.stdout or "").strip(),
-            returncode=result.returncode,
+            (result.stderr or result.stdout).strip(),
+            returncode=result.exit_code,
             stderr=result.stderr,
         )
     except MsbCommandError as e:
@@ -2621,8 +3326,8 @@ def _ensure_pi_trust(
         )
 
 
-def _ensure_claude_trust(
-    invoker: MsbInvoker, config: AgentCircusConfig, name: str, workspace: Path
+async def _ensure_claude_trust(
+    guest_exec: GuestExec, config: AgentCircusConfig, name: str, workspace: Path
 ) -> None:
     """Pre-trust the mounted work directories for Claude Code.
 
@@ -2633,21 +3338,21 @@ def _ensure_claude_trust(
     without a ``~/.claude.json``. Failures are non-fatal: Claude Code then
     asks to trust the folder, as before.
 
-    :param invoker: Invoker bound to the resolved msb binary.
+    :param guest_exec: Async runner for one captured guest command.
     :param config: Resolved agent-circus configuration.
     :param name: Sandbox name.
     :param workspace: Workspace directory (absolute host path).
     """
     try:
-        result = invoker.run(
-            build_write_claude_trust_args(name, _trusted_guest_dirs(config, workspace)),
+        result = await guest_exec(
+            write_claude_trust_command(_trusted_guest_dirs(config, workspace)),
             check=False,
         )
-        if result.returncode == 0:
+        if result.exit_code == 0:
             return
         raise MsbCommandError(
-            (result.stderr or result.stdout or "").strip(),
-            returncode=result.returncode,
+            (result.stderr or result.stdout).strip(),
+            returncode=result.exit_code,
             stderr=result.stderr,
         )
     except MsbCommandError as e:
@@ -2659,7 +3364,7 @@ def _ensure_claude_trust(
         )
 
 
-def _repair_codex_daemon(invoker: MsbInvoker, name: str) -> None:
+async def _repair_codex_daemon(guest_exec: GuestExec, name: str) -> None:
     """Repair the codex app-server daemon install inside the guest.
 
     Codex records its daemon with an absolute ``current`` symlink, which
@@ -2669,16 +3374,16 @@ def _repair_codex_daemon(invoker: MsbInvoker, name: str) -> None:
     repair repoints dangling symlinks so codex starts; it is idempotent and
     best-effort: failures warn and never block the boot.
 
-    :param invoker: Invoker bound to the resolved msb binary.
+    :param guest_exec: Async runner for one captured guest command.
     :param name: Sandbox name.
     """
     try:
-        result = invoker.run(build_repair_codex_daemon_args(name), check=False)
-        if result.returncode == 0:
+        result = await guest_exec(repair_codex_daemon_command(), check=False)
+        if result.exit_code == 0:
             return
         raise MsbCommandError(
-            (result.stderr or result.stdout or "").strip(),
-            returncode=result.returncode,
+            (result.stderr or result.stdout).strip(),
+            returncode=result.exit_code,
             stderr=result.stderr,
         )
     except MsbCommandError as e:
@@ -2690,24 +3395,25 @@ def _repair_codex_daemon(invoker: MsbInvoker, name: str) -> None:
         )
 
 
-def _copy_into_guest(
-    invoker: MsbInvoker, name: str, host_path: str | Path, guest_path: str
+async def _copy_into_guest(
+    invoker: MsbInvoker,
+    gateway: MsbGateway,
+    name: str,
+    host_path: str | Path,
+    guest_path: str,
 ) -> None:
     """Copy one host file into the guest, following host symlinks.
 
     ``msb copy`` copies a symlink as a symlink, which leaves a dangling
     link in the guest (e.g. home-manager links into ``/nix/store``) and
     makes later copies fail with ``File exists``. The host path is
-    therefore resolved first. When the copy fails, the guest parent
-    folder is created (``msb copy`` does not create it, so a first copy
-    into ``/root/.config/opencode/`` fails on a fresh base image) and a
-    symlink left at the guest destination by an earlier copy is removed;
-    then the copy is retried once. Regular guest files are never
-    removed. Shortcomings: the guest gets a snapshot of the link target
-    (the intended one-way copy semantics anyway), and the repair runs on
-    any copy failure, not only the two known causes.
+    therefore resolved first. The copy runs through the gateway's
+    ``copy_file`` (spike G4: single files, the guest parent is created
+    first, the stale-symlink repair and one retry included).
 
-    :param invoker: Invoker bound to the resolved msb binary.
+    :param invoker: Invoker bound to the resolved msb binary; unused,
+        kept so callers can pass their resolved invoker.
+    :param gateway: SDK gateway.
     :param name: Sandbox name.
     :param host_path: Host file to copy (may be a symlink).
     :param guest_path: Absolute guest destination path.
@@ -2715,34 +3421,10 @@ def _copy_into_guest(
         copy still fails after the repair.
     """
     try:
-        source = str(Path(host_path).resolve(strict=True))
+        source = str(await asyncio.to_thread(Path(host_path).resolve, strict=True))
     except OSError as e:
         raise MsbCommandError(f"cannot resolve {host_path}: {e}", returncode=1) from e
-    try:
-        invoker.run(build_copy_args(name, source, guest_path))
-        return
-    except MsbCommandError as first_error:
-        logger.debug(
-            "Copy of %s to %s failed (%s); creating the guest folder, "
-            "removing a stale guest symlink, and retrying",
-            source,
-            guest_path,
-            first_error,
-        )
-    # msb copy does not create missing parent folders, and an earlier
-    # copy may have left a symlink at the destination. Repair both.
-    parent = str(PurePosixPath(guest_path).parent)
-    try:
-        invoker.run(
-            build_exec_args(name, ["mkdir", "-p", parent], tty=None), check=False
-        )
-    except MsbCommandError as e:
-        logger.debug("Guest folder creation for %s failed: %s", parent, e)
-    try:
-        invoker.run(build_remove_guest_symlink_args(name, guest_path), check=False)
-    except MsbCommandError as e:
-        logger.debug("Guest symlink cleanup for %s failed: %s", guest_path, e)
-    invoker.run(build_copy_args(name, source, guest_path))
+    await gateway.copy_file(name, source, guest_path)
 
 
 def _select_harnesses_or_exit(
@@ -2766,18 +3448,23 @@ def _select_harnesses_or_exit(
         raise typer.Exit(code=1) from e
 
 
-def _ensure_agent_config_copies(
-    invoker: MsbInvoker, name: str, harnesses: SelectedHarnesses
+async def _ensure_agent_config_copies(
+    invoker: MsbInvoker,
+    gateway: MsbGateway,
+    name: str,
+    harnesses: SelectedHarnesses,
 ) -> None:
     """Copy host agent harness config files into the guest (one-way).
 
     Refreshes every entry of the selection's config copies after boot or
     start so the guest sees the host's current settings. Host files that
     do not exist are skipped silently (the harness starts without them,
-    as before); a failed ``msb copy`` warns and leaves the previous guest
-    copy in place. The copies are best-effort and never block the boot.
+    as before); a failed copy warns and leaves the previous guest copy
+    in place. The copies are best-effort and never block the boot.
 
-    :param invoker: Invoker bound to the resolved msb binary.
+    :param invoker: Invoker bound to the resolved msb binary; unused,
+        kept so callers can pass their resolved invoker.
+    :param gateway: SDK gateway.
     :param name: Sandbox name.
     :param harnesses: The selected harnesses.
     """
@@ -2792,7 +3479,7 @@ def _ensure_agent_config_copies(
             )
             continue
         try:
-            _copy_into_guest(invoker, name, str(host_file), guest)
+            await _copy_into_guest(invoker, gateway, name, str(host_file), guest)
         except MsbCommandError as e:
             logger.warning(
                 "Could not copy the %s config file %s into sandbox %s; the "
@@ -2805,24 +3492,23 @@ def _ensure_agent_config_copies(
 
 
 def _warn_on_agent_config_mount_drift(
-    invoker: MsbInvoker, name: str, harnesses: SelectedHarnesses
+    name: str, harnesses: SelectedHarnesses, saved_config: str
 ) -> None:
     """Warn when an expected agent config-dir mount is missing.
 
     msb fixes mounts at sandbox creation, so adding a config directory
     mount (or creating ``~/.claude`` / ``~/.codex`` after the sandbox was
     created) only applies to a newly created sandbox. Failures here are
-    non-fatal: an unreadable inspect output skips the check.
+    non-fatal: an unreadable saved config skips the check.
 
-    :param invoker: Invoker bound to the resolved msb binary.
-    :param name: Sandbox name to inspect.
+    :param name: Sandbox name the document belongs to.
     :param harnesses: The selected harnesses.
+    :param saved_config: The sandbox's saved config document.
     """
     if not resolve_agent_config_mounts(harnesses, warn_missing=False):
         return
     try:
-        result = invoker.run(build_inspect_args(name))
-        binds = parse_inspect_bind_mounts(result.stdout)
+        binds = parse_inspect_bind_mounts(saved_config)
     except (MsbCommandError, ConfigurationError) as e:
         logger.debug("Agent config mount drift check for %s failed: %s", name, e)
         return
@@ -2840,24 +3526,24 @@ def _warn_on_agent_config_mount_drift(
 
 
 def _warn_on_agent_skill_mount_drift(
-    invoker: MsbInvoker,
     config: AgentCircusConfig,
     name: str,
     harnesses: SelectedHarnesses,
+    saved_config: str,
 ) -> None:
     """Warn when an expected skill directory mount is missing.
 
     msb fixes mounts at sandbox creation, so a skill directory created
     later (on the host or in the system skill store) stays invisible in
     the sandbox until it is re-created. The ``:ro`` option is stripped
-    before comparing, because ``msb inspect`` may report the read-only
+    before comparing, because the saved config may report the read-only
     flag separately from the guest path. Failures here are non-fatal:
-    an unreadable inspect output skips the check.
+    an unreadable saved config skips the check.
 
-    :param invoker: Invoker bound to the resolved msb binary.
     :param config: Resolved agent-circus configuration.
-    :param name: Sandbox name to inspect.
+    :param name: Sandbox name the document belongs to.
     :param harnesses: The selected harnesses.
+    :param saved_config: The sandbox's saved config document.
     """
     expected = resolve_agent_skill_mounts(harnesses) + resolve_system_skill_mounts(
         config, create=False
@@ -2865,8 +3551,7 @@ def _warn_on_agent_skill_mount_drift(
     if not expected:
         return
     try:
-        result = invoker.run(build_inspect_args(name))
-        binds = parse_inspect_bind_mounts(result.stdout)
+        binds = parse_inspect_bind_mounts(saved_config)
     except (MsbCommandError, ConfigurationError) as e:
         logger.debug("Agent skill mount drift check for %s failed: %s", name, e)
         return
@@ -2883,8 +3568,8 @@ def _warn_on_agent_skill_mount_drift(
     )
 
 
-def _ensure_host_entries(
-    invoker: MsbInvoker, config: AgentCircusConfig, name: str
+async def _ensure_host_entries(
+    guest_exec: GuestExec, config: AgentCircusConfig, name: str
 ) -> None:
     """Write the selected host entries into the guest ``/etc/hosts``.
 
@@ -2892,7 +3577,7 @@ def _ensure_host_entries(
     re-creating the sandbox. Best-effort: failures warn and never block
     the boot.
 
-    :param invoker: Invoker bound to the resolved msb binary.
+    :param guest_exec: Async runner for one captured guest command.
     :param config: Resolved agent-circus configuration.
     :param name: Sandbox name.
     """
@@ -2914,13 +3599,13 @@ def _ensure_host_entries(
             ", ".join(loop),
         )
     try:
-        result = invoker.run(
-            build_write_hosts_args(name, render_host_block(lines)), check=False
+        result = await guest_exec(
+            write_hosts_command(render_host_block(lines)), check=False
         )
-        if result.returncode != 0:
+        if result.exit_code != 0:
             raise MsbCommandError(
-                (result.stderr or result.stdout or "").strip(),
-                returncode=result.returncode,
+                (result.stderr or result.stdout).strip(),
+                returncode=result.exit_code,
                 stderr=result.stderr,
             )
     except MsbCommandError as e:
@@ -2951,18 +3636,27 @@ def _prepare_ssh_agent(config: AgentCircusConfig) -> Path | None:
         raise typer.Exit(code=1) from e
 
 
-def _ensure_ssh_files(
-    invoker: MsbInvoker, config: AgentCircusConfig, name: str
+async def _ensure_ssh_files(
+    guest_exec: GuestExec,
+    invoker: MsbInvoker,
+    gateway: MsbGateway,
+    config: AgentCircusConfig,
+    name: str,
 ) -> None:
     """Copy the configured SSH config/known_hosts into the guest (one-way).
 
     Like the harness config copies: host edits are picked up after
     every boot/start/reuse, guest-side edits are lost on the next
-    refresh.
+    refresh. The copied files get ``chmod 600`` in the guest right
+    after the copy (copied file modes do not survive the transfer, spike
+    G4).
     Best-effort: missing host files warn and are skipped; failed copies
     warn and keep the previous guest copy. Never blocks the boot.
 
-    :param invoker: Invoker bound to the resolved msb binary.
+    :param guest_exec: Async runner for one captured guest command.
+    :param invoker: Invoker bound to the resolved msb binary (cli
+        backend).
+    :param gateway: SDK gateway.
     :param config: Resolved agent-circus configuration.
     :param name: Sandbox name.
     """
@@ -2972,11 +3666,11 @@ def _ensure_ssh_files(
     if not copies:
         return
     try:
-        result = invoker.run(build_prepare_ssh_dir_args(name), check=False)
-        if result.returncode != 0:
+        result = await guest_exec(prepare_ssh_dir_command(), check=False)
+        if result.exit_code != 0:
             raise MsbCommandError(
-                (result.stderr or result.stdout or "").strip(),
-                returncode=result.returncode,
+                (result.stderr or result.stdout).strip(),
+                returncode=result.exit_code,
                 stderr=result.stderr,
             )
     except MsbCommandError as e:
@@ -2988,15 +3682,15 @@ def _ensure_ssh_files(
         )
         return
     for host, guest in copies:
-        if not Path(host).is_file():
+        if not await asyncio.to_thread(Path(host).is_file):
             logger.warning(
                 "SSH file %s not found on the host; skipping its sandbox copy",
                 host,
             )
             continue
         try:
-            _copy_into_guest(invoker, name, host, guest)
-            invoker.run(build_exec_args(name, ["chmod", "600", guest], tty=None))
+            await _copy_into_guest(invoker, gateway, name, host, guest)
+            await guest_exec(["chmod", "600", guest])
         except MsbCommandError as e:
             logger.warning(
                 "Could not copy the SSH file %s into sandbox %s; the guest "
@@ -3007,8 +3701,12 @@ def _ensure_ssh_files(
             )
 
 
-def _ensure_git_config(
-    invoker: MsbInvoker, config: AgentCircusConfig, name: str
+async def _ensure_git_config(
+    guest_exec: GuestExec,
+    invoker: MsbInvoker,
+    gateway: MsbGateway,
+    config: AgentCircusConfig,
+    name: str,
 ) -> None:
     """Forward the host git config and signing key into the guest.
 
@@ -3024,7 +3722,10 @@ def _ensure_git_config(
     log messages and are skipped; failed copies keep the guest's
     previous copies.
 
-    :param invoker: Invoker bound to the resolved msb binary.
+    :param guest_exec: Async runner for one captured guest command.
+    :param invoker: Invoker bound to the resolved msb binary (cli
+        backend).
+    :param gateway: SDK gateway.
     :param config: Resolved agent-circus configuration.
     :param name: Sandbox name.
     """
@@ -3058,11 +3759,11 @@ def _ensure_git_config(
         include_signing_key=include_signing_key,
     )
     try:
-        result = invoker.run(build_write_gitconfig_args(name, content), check=False)
-        if result.returncode != 0:
+        result = await guest_exec(write_gitconfig_command(content), check=False)
+        if result.exit_code != 0:
             raise MsbCommandError(
-                (result.stderr or result.stdout or "").strip(),
-                returncode=result.returncode,
+                (result.stderr or result.stdout).strip(),
+                returncode=result.exit_code,
                 stderr=result.stderr,
             )
     except MsbCommandError as e:
@@ -3075,7 +3776,9 @@ def _ensure_git_config(
         return
     if host_config is not None:
         try:
-            _copy_into_guest(invoker, name, str(host_config), GIT_GUEST_HOST_CONFIG)
+            await _copy_into_guest(
+                invoker, gateway, name, str(host_config), GIT_GUEST_HOST_CONFIG
+            )
         except MsbCommandError as e:
             logger.warning(
                 "Could not copy %s into sandbox %s; the guest keeps its "
@@ -3086,8 +3789,12 @@ def _ensure_git_config(
             )
     if reason is None and config.git.signing_key_path is not None:
         try:
-            _copy_into_guest(
-                invoker, name, config.git.signing_key_path, GIT_GUEST_SIGNING_KEY
+            await _copy_into_guest(
+                invoker,
+                gateway,
+                name,
+                config.git.signing_key_path,
+                GIT_GUEST_SIGNING_KEY,
             )
         except MsbCommandError as e:
             logger.warning(
@@ -3099,7 +3806,9 @@ def _ensure_git_config(
             )
 
 
-def _check_ssh_agent(invoker: MsbInvoker, config: AgentCircusConfig, name: str) -> None:
+async def _check_ssh_agent(
+    guest_exec: GuestExec, config: AgentCircusConfig, name: str
+) -> None:
     """Probe the forwarded SSH agent inside the guest; warn on problems.
 
     The probe is ``ssh-add -l``: exit code 0 lists keys, 1 means the agent
@@ -3107,7 +3816,7 @@ def _check_ssh_agent(invoker: MsbInvoker, config: AgentCircusConfig, name: str) 
     bridge). Exit code 2 is retried briefly, because the image's s6
     services start the guest bridge asynchronously after boot. Never raises.
 
-    :param invoker: Invoker bound to the resolved msb binary.
+    :param guest_exec: Async runner for one captured guest command.
     :param config: Resolved agent-circus configuration.
     :param name: Sandbox name.
     """
@@ -3115,22 +3824,26 @@ def _check_ssh_agent(invoker: MsbInvoker, config: AgentCircusConfig, name: str) 
         return
     for attempt in range(SSH_AGENT_PROBE_ATTEMPTS):
         try:
-            result = invoker.run(build_ssh_agent_probe_args(name), check=False)
+            result = await guest_exec(
+                ssh_agent_probe_command(),
+                env=SSH_AGENT_PROBE_ENV,
+                check=False,
+            )
         except MsbCommandError as e:
             logger.debug("SSH agent probe in %s failed: %s", name, e)
             return
-        if result.returncode != 2 or attempt == SSH_AGENT_PROBE_ATTEMPTS - 1:
+        if result.exit_code != 2 or attempt == SSH_AGENT_PROBE_ATTEMPTS - 1:
             break
-        time.sleep(SSH_AGENT_PROBE_DELAY)
-    if result.returncode == 0:
+        await asyncio.sleep(SSH_AGENT_PROBE_DELAY)
+    if result.exit_code == 0:
         logger.debug("SSH agent reachable in %s", name)
-    elif result.returncode == 1:
+    elif result.exit_code == 1:
         logger.debug(
             "The forwarded SSH agent in %s has no keys; add one on the host "
             "with: ssh-add",
             name,
         )
-    elif result.returncode == 2:
+    elif result.exit_code == 2:
         logger.warning(
             "Cannot reach the forwarded SSH agent in sandbox %s. If [ssh] "
             "was added after the sandbox was created, re-create it to "
@@ -3144,8 +3857,8 @@ def _check_ssh_agent(invoker: MsbInvoker, config: AgentCircusConfig, name: str) 
             "ssh-add probe in %s exited with %s: %s (if the image predates "
             "openssh-client, rebuild the image with agent-circus build)",
             name,
-            result.returncode,
-            (result.stderr or result.stdout or "").strip(),
+            result.exit_code,
+            (result.stderr or result.stdout).strip(),
         )
 
 
@@ -3276,8 +3989,8 @@ def _prepare_sandbox_worktrees(config: AgentCircusConfig, workspace: Path) -> No
         )
 
 
-def _ensure_git_wrapper(
-    invoker: MsbInvoker, config: AgentCircusConfig, name: str, workspace: Path
+async def _ensure_git_wrapper(
+    guest_exec: GuestExec, config: AgentCircusConfig, name: str, workspace: Path
 ) -> None:
     """Install the guest ``git`` wrapper that guides worktree locations.
 
@@ -3286,7 +3999,7 @@ def _ensure_git_wrapper(
     ``/workspace``) to the mirror at the host path. Failures are
     non-fatal: the guest then uses the plain git.
 
-    :param invoker: Invoker bound to the resolved msb binary.
+    :param guest_exec: Async runner for one captured guest command.
     :param config: Resolved agent-circus configuration.
     :param name: Sandbox name.
     :param workspace: Workspace directory (absolute host path).
@@ -3296,15 +4009,14 @@ def _ensure_git_wrapper(
     mirror_root = str(workspace) if config.git_worktree_mirror else ""
     script = git_wrapper_script(guest_root, mirror_root)
     try:
-        result = invoker.run(
-            build_install_executable_args(name, script, GIT_WRAPPER_GUEST_PATH),
-            check=False,
+        result = await guest_exec(
+            install_executable_command(script, GIT_WRAPPER_GUEST_PATH), check=False
         )
-        if result.returncode == 0:
+        if result.exit_code == 0:
             return
         raise MsbCommandError(
-            (result.stderr or result.stdout or "").strip(),
-            returncode=result.returncode,
+            (result.stderr or result.stdout).strip(),
+            returncode=result.exit_code,
             stderr=result.stderr,
         )
     except MsbCommandError as e:
@@ -3317,24 +4029,24 @@ def _ensure_git_wrapper(
 
 
 def _check_docker_volume(
-    invoker: MsbInvoker, config: AgentCircusConfig, volume: str
+    gateway: MsbGateway, config: AgentCircusConfig, volume: str
 ) -> None:
     """Check that an existing persistent docker volume fits the config.
 
-    Reads ``msb volume list`` and compares the volume's kind and size
-    with ``msb.sandbox.docker_disk``. When msb itself cannot be queried
-    the check is skipped at debug level: ``msb run`` still validates the
-    volume when it attaches it. When the volume does not exist yet,
-    ``--mount-named`` creates it with the configured size.
+    Reads the volume list through the gateway and compares the volume's
+    kind and size with ``msb.sandbox.docker_disk``. When msb itself
+    cannot be queried the check is skipped at debug level: the boot
+    still validates the volume when it attaches it. When the volume
+    does not exist yet, the named-volume boot creates it with the
+    configured size.
 
-    :param invoker: Invoker bound to the resolved msb binary.
+    :param gateway: The SDK gateway.
     :param config: Resolved agent-circus configuration.
     :param volume: Name of the persistent docker volume.
     :raises typer.Exit: If the volume exists with another kind or size.
     """
     try:
-        result = invoker.run(build_volume_list_args())
-        volumes = parse_volume_list_output(result.stdout)
+        volumes = run_async(gateway.list_volumes())
     except (MsbCommandError, ConfigurationError) as e:
         logger.debug(
             "Could not list msb volumes to check %s; msb validates the "
@@ -3512,8 +4224,8 @@ def _display_url(
     return _daemon_url(config, daemon.port)
 
 
-def _wait_for_daemon_port(
-    invoker: MsbInvoker, config: AgentCircusConfig, name: str, daemon: DaemonConfig
+async def _wait_for_daemon_port(
+    guest_exec: GuestExec, config: AgentCircusConfig, name: str, daemon: DaemonConfig
 ) -> bool:
     """Wait until an autostarted daemon's guest port accepts connections.
 
@@ -3521,7 +4233,7 @@ def _wait_for_daemon_port(
     The wait probes the guest port for :data:`DAEMON_READY_TIMEOUT`
     seconds and never raises.
 
-    :param invoker: Invoker bound to the resolved msb binary.
+    :param guest_exec: Async runner for one captured guest command.
     :param config: Resolved agent-circus configuration.
     :param name: Sandbox name.
     :param daemon: Daemon to wait for; ``daemon.port`` must not be ``None``.
@@ -3531,12 +4243,8 @@ def _wait_for_daemon_port(
     if port is None:
         return True
     try:
-        result = invoker.run(
-            build_exec_args(
-                name,
-                ["sh", "-c", build_port_wait_script(port, DAEMON_READY_TIMEOUT)],
-                tty=None,
-            ),
+        result = await guest_exec(
+            ["sh", "-c", build_port_wait_script(port, DAEMON_READY_TIMEOUT)],
             check=False,
             timeout=DAEMON_READY_TIMEOUT + 15,
         )
@@ -3544,7 +4252,7 @@ def _wait_for_daemon_port(
         logger.debug("Port wait for daemon %s in %s failed: %s", daemon.name, name, e)
         result = None
     url = _display_url(config, name, daemon)
-    if result is not None and result.returncode == 0:
+    if result is not None and result.exit_code == 0:
         logger.info(
             "Daemon %s is ready on guest port %s%s",
             daemon.name,
@@ -3563,7 +4271,9 @@ def _wait_for_daemon_port(
     return False
 
 
-def _ensure_router(invoker: MsbInvoker, config: AgentCircusConfig, name: str) -> None:
+async def _ensure_router(
+    guest_exec: GuestExec, config: AgentCircusConfig, name: str
+) -> None:
     """Install or update the circus-router s6 service in the sandbox.
 
     The router carries the routes of every exposed daemon, so it is
@@ -3572,7 +4282,7 @@ def _ensure_router(invoker: MsbInvoker, config: AgentCircusConfig, name: str) ->
     debug note suffices) and leave the sandbox running without a router,
     so the proxy cannot reach its daemons.
 
-    :param invoker: Invoker bound to the resolved msb binary.
+    :param guest_exec: Async runner for one captured guest command.
     :param config: Resolved agent-circus configuration.
     :param name: Sandbox name.
     """
@@ -3581,24 +4291,20 @@ def _ensure_router(invoker: MsbInvoker, config: AgentCircusConfig, name: str) ->
     routes = exposed_routes(config.daemons)
     script = build_router_install_script(routes)
     try:
-        result = invoker.run(
-            build_exec_args(
-                name,
-                ["sh", "-c", script],
-                env=encode_router_script(),
-                tty=None,
-            ),
+        result = await guest_exec(
+            ["sh", "-c", script],
+            env=encode_router_script(),
             check=False,
         )
     except MsbCommandError as e:
         _warn_router_failed(name, routes, str(e), None)
         return
-    if result.returncode == 0:
+    if result.exit_code == 0:
         if routes:
             logger.info("Router installed in %s (%d route(s))", name, len(routes))
         return
-    reason = (result.stderr or result.stdout or "").strip()
-    _warn_router_failed(name, routes, reason, result.returncode)
+    reason = (result.stderr or result.stdout).strip()
+    _warn_router_failed(name, routes, reason, result.exit_code)
 
 
 def _warn_router_failed(
@@ -3660,8 +4366,8 @@ def _router_failure_message(
     return f"The router is not installed in {name}{detail}"
 
 
-def _ensure_daemons(
-    invoker: MsbInvoker, config: AgentCircusConfig, name: str, workspace: Path
+async def _ensure_daemons(
+    guest_exec: GuestExec, config: AgentCircusConfig, name: str, workspace: Path
 ) -> None:
     """Register the configured daemons with s6 inside the sandbox.
 
@@ -3669,7 +4375,7 @@ def _ensure_daemons(
     and waits for the ports of autostarted daemons. Never raises: config
     or msb failures warn and leave the sandbox running without daemons.
 
-    :param invoker: Invoker bound to the resolved msb binary.
+    :param guest_exec: Async runner for one captured guest command.
     :param config: Resolved agent-circus configuration.
     :param name: Sandbox name.
     :param workspace: Workspace directory (for the daemon workdir).
@@ -3681,44 +4387,40 @@ def _ensure_daemons(
         script = build_install_script(
             config.daemons, resolve_agent_workdir(config, workspace)
         )
-        result = invoker.run(
-            build_exec_args(
-                name,
-                ["sh", "-c", script],
-                env=encode_env_files(envs),
-                tty=None,
-            ),
+        result = await guest_exec(
+            ["sh", "-c", script],
+            env=encode_env_files(envs),
             check=False,
         )
     except (ConfigurationError, MsbCommandError, ValueError) as e:
         logger.warning("Daemons are not registered in %s: %s", name, e)
         return
-    if result.returncode == 3:
+    if result.exit_code == 3:
         logger.warning(
             "Daemons are not registered in %s: the sandbox image has no "
             "s6-overlay as PID 1",
             name,
         )
         return
-    if result.returncode == EXIT_SVSCAN_NOT_READY:
+    if result.exit_code == EXIT_SVSCAN_NOT_READY:
         logger.warning(
             "Daemons are not registered in %s: s6-svscan did not start within %.0f s",
             name,
             SVSCAN_WAIT_TRIES * SVSCAN_WAIT_INTERVAL_S,
         )
         return
-    if result.returncode != 0:
+    if result.exit_code != 0:
         logger.warning(
             "Daemons are not registered in %s (exit code %s): %s",
             name,
-            result.returncode,
-            (result.stderr or "").strip(),
+            result.exit_code,
+            result.stderr.strip(),
         )
         return
     logger.info("Registered %d daemon(s) in %s", len(config.daemons), name)
     for daemon in config.daemons:
         if daemon.autostart and daemon.port is not None:
-            _wait_for_daemon_port(invoker, config, name, daemon)
+            await _wait_for_daemon_port(guest_exec, config, name, daemon)
 
 
 def _hook_failed(hook: HookConfig, reason: str) -> bool:
@@ -3740,8 +4442,9 @@ def _hook_failed(hook: HookConfig, reason: str) -> bool:
     return True
 
 
-def _run_hook(
-    invoker: MsbInvoker,
+async def _run_hook(
+    guest_exec: GuestExec,
+    guest_exec_pass_through: Callable[..., Coroutine[Any, Any, int]],
     config: AgentCircusConfig,
     name: str,
     workspace: Path,
@@ -3754,7 +4457,10 @@ def _run_hook(
 ) -> bool:
     """Run one hook in the sandbox.
 
-    :param invoker: Invoker bound to the resolved msb binary.
+    :param guest_exec: Async runner for one captured guest command
+        (quiet mode).
+    :param guest_exec_pass_through: Async runner for one guest command
+        with live output (non-quiet mode).
     :param config: Resolved agent-circus configuration.
     :param name: Sandbox name.
     :param workspace: Workspace directory (for the default workdir).
@@ -3789,22 +4495,24 @@ def _run_hook(
         name,
         log_path(hook.name),
     )
+    # The env wrapper (guest shell words) is shared by both backends:
+    # the gateway takes the wrapped command, build_exec_args rebuilds
+    # the same argv from it.
+    command, literal_env = exec_command_with_env(
+        build_hook_run_args(hook.name, force), env=env, shell_env=shell_env
+    )
     try:
-        result = invoker.run(
-            build_exec_args(
-                name,
-                build_hook_run_args(hook.name, force),
-                env=env,
-                shell_env=shell_env,
-                workdir=workdir,
-                tty=None,
-            ),
-            capture_output=quiet,
-            check=False,
-        )
+        if quiet:
+            result = await guest_exec(
+                command, env=literal_env or None, workdir=workdir, check=False
+            )
+            rc = result.exit_code
+        else:
+            rc = await guest_exec_pass_through(
+                command, env=literal_env or None, workdir=workdir
+            )
     except MsbCommandError as e:
         return fail(str(e))
-    rc = result.returncode
     if rc == 0:
         logger.info("The %s hook finished in %s.", hook.name, name)
         return True
@@ -3817,8 +4525,9 @@ def _run_hook(
     return fail(reason)
 
 
-def _ensure_hooks(
-    invoker: MsbInvoker,
+async def _ensure_hooks(
+    guest_exec: GuestExec,
+    guest_exec_pass_through: Callable[..., Coroutine[Any, Any, int]],
     config: AgentCircusConfig,
     name: str,
     workspace: Path,
@@ -3835,7 +4544,9 @@ def _ensure_hooks(
     a due ``provision`` hook is only reported. A failing check never
     blocks the sandbox.
 
-    :param invoker: Invoker bound to the resolved msb binary.
+    :param guest_exec: Async runner for one captured guest command.
+    :param guest_exec_pass_through: Async runner for one guest command
+        with live output.
     :param config: Resolved agent-circus configuration.
     :param name: Sandbox name.
     :param workspace: Workspace directory.
@@ -3855,8 +4566,9 @@ def _ensure_hooks(
             if not _hook_failed(hook, str(e)):
                 return False
             continue
-        if not _run_hook(
-            invoker,
+        if not await _run_hook(
+            guest_exec,
+            guest_exec_pass_through,
             config,
             name,
             workspace,
@@ -3882,26 +4594,22 @@ def _ensure_hooks(
         hook_key_hash(contents["provision"]) if "provision" in contents else None
     )
     try:
-        check = invoker.run(
-            build_exec_args(
-                name,
-                ["sh", "-c", build_check_script()],
-                env=build_check_env(provision_hash, "startup" in contents),
-                tty=None,
-            ),
+        check = await guest_exec(
+            ["sh", "-c", build_check_script()],
+            env=build_check_env(provision_hash, "startup" in contents) or None,
             check=False,
         )
     except MsbCommandError as e:
         logger.warning("Could not check the hooks in %s: %s", name, e)
         return True
-    if check.returncode != 0:
+    if check.exit_code != 0:
         logger.warning(
             "Could not check the hooks in %s (exit code %s).",
             name,
-            check.returncode,
+            check.exit_code,
         )
         return True
-    due = parse_check_output(check.stdout or "")
+    due = parse_check_output(check.stdout)
     provision = config.hooks.provision
     if "provision" in due and provision is not None and "provision" in contents:
         if not run_provision:
@@ -3915,8 +4623,9 @@ def _ensure_hooks(
                 logger.info(
                     "The provision script changed since the last run in %s.", name
                 )
-            if not _run_hook(
-                invoker,
+            if not await _run_hook(
+                guest_exec,
+                guest_exec_pass_through,
                 config,
                 name,
                 workspace,
@@ -3928,8 +4637,9 @@ def _ensure_hooks(
                 return False
     startup = config.hooks.startup
     if "startup" in due and startup is not None and "startup" in contents:
-        ran = _run_hook(
-            invoker,
+        ran = await _run_hook(
+            guest_exec,
+            guest_exec_pass_through,
             config,
             name,
             workspace,
@@ -4034,7 +4744,7 @@ def _ensure_sandbox_running(
     if target is None:
         try:
             target = resolve_workspace_project_target(
-                invoker, config, workspace, allow_create=True
+                create_gateway(config.binary), config, workspace, allow_create=True
             )
         except AgentCircusError as e:
             typer.echo(f"Error: {e}", err=True)
@@ -4075,51 +4785,25 @@ def _ensure_sandbox_running(
         )
         raise typer.Exit(code=1)
 
-    sandboxes = _list_sandboxes(invoker, running_only=False)
+    gateway = create_gateway(config.binary)
+    sandboxes = _list_sandboxes(gateway, running_only=False)
     existing = {s.name: s for s in sandboxes}.get(name)
     if existing is not None and (existing.status or "").lower() == "running":
         logger.info("Sandbox %s is already running; reusing it.", name)
-        if harnesses.is_selected("pi"):
-            _ensure_pi_trust(invoker, config, name, workspace)
-        _ensure_agent_config_copies(invoker, name, harnesses)
-        _ensure_host_entries(invoker, config, name)
-        if harnesses.is_selected("claude-code"):
-            _ensure_claude_trust(invoker, config, name, workspace)
-        if harnesses.is_selected("codex"):
-            _repair_codex_daemon(invoker, name)
-        _ensure_ssh_files(invoker, config, name)
-        _ensure_git_config(invoker, config, name)
-        _ensure_git_wrapper(invoker, config, name, workspace)
-        _check_ssh_agent(invoker, config, name)
-        _warn_on_agent_config_mount_drift(invoker, name, harnesses)
-        _warn_on_agent_skill_mount_drift(invoker, config, name, harnesses)
-        _warn_on_port_drift(invoker, config, name)
-        _warn_on_disk_drift(invoker, config, name)
-        _warn_on_mount_drift(invoker, config, name, workspace)
-        _warn_on_trust_host_cas_drift(invoker, config, name)
-        _ensure_shadow_masks(invoker, config, name, workspace, running=True)
-        if current is None:
-            logger.debug(
-                "The current composite image is unknown; skipping the image "
-                "drift check for %s.",
+        run_async(
+            _provision_reused_sandbox(
+                invoker,
+                gateway,
+                config,
                 name,
+                workspace,
+                harnesses,
+                current=current,
+                existing=existing,
+                sync_daemons=sync_daemons,
+                quiet=quiet,
             )
-        else:
-            _warn_on_image_drift(existing, current)
-        _check_dockerd(invoker, config, name)
-        if not _ensure_hooks(
-            invoker,
-            config,
-            name,
-            workspace,
-            harnesses,
-            run_provision=sync_daemons,
-            quiet=quiet,
-        ):
-            _exit_on_hook_failure()
-        if sync_daemons:
-            _ensure_router(invoker, config, name)
-            _ensure_daemons(invoker, config, name, workspace)
+        )
         return
 
     if existing is not None:
@@ -4127,37 +4811,36 @@ def _ensure_sandbox_running(
         logger.info("Starting existing sandbox %s...", name)
         _fail_on_occupied_ports(config)
         _warn_on_occupied_router_port(invoker, name)
-        _ensure_shadow_masks(invoker, config, name, workspace, running=False)
-        try:
-            invoker.run(build_start_args(name))
-        except MsbCommandError as e:
-            _exit_on_boot_error(e)
-        if harnesses.is_selected("pi"):
-            _ensure_pi_trust(invoker, config, name, workspace)
-        _ensure_agent_config_copies(invoker, name, harnesses)
-        _ensure_host_entries(invoker, config, name)
-        if harnesses.is_selected("claude-code"):
-            _ensure_claude_trust(invoker, config, name, workspace)
-        if harnesses.is_selected("codex"):
-            _repair_codex_daemon(invoker, name)
-        _ensure_ssh_files(invoker, config, name)
-        _ensure_git_config(invoker, config, name)
-        _ensure_git_wrapper(invoker, config, name, workspace)
-        _check_ssh_agent(invoker, config, name)
-        _warn_on_agent_config_mount_drift(invoker, name, harnesses)
-        _warn_on_agent_skill_mount_drift(invoker, config, name, harnesses)
-        _warn_on_port_drift(invoker, config, name)
-        _warn_on_disk_drift(invoker, config, name)
-        _warn_on_mount_drift(invoker, config, name, workspace)
-        _warn_on_trust_host_cas_drift(invoker, config, name)
-        if current is None:
-            logger.debug(
-                "The current composite image is unknown; skipping the image "
-                "drift check for %s.",
-                name,
+        _ensure_shadow_masks(
+            invoker,
+            create_gateway(config.binary),
+            config,
+            name,
+            workspace,
+            running=False,
+        )
+
+        async def start_and_provision() -> None:
+            """Start the sandbox, then refresh it, in one event loop."""
+            try:
+                await gateway.start(name)
+            except MsbCommandError as e:
+                _exit_on_boot_error(e)
+            await _provision_after_start(
+                invoker, gateway, config, name, workspace, harnesses
             )
-        else:
-            _warn_on_image_drift(existing, current)
+            await _provision_shared_tail(
+                invoker,
+                gateway,
+                config,
+                name,
+                workspace,
+                harnesses,
+                quiet=quiet,
+            )
+
+        run_async(start_and_provision())
+        return
     else:
         _fail_on_missing_kvm_access()
         image_tag = _prepare_image_or_exit(
@@ -4196,75 +4879,51 @@ def _ensure_sandbox_running(
         )
         uv_environment = uv_project_environment(config)
         if docker_volume is not None:
-            _check_docker_volume(invoker, config, docker_volume)
+            _check_docker_volume(create_gateway(config.binary), config, docker_volume)
         _fail_on_occupied_ports(config)
-        try:
-            invoker.run(
-                build_run_args(
-                    name=name,
-                    image=image_tag,
-                    memory=config.sandbox.memory,
-                    cpus=config.sandbox.cpus,
-                    mounts=sandbox_mounts,
-                    file_mounts=[(host, f"{guest}:ro") for host, guest in shadow_masks],
-                    net=config.network.mode,
-                    port_forwards=boot_port_forwards(config),
-                    workdir=resolve_agent_workdir(config, workspace),
-                    docker_disk=config.sandbox.docker_disk,
-                    root_disk=config.sandbox.root_disk,
-                    init=(
-                        None
-                        if config.sandbox.init == INIT_NONE
-                        else config.sandbox.init
-                    ),
-                    trust_host_cas=config.network.trust_host_cas,
-                    env={
-                        **(
-                            {"UV_PROJECT_ENVIRONMENT": uv_environment}
-                            if uv_environment is not None
-                            else {}
-                        ),
-                        **_sandbox_creation_env(config.env),
-                        DOCKERD_SHUTDOWN_TIMEOUT_ENV_VAR: str(
-                            config.sandbox.docker_stop_timeout
-                        ),
-                        **(ssh_sandbox_env() if link else {}),
-                    },
-                    vsock=[(str(link), SSH_AGENT_VSOCK_PORT)] if link else None,
-                    docker_volume=docker_volume,
-                )
-            )
-        except MsbCommandError as e:
-            if docker_volume is not None and "already attached" in f"{e} {e.stderr}":
-                invoker.run(build_remove_args(name, force=True), check=False)
-                typer.echo(
-                    f"Error: docker volume {docker_volume} is in use by another "
-                    "running sandbox. A disk volume can only be attached to one "
-                    "sandbox at a time. Stop the other sandbox and try again.",
-                    err=True,
-                )
-                raise typer.Exit(code=1) from e
-            _exit_on_boot_error(e)
-        if harnesses.is_selected("pi"):
-            _ensure_pi_trust(invoker, config, name, workspace)
-        _ensure_agent_config_copies(invoker, name, harnesses)
-        _ensure_host_entries(invoker, config, name)
-        if harnesses.is_selected("claude-code"):
-            _ensure_claude_trust(invoker, config, name, workspace)
-        if harnesses.is_selected("codex"):
-            _repair_codex_daemon(invoker, name)
-        _ensure_ssh_files(invoker, config, name)
-        _ensure_git_config(invoker, config, name)
-        _ensure_git_wrapper(invoker, config, name, workspace)
-        _check_ssh_agent(invoker, config, name)
 
-    _check_dockerd(invoker, config, name)
-    if not _ensure_hooks(
-        invoker, config, name, workspace, harnesses, run_provision=True, quiet=quiet
-    ):
-        _exit_on_hook_failure()
-    _ensure_router(invoker, config, name)
-    _ensure_daemons(invoker, config, name, workspace)
+        async def boot_and_provision() -> None:
+            """Boot the sandbox, then refresh it, in one event loop."""
+            try:
+                await _boot_via_sdk(
+                    config,
+                    workspace,
+                    name,
+                    link,
+                    image=image_tag,
+                    sandbox_mounts=sandbox_mounts,
+                    shadow_masks=shadow_masks,
+                    port_forwards=boot_port_forwards(config),
+                    docker_volume=docker_volume,
+                    uv_environment=uv_environment,
+                )
+            except ConfigurationError as e:
+                typer.echo(f"Error: {e}", err=True)
+                raise typer.Exit(code=1) from e
+            except MsbCommandError as e:
+                if docker_volume is not None and "already attached" in str(e):
+                    typer.echo(
+                        f"Error: docker volume {docker_volume} is in use by another "
+                        "running sandbox. A disk volume can only be attached to one "
+                        "sandbox at a time. Stop the other sandbox and try again.",
+                        err=True,
+                    )
+                    raise typer.Exit(code=1) from e
+                _exit_on_boot_error(e)
+            await _provision_after_boot(
+                invoker, gateway, config, name, workspace, harnesses
+            )
+            await _provision_shared_tail(
+                invoker,
+                gateway,
+                config,
+                name,
+                workspace,
+                harnesses,
+                quiet=quiet,
+            )
+
+        run_async(boot_and_provision())
 
 
 def _exit_on_boot_error(error: MsbCommandError) -> NoReturn:
@@ -4286,61 +4945,118 @@ def _stop_sandbox(invoker: MsbInvoker, config: AgentCircusConfig, name: str) -> 
 
     With s6-overlay as PID 1, ``msb stop`` never completes (the guest
     agent no longer is PID 1). The shutdown is then triggered in the
-    guest (``kill -TERM 1``) and agent-circus waits until msb reports the
-    sandbox as stopped, at most ``stop_timeout`` seconds, before it
-    forces the stop. Other sandboxes use plain ``msb stop``.
+    guest (``kill -TERM 1``) and agent-circus waits until the sandbox is
+    reported as stopped, at most ``stop_timeout`` seconds, before it
+    forces the stop. Other sandboxes use a plain stop. Both backends
+    share the step flow (see :func:`_run_stop_steps`); the stop calls
+    and the poll go through the gateway on the sdk backend and through
+    the binary invoker on the cli backend.
 
     :param invoker: Invoker bound to the resolved msb binary.
     :param config: Resolved agent-circus configuration.
     :param name: Sandbox name.
-    :raises MsbCommandError: If the plain or forced ``msb stop`` fails.
+    :raises MsbCommandError: If the plain or forced stop fails.
+    """
+    gateway = create_gateway(config.binary)
+    guest_exec = _guest_exec(name, invoker, gateway)
+
+    async def listed() -> list[SandboxInfo]:
+        """Read all sandboxes; failures read as empty (debug-logged)."""
+        try:
+            return await gateway.list_sandboxes(running_only=False)
+        except (MsbCommandError, ConfigurationError) as e:
+            logger.debug("Sandbox list during stop of %s failed: %s", name, e)
+            return []
+
+    async def plain_stop() -> None:
+        await gateway.stop(name)
+
+    async def force_stop() -> None:
+        await gateway.stop(name, force=True)
+
+    run_async(_run_stop_steps(config, name, listed, plain_stop, force_stop, guest_exec))
+
+
+async def _run_stop_steps(
+    config: AgentCircusConfig,
+    name: str,
+    listed: Callable[[], Awaitable[list[SandboxInfo]]],
+    plain_stop: Callable[[], Awaitable[None]],
+    force_stop: Callable[[], Awaitable[None]],
+    guest_exec: GuestExec,
+) -> None:
+    """Run the shared s6 stop steps with async reads.
+
+    The sdk and cli backends share the flow: no s6 init means a plain
+    stop; an s6 init whose PID 1 probe fails or is not s6 gets a plain
+    stop too; otherwise the daemons stop first, the guest init shuts
+    the sandbox down, and a poll waits for the stopped status before a
+    forced stop at the deadline. The stop calls and the poll go through
+    the gateway on the sdk backend, and the guest commands (PID 1
+    probe, daemon stop, sync, init shutdown) through *guest_exec*,
+    which reaches the gateway on the sdk backend and the binary
+    invoker on the cli backend.
+
+    :param config: Resolved agent-circus configuration.
+    :param name: Sandbox name.
+    :param listed: Async read of all sandboxes.
+    :param plain_stop: Async graceful stop.
+    :param force_stop: Async forced stop.
+    :param guest_exec: Async runner for one captured guest command.
+    :raises MsbCommandError: If a stop call fails.
     """
     if config.sandbox.init == INIT_NONE:
-        invoker.run(build_stop_args(name))
+        await plain_stop()
         return
     try:
-        result = invoker.run(build_pid1_probe_args(name), check=False)
+        result = await guest_exec(["cat", "/proc/1/comm"], check=False)
     except MsbCommandError:
         result = None
     if (
         result is None
-        or result.returncode != 0
-        or ((result.stdout or "").strip() != S6_PID1_COMM)
+        or result.exit_code != 0
+        or (result.stdout.strip() != S6_PID1_COMM)
     ):
-        invoker.run(build_stop_args(name))
+        await plain_stop()
         return
     logger.info("Shutting down the services in %s...", name)
     if config.daemons:
         logger.info("Stopping the daemons in %s...", name)
         try:
-            invoker.run(
-                build_exec_args(name, ["sh", "-c", build_stop_all_script()], tty=None),
-                check=False,
-            )
+            await guest_exec(["sh", "-c", build_stop_all_script()], check=False)
         except MsbCommandError as e:
             logger.debug("Stopping the daemons in %s failed: %s", name, e)
+    # Flush the guest page cache before the init shutdown: ext4 likely
+    # keeps the inode of a file written seconds before the stop, so
+    # without a sync the file comes back empty after the next start
+    # (M10 finding, both backends; confirmed once M10 passes on the new
+    # build). Best effort: a failed sync must not block the stop, and
+    # the forced stop would lose the data anyway. The timeout goes into
+    # the runner (the invoker kills the process; the SDK bounds the
+    # exec natively), so the work really stops.
     try:
-        invoker.run(build_init_shutdown_args(name), check=False)
+        await guest_exec(["sync"], check=False, timeout=STOP_SYNC_TIMEOUT_S)
+    except MsbCommandError as e:
+        logger.debug("Guest sync before stop of %s failed: %s", name, e)
+    try:
+        await guest_exec(["sh", "-c", "kill -TERM 1"], check=False)
     except MsbCommandError as e:
         logger.debug("Init shutdown exec in %s failed: %s", name, e)
     deadline = _monotonic() + config.sandbox.stop_timeout
     while _monotonic() < deadline:
-        try:
-            sandboxes = _list_sandboxes(invoker, running_only=False)
-        except (MsbCommandError, ConfigurationError) as e:
-            logger.debug("Sandbox list during stop of %s failed: %s", name, e)
-            sandboxes = []
-        entry = next((s for s in sandboxes if s.name == name), None)
-        if entry is None or (entry.status or "").lower() == "stopped":
+        entries = await listed()
+        entry = next((s for s in entries if s.name == name), None)
+        status = (entry.status or "").lower() if entry is not None else None
+        if status is None or status == "stopped":
             return
-        time.sleep(STOP_POLL_INTERVAL)
+        await asyncio.sleep(STOP_POLL_INTERVAL)
     logger.warning(
         "Sandbox %s did not stop within %s s; forcing the stop "
         "(unsynced writes may be lost)",
         name,
         config.sandbox.stop_timeout,
     )
-    invoker.run(build_stop_args(name, force=True))
+    await force_stop()
 
 
 @app.command()
@@ -4361,7 +5077,7 @@ def stop(
     config, invoker = _resolve_invoker(workspace)
     try:
         target = resolve_workspace_project_target(
-            invoker, config, workspace, require_existing=True
+            create_gateway(config.binary), config, workspace, require_existing=True
         )
     except AgentCircusError as e:
         typer.echo(f"Error: {e}", err=True)
@@ -4446,36 +5162,37 @@ def logs(
     _config, invoker = _resolve_invoker(workspace)
     try:
         target = resolve_workspace_project_target(
-            invoker, _config, workspace, require_existing=True
+            create_gateway(_config.binary), _config, workspace, require_existing=True
         )
     except AgentCircusError as e:
         typer.echo(f"Error: {e}", err=True)
         raise typer.Exit(code=1) from e
     name = target.identity.sandbox_name
     _require_running_sandbox(invoker, name)
+    gateway = create_gateway(_config.binary)
     if follow:
-        _logs_follow(invoker, name, selected, lines, labels, timestamps)
+        run_async(
+            _logs_follow(invoker, gateway, name, selected, lines, labels, timestamps)
+        )
         return
     try:
-        result = invoker.run(
-            build_exec_args(
-                name,
+        result = run_async(
+            _guest_exec(name, invoker, gateway)(
                 ["sh", "-c", build_logs_script(selected, lines, labels=labels)],
-                tty=None,
-            ),
-            check=False,
+                check=False,
+            )
         )
     except MsbCommandError as e:
         typer.echo(f"Error: {e}", err=True)
         raise typer.Exit(code=1) from e
-    if result.returncode != 0:
+    if result.exit_code != 0:
         typer.echo(
             f"Error: reading the logs of {name} failed "
-            f"(exit code {result.returncode}): {(result.stderr or '').strip()}",
+            f"(exit code {result.exit_code}): {result.stderr.strip()}",
             err=True,
         )
         raise typer.Exit(code=1)
-    output = result.stdout or ""
+    output = result.stdout
     if not output.strip():
         typer.echo(
             f"No log output found in {name}. The log files appear once the "
@@ -4489,69 +5206,44 @@ def logs(
     typer.echo(output, nl=False)
 
 
-def _terminate_process(proc: subprocess.Popen) -> None:
-    """Terminate *proc* and reap it; kill after a bounded timeout.
+class _LineTransformStream:
+    """Write adapter that transforms complete lines of a byte stream.
 
-    :param proc: The child process to stop.
-    """
-    proc.terminate()
-    try:
-        proc.wait(timeout=_STREAM_CLEANUP_TIMEOUT_S)
-    except subprocess.TimeoutExpired:
-        proc.kill()
-        proc.wait()
+    Buffers incoming bytes, splits them at newlines, decodes each line,
+    applies the transform, and writes the result to the terminal. Used
+    as the ``stdout`` stream of a gateway pass-through exec so the log
+    normalizer (``--timestamps``) also works on the sdk backend.
 
+    Shortcoming: a trailing chunk without a final newline stays in the
+    buffer until the next line arrives; ``tail -F`` output always ends
+    with a newline, so a follower does not hit this.
 
-def _stream_logs(argv: list[str], transform: Callable[[str], str]) -> int:
-    """Run *argv* and print its stdout lines through *transform*.
-
-    Streams line by line (flushing per line) so a follower feels live;
-    the child's stderr passes through to the terminal. After normal end
-    of output the child is reaped and its real exit code returned —
-    never terminated. On Ctrl-C or any other streaming error the child
-    is stopped and reaped, and the exception propagates (the caller
-    turns ``KeyboardInterrupt`` into exit code 130). A viewer that
-    closed its end of the pipe (``... | head``) stops the child and
-    ends quietly with exit code 0; a nonzero child exit is never
-    converted to zero.
-
-    Shortcoming: without a PTY, the child (``msb exec``) may decide not
-    to allocate one guest-side; tail output does not need one.
-
-    :param argv: Full argv to execute, including the msb binary.
     :param transform: Applied to every line (without its newline).
-    :returns: The child's exit code (0 after a broken pipe).
-    :raises MsbCommandError: If the child cannot be started.
     """
-    try:
-        proc = subprocess.Popen(
-            argv,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            text=True,
-            bufsize=1,
-            errors="replace",
-        )
-    except OSError as e:
-        raise MsbCommandError(f"Failed to execute {argv[0]}: {e}", returncode=-1) from e
-    assert proc.stdout is not None
-    try:
-        for line in proc.stdout:
-            sys.stdout.write(transform(line.rstrip("\n")) + "\n")
-            sys.stdout.flush()
-    except BrokenPipeError:
-        _terminate_process(proc)
-        return 0
-    except BaseException:
-        # KeyboardInterrupt and anything else: stop the child so no
-        # follower outlives the command, then let the caller react.
-        _terminate_process(proc)
-        raise
-    return proc.wait()
+
+    def __init__(self, transform: Callable[[str], str]) -> None:
+        self._transform = transform
+        self._buffer = b""
+
+    def write(self, data: bytes) -> None:
+        """Buffer *data* and write out every complete line.
+
+        :param data: Next raw bytes of the guest output.
+        """
+        self._buffer += data
+        while b"\n" in self._buffer:
+            line, self._buffer = self._buffer.split(b"\n", 1)
+            sys.stdout.write(self._transform(line.decode(errors="replace")) + "\n")
+        sys.stdout.flush()
+
+    def flush(self) -> None:
+        """Flush the terminal stream (the buffer stays for more input)."""
+        sys.stdout.flush()
 
 
-def _logs_follow(
+async def _logs_follow(
     invoker: MsbInvoker,
+    gateway: MsbGateway,
     name: str,
     selected: tuple[LogSource, ...],
     lines: int,
@@ -4561,7 +5253,7 @@ def _logs_follow(
     """Follow the selected log sources of a sandbox.
 
     Discovers the existing files first (so ``tail -F`` never retries a
-    missing path), then streams through one ``msb exec``. With labels,
+    missing path), then streams through one exec. With labels,
     one labeled ``tail -F`` pipeline per file runs in the guest (see
     :func:`agent_circus.logs.build_follow_logs_script`); without labels,
     a single plain ``tail -F`` follows every file — and the two-stage
@@ -4570,7 +5262,12 @@ def _logs_follow(
     kernel is selected. Order is preserved within each source; the
     concurrent pipelines interleave sources by arrival.
 
-    :param invoker: Invoker bound to the resolved msb binary.
+    On the sdk backend the discovery exec and the follower stream go
+    through the gateway; the cli backend keeps the binary invoker.
+
+    :param invoker: Invoker bound to the resolved msb binary (cli
+        backend).
+    :param gateway: SDK gateway.
     :param name: Sandbox name.
     :param selected: Sources to follow; the kernel follows via a
         snapshot plus ``dmesg --follow-new``.
@@ -4581,24 +5278,22 @@ def _logs_follow(
     """
     file_sources = [source for source in selected if source.pattern is not None]
     kernel_selected = any(source.pattern is None for source in selected)
+    guest_exec = _guest_exec(name, invoker, gateway)
     try:
-        result = invoker.run(
-            build_exec_args(
-                name, ["sh", "-c", build_log_files_script(file_sources)], tty=None
-            ),
-            check=False,
+        result = await guest_exec(
+            ["sh", "-c", build_log_files_script(file_sources)], check=False
         )
     except MsbCommandError as e:
         typer.echo(f"Error: {e}", err=True)
         raise typer.Exit(code=1) from e
-    if result.returncode != 0:
+    if result.exit_code != 0:
         typer.echo(
             f"Error: discovering the log files of {name} failed "
-            f"(exit code {result.returncode}): {(result.stderr or '').strip()}",
+            f"(exit code {result.exit_code}): {result.stderr.strip()}",
             err=True,
         )
         raise typer.Exit(code=1)
-    files = parse_log_files_output(result.stdout or "")
+    files = parse_log_files_output(result.stdout)
     if not files and not kernel_selected:
         typer.echo(f"No log files exist yet in {name}.")
         return
@@ -4621,15 +5316,17 @@ def _logs_follow(
         ]
     else:
         follow_argv = ["tail", "-F", "-n", str(max(lines, 1)), "--", *files]
-    exec_argv = build_exec_args(name, follow_argv, tty=None)
     try:
         if timestamps:
-            returncode = _stream_logs(
-                [str(invoker.binary), *exec_argv], normalize_log_line
+            # The transform runs on the host; it rides a line-splitting
+            # write adapter in front of the gateway stream.
+            returncode = await gateway.exec_pass_through(
+                name, follow_argv, stdout=_LineTransformStream(normalize_log_line)
             )
         else:
-            tail = invoker.run(exec_argv, check=False, capture_output=False)
-            returncode = tail.returncode
+            returncode = await _guest_exec_pass_through(name, invoker, gateway)(
+                follow_argv
+            )
     except KeyboardInterrupt:
         raise typer.Exit(code=130) from None
     except MsbCommandError as e:
@@ -4663,7 +5360,7 @@ def start(
     # a foreign-workspace conflict must not trigger.
     try:
         target = resolve_workspace_project_target(
-            invoker, config, workspace, require_existing=True
+            create_gateway(config.binary), config, workspace, require_existing=True
         )
     except AgentCircusError as e:
         typer.echo(f"Error: {e}", err=True)
@@ -4675,67 +5372,92 @@ def start(
     _prepare_sandbox_worktrees(config, workspace)
     # A running sandbox holds its own forwarded ports; only probe before a
     # real start. If the status probe fails, still run the check.
+    gateway = create_gateway(config.binary)
     try:
-        running = {s.name for s in _list_sandboxes(invoker, running_only=True)}
+        running = {s.name for s in _list_sandboxes(gateway, running_only=True)}
     except (MsbCommandError, ConfigurationError):
         running = set()
-    _ensure_shadow_masks(invoker, config, name, workspace, running=name in running)
+    _ensure_shadow_masks(
+        invoker,
+        gateway,
+        config,
+        name,
+        workspace,
+        running=name in running,
+    )
     if name not in running:
         _fail_on_missing_kvm_access()
         _fail_on_occupied_ports(config)
         _warn_on_occupied_router_port(invoker, name)
     _prepare_ssh_agent(config)
-    try:
-        invoker.run(build_start_args(name))
-    except MsbCommandError as e:
-        _exit_on_boot_error(e)
-    _ensure_agent_config_copies(invoker, name, harnesses)
-    if harnesses.is_selected("claude-code"):
-        _ensure_claude_trust(invoker, config, name, workspace)
-    _ensure_host_entries(invoker, config, name)
-    _ensure_ssh_files(invoker, config, name)
-    _ensure_git_config(invoker, config, name)
-    _ensure_git_wrapper(invoker, config, name, workspace)
-    _check_ssh_agent(invoker, config, name)
-    _warn_on_disk_drift(invoker, config, name)
-    _warn_on_mount_drift(invoker, config, name, workspace)
-    _warn_on_trust_host_cas_drift(invoker, config, name)
-    current = current_composite_tag(config, harnesses)
-    if current is None:
-        logger.debug(
-            "The current composite image is unknown; skipping the image "
-            "drift check for %s.",
-            name,
-        )
-    else:
+    gateway = create_gateway(config.binary)
+
+    async def start_and_provision() -> None:
+        """Start the sandbox and refresh it, in one event loop."""
         try:
-            entries = _list_sandboxes(invoker, running_only=False)
-        except (MsbCommandError, ConfigurationError) as e:
+            await gateway.start(name)
+        except MsbCommandError as e:
+            _exit_on_boot_error(e)
+        await _ensure_agent_config_copies(invoker, gateway, name, harnesses)
+        guest_exec = _guest_exec(name, invoker, gateway)
+        pass_through = _guest_exec_pass_through(name, invoker, gateway)
+        if harnesses.is_selected("claude-code"):
+            await _ensure_claude_trust(guest_exec, config, name, workspace)
+        await _ensure_host_entries(guest_exec, config, name)
+        await _ensure_ssh_files(guest_exec, invoker, gateway, config, name)
+        await _ensure_git_config(guest_exec, invoker, gateway, config, name)
+        await _ensure_git_wrapper(guest_exec, config, name, workspace)
+        await _check_ssh_agent(guest_exec, config, name)
+        saved = await gateway.saved_config(name)
+        await asyncio.to_thread(_warn_on_disk_drift, config, name, saved)
+        await asyncio.to_thread(_warn_on_mount_drift, config, name, workspace, saved)
+        await _warn_on_trust_host_cas_drift(guest_exec, config, name, saved)
+        current = current_composite_tag(config, harnesses)
+        if current is None:
             logger.debug(
-                "Cannot list sandboxes for the image drift check of %s: %s",
+                "The current composite image is unknown; skipping the image "
+                "drift check for %s.",
                 name,
-                e,
             )
         else:
-            entry = {s.name: s for s in entries}.get(name)
-            if entry is not None:
-                _warn_on_image_drift(entry, current)
-    if docker_enabled(config):
-        ready, last_error = _probe_dockerd(invoker, name)
-        if ready:
-            typer.echo(
-                f"✓ Started project {target.identity.project_name}; dockerd is ready."
-            )
+            try:
+                entries = await gateway.list_sandboxes(running_only=False)
+            except (MsbCommandError, ConfigurationError) as e:
+                logger.debug(
+                    "Cannot list sandboxes for the image drift check of %s: %s",
+                    name,
+                    e,
+                )
+            else:
+                entry = {s.name: s for s in entries}.get(name)
+                if entry is not None:
+                    _warn_on_image_drift(entry, current)
+        if docker_enabled(config):
+            ready, last_error = await _probe_dockerd(guest_exec, name)
+            if ready:
+                typer.echo(
+                    f"✓ Started project {target.identity.project_name}; "
+                    "dockerd is ready."
+                )
+            else:
+                typer.echo(_dockerd_warning(name, last_error), err=True)
         else:
-            typer.echo(_dockerd_warning(name, last_error), err=True)
-    else:
-        typer.echo(f"✓ Started project {target.identity.project_name}")
-    if not _ensure_hooks(
-        invoker, config, name, workspace, harnesses, run_provision=True, quiet=False
-    ):
-        _exit_on_hook_failure()
-    _ensure_router(invoker, config, name)
-    _ensure_daemons(invoker, config, name, workspace)
+            typer.echo(f"✓ Started project {target.identity.project_name}")
+        if not await _ensure_hooks(
+            guest_exec,
+            pass_through,
+            config,
+            name,
+            workspace,
+            harnesses,
+            run_provision=True,
+            quiet=False,
+        ):
+            _exit_on_hook_failure()
+        await _ensure_router(guest_exec, config, name)
+        await _ensure_daemons(guest_exec, config, name, workspace)
+
+    run_async(start_and_provision())
 
 
 @app.command()
@@ -4777,16 +5499,17 @@ def destroy(
     """
     _fail_on_linked_worktree(workspace)
     config, invoker = _resolve_invoker(workspace)
+    gateway = create_gateway(config.binary)
     try:
         target = resolve_workspace_project_target(
-            invoker, config, workspace, require_existing=True
+            gateway, config, workspace, require_existing=True
         )
     except AgentCircusError as e:
         typer.echo(f"Error: {e}", err=True)
         raise typer.Exit(code=1) from e
     name = target.identity.sandbox_name
     volume = docker_volume_name_for_sandbox(name)
-    existing = _docker_volumes(invoker)
+    existing = _docker_volumes(gateway)
     missing = find_missing_worktrees(workspace)
     if missing:
         typer.echo(
@@ -4808,7 +5531,11 @@ def destroy(
         if not typer.confirm("Are you sure you want to continue?"):
             typer.echo("Aborted.")
             raise typer.Exit(code=0)
-    invoker.run(build_remove_args(name, force=True))
+    try:
+        run_async(create_gateway(config.binary).remove(name, force=True))
+    except AgentCircusError as e:
+        typer.echo(f"Error: {e}", err=True)
+        raise typer.Exit(code=1) from e
     typer.echo(f"✓ Destroyed project {target.identity.project_name}")
     _finish_docker_volume(invoker, existing, volume, delete=volumes)
 
@@ -4920,7 +5647,7 @@ def exec_(
     _fail_on_linked_worktree(workspace)
     try:
         target = resolve_workspace_project_target(
-            invoker, config, workspace, allow_create=True
+            create_gateway(config.binary), config, workspace, allow_create=True
         )
     except AgentCircusError as e:
         typer.echo(f"Error: {e}", err=True)
@@ -5002,38 +5729,73 @@ def exec_(
             raise typer.Exit(code=1) from e
         logger.info("Trace directory: %s", trace_session.directory)
 
-    argv = [
-        str(invoker.binary),
-        *build_exec_args(
-            name,
-            cmd,
-            acp=acp,
-            env=env_map or None,
-            shell_env=shell_env or None,
-            workdir=guest_workdir,
-            user=user,
-        ),
-    ]
+    gateway = create_gateway(config.binary)
     returncode = 1
     try:
         if acp:
-            if trace_session is None:
-                returncode = run_acp_stream(argv)
-            else:
-                returncode = run_acp_stream(
-                    argv,
-                    observer=trace_session.record_stream,
-                    on_started=lambda _proc: trace_session.start_collectors(
-                        invoker.binary, name
-                    ),
+            # The SDK exec_stream pump (G13): byte-exact stdout,
+            # stderr events routed to the ACP log file, piped host
+            # stdin. The trace observer records the stream directions.
+            if trace_session is not None:
+                trace_session.start_collectors(invoker.binary, name)
+            command, literal_env = exec_command_with_env(
+                cmd, env=env_map or None, shell_env=shell_env or None
+            )
+            with open(_acp_stderr_log_path(ctx.obj), "ab") as acp_log_file:
+                returncode = run_async(
+                    gateway.acp_stream(
+                        name,
+                        command,
+                        env=literal_env or None,
+                        workdir=guest_workdir,
+                        user=user,
+                        stdin=sys.stdin.buffer,
+                        stdout=sys.stdout.buffer,
+                        stderr=acp_log_file,
+                        observer=(
+                            trace_session.record_stream
+                            if trace_session is not None
+                            else None
+                        ),
+                    )
                 )
         else:
-            if trace_session is None:
-                returncode = subprocess.run(argv, check=False).returncode
+            if trace_session is not None:
+                trace_session.start_collectors(invoker.binary, name)
+            command, literal_env = exec_command_with_env(
+                cmd, env=env_map or None, shell_env=shell_env or None
+            )
+            if _host_tty():
+                # The SDK attach (G13): the native call connects the
+                # host terminal to a guest PTY and returns the exit
+                # code. The trace collectors are host-side processes
+                # and start the same way.
+                returncode = run_async(
+                    gateway.attach(
+                        name,
+                        command,
+                        env=literal_env or None,
+                        workdir=guest_workdir,
+                        user=user,
+                    )
+                )
             else:
-                with subprocess.Popen(argv) as process:
-                    trace_session.start_collectors(invoker.binary, name)
-                    returncode = process.wait()
+                # Attach needs a TTY on the host side; without one it
+                # hangs. Run the command as a piped stream instead: the
+                # host stdin is forwarded, the output is written out as
+                # it arrives, and the guest exit code is returned.
+                returncode = run_async(
+                    gateway.exec_piped(
+                        name,
+                        command,
+                        env=literal_env or None,
+                        workdir=guest_workdir,
+                        user=user,
+                        stdin=sys.stdin.buffer,
+                        stdout=sys.stdout.buffer,
+                        stderr=sys.stderr.buffer,
+                    )
+                )
     except FileNotFoundError as e:
         typer.echo(f"Error: msb binary not found: {e}", err=True)
         raise typer.Exit(code=1) from e
@@ -5075,7 +5837,9 @@ def _require_running_sandbox(invoker: MsbInvoker, name: str) -> None:
         sandbox is not running.
     """
     try:
-        sandboxes = _list_sandboxes(invoker, running_only=True)
+        sandboxes = _list_sandboxes(
+            create_gateway(str(invoker.binary)), running_only=True
+        )
     except (MsbCommandError, ConfigurationError):
         sandboxes = []
     if not any(sandbox.name == name for sandbox in sandboxes):
@@ -5131,12 +5895,18 @@ def _require_hook(config: AgentCircusConfig, hook_name: str) -> HookConfig:
     return hook
 
 
-def _run_daemon_script(
-    invoker: MsbInvoker, name: str, daemon_name: str, script: str
+async def _run_daemon_script(
+    invoker: MsbInvoker,
+    gateway: MsbGateway,
+    name: str,
+    daemon_name: str,
+    script: str,
 ) -> None:
     """Run a daemon control script in the sandbox or exit with an error.
 
-    :param invoker: Invoker bound to the resolved msb binary.
+    :param invoker: Invoker bound to the resolved msb binary (cli
+        backend).
+    :param gateway: SDK gateway.
     :param name: Sandbox name.
     :param daemon_name: Daemon the script acts on (for error messages).
     :param script: Shell script text to run in the guest.
@@ -5144,41 +5914,48 @@ def _run_daemon_script(
         not registered (script exit code 4), or the script fails.
     """
     try:
-        result = invoker.run(
-            build_exec_args(name, ["sh", "-c", script], tty=None), check=False
+        result = await _guest_exec(name, invoker, gateway)(
+            ["sh", "-c", script], check=False
         )
     except MsbCommandError as e:
         typer.echo(f"Error: {e}", err=True)
         raise typer.Exit(code=1) from e
-    if result.returncode == 4:
+    if result.exit_code == 4:
         typer.echo(
             f"Error: daemon {daemon_name} is not registered in {name}. "
             "Register it with: agent-circus up",
             err=True,
         )
         raise typer.Exit(code=1)
-    if result.returncode != 0:
+    if result.exit_code != 0:
         typer.echo(
-            f"Error: the daemon command failed (exit code {result.returncode}): "
-            f"{(result.stderr or '').strip()}",
+            f"Error: the daemon command failed (exit code {result.exit_code}): "
+            f"{result.stderr.strip()}",
             err=True,
         )
         raise typer.Exit(code=1)
 
 
-def _print_daemon_ready(
-    invoker: MsbInvoker, config: AgentCircusConfig, name: str, daemon: DaemonConfig
+async def _print_daemon_ready(
+    invoker: MsbInvoker,
+    gateway: MsbGateway,
+    config: AgentCircusConfig,
+    name: str,
+    daemon: DaemonConfig,
 ) -> None:
     """Wait for a daemon's port and print its host URL when it opened.
 
-    :param invoker: Invoker bound to the resolved msb binary.
+    :param invoker: Invoker bound to the resolved msb binary (cli
+        backend).
+    :param gateway: SDK gateway.
     :param config: Resolved agent-circus configuration.
     :param name: Sandbox name.
     :param daemon: Daemon that was started or restarted.
     """
     if daemon.port is None:
         return
-    if not _wait_for_daemon_port(invoker, config, name, daemon):
+    guest_exec = _guest_exec(name, invoker, gateway)
+    if not await _wait_for_daemon_port(guest_exec, config, name, daemon):
         return
     url = _display_url(config, name, daemon)
     if url:
@@ -5203,29 +5980,31 @@ def daemons_list(
     config, invoker = _resolve_invoker(workspace)
     try:
         target = resolve_workspace_project_target(
-            invoker, config, workspace, require_existing=True
+            create_gateway(config.binary), config, workspace, require_existing=True
         )
     except AgentCircusError as e:
         typer.echo(f"Error: {e}", err=True)
         raise typer.Exit(code=1) from e
     name = target.identity.sandbox_name
     _require_running_sandbox(invoker, name)
+    gateway = create_gateway(config.binary)
     try:
-        result = invoker.run(
-            build_exec_args(name, ["sh", "-c", build_status_script()], tty=None),
-            check=False,
+        result = run_async(
+            _guest_exec(name, invoker, gateway)(
+                ["sh", "-c", build_status_script()], check=False
+            )
         )
     except MsbCommandError as e:
         typer.echo(f"Error: {e}", err=True)
         raise typer.Exit(code=1) from e
-    if result.returncode != 0:
+    if result.exit_code != 0:
         typer.echo(
-            f"Error: the daemon status check failed (exit code {result.returncode}): "
-            f"{(result.stderr or '').strip()}",
+            f"Error: the daemon status check failed (exit code {result.exit_code}): "
+            f"{result.stderr.strip()}",
             err=True,
         )
         raise typer.Exit(code=1)
-    statuses = parse_status_output(result.stdout or "")
+    statuses = parse_status_output(result.stdout)
     if not config.daemons and not statuses:
         typer.echo(
             "No daemons configured. Add them under [[daemons]] "
@@ -5318,7 +6097,7 @@ def urls(
     # same-named sandbox from another workspace is still a conflict.
     try:
         target = resolve_workspace_project_target(
-            invoker, config, workspace, allow_create=True
+            create_gateway(config.binary), config, workspace, allow_create=True
         )
     except AgentCircusError as e:
         typer.echo(f"Error: {e}", err=True)
@@ -5455,12 +6234,12 @@ def _note_sandbox_router_state(invoker: MsbInvoker, name: str) -> None:
     """Print a stderr note when the sandbox cannot serve URLs yet.
 
     Distinguishes a missing sandbox from one created without the router
-    forward. Never raises; inspect failures stay silent.
+    forward. Never raises; saved-config failures stay silent.
 
-    :param invoker: Invoker bound to the resolved msb binary.
+    :param invoker: Invoker holding the resolved msb binary.
     :param name: Sandbox name.
     """
-    ports = _fetch_sandbox_ports(invoker, name)
+    ports = _fetch_sandbox_ports(create_gateway(str(invoker.binary)), name)
     if ports and router_forward(ports) is not None:
         return
     if ports:
@@ -5471,7 +6250,9 @@ def _note_sandbox_router_state(invoker: MsbInvoker, name: str) -> None:
         )
         return
     try:
-        sandboxes = _list_sandboxes(invoker, running_only=False)
+        sandboxes = _list_sandboxes(
+            create_gateway(str(invoker.binary)), running_only=False
+        )
     except (MsbCommandError, ConfigurationError) as e:
         logger.debug("Sandbox list for the urls notes failed: %s", e)
         return
@@ -5506,29 +6287,31 @@ def hooks_list(
         return
     try:
         target = resolve_workspace_project_target(
-            invoker, config, workspace, require_existing=True
+            create_gateway(config.binary), config, workspace, require_existing=True
         )
     except AgentCircusError as e:
         typer.echo(f"Error: {e}", err=True)
         raise typer.Exit(code=1) from e
     name = target.identity.sandbox_name
     _require_running_sandbox(invoker, name)
+    gateway = create_gateway(config.binary)
     try:
-        result = invoker.run(
-            build_exec_args(name, ["sh", "-c", build_hook_status_script()], tty=None),
-            check=False,
+        result = run_async(
+            _guest_exec(name, invoker, gateway)(
+                ["sh", "-c", build_hook_status_script()], check=False
+            )
         )
     except MsbCommandError as e:
         typer.echo(f"Error: {e}", err=True)
         raise typer.Exit(code=1) from e
-    if result.returncode != 0:
+    if result.exit_code != 0:
         typer.echo(
-            f"Error: the hook status check failed (exit code {result.returncode}): "
-            f"{(result.stderr or '').strip()}",
+            f"Error: the hook status check failed (exit code {result.exit_code}): "
+            f"{result.stderr.strip()}",
             err=True,
         )
         raise typer.Exit(code=1)
-    boot, statuses = parse_hook_status_output(result.stdout or "")
+    boot, statuses = parse_hook_status_output(result.stdout)
     rows = [["HOOK", "STATE", "LAST EXIT", "FINISHED"]]
     for hook_name in HOOK_NAMES:
         hook = getattr(config.hooks, hook_name)
@@ -5582,7 +6365,7 @@ def daemon_start(
     config = with_harness_env(config, harnesses)
     try:
         target = resolve_workspace_project_target(
-            invoker, config, workspace, require_existing=True
+            create_gateway(config.binary), config, workspace, require_existing=True
         )
     except AgentCircusError as e:
         typer.echo(f"Error: {e}", err=True)
@@ -5590,10 +6373,34 @@ def daemon_start(
     name = target.identity.sandbox_name
     daemon = _require_daemon(config, daemon_name)
     _require_running_sandbox(invoker, name)
-    _ensure_shadow_masks(invoker, config, name, workspace, running=True)
-    _run_daemon_script(invoker, name, daemon_name, build_start_script(daemon_name))
+    gateway = create_gateway(config.binary)
+    _ensure_shadow_masks(invoker, gateway, config, name, workspace, running=True)
+    run_async(_daemon_start_steps(invoker, gateway, name, daemon_name, config, daemon))
+
+
+async def _daemon_start_steps(
+    invoker: MsbInvoker,
+    gateway: MsbGateway,
+    name: str,
+    daemon_name: str,
+    config: AgentCircusConfig,
+    daemon: DaemonConfig,
+) -> None:
+    """Run the start script, then wait for the daemon port.
+
+    :param invoker: Invoker bound to the resolved msb binary (cli
+        backend).
+    :param gateway: SDK gateway.
+    :param name: Sandbox name.
+    :param daemon_name: Daemon that was started.
+    :param config: Resolved agent-circus configuration.
+    :param daemon: Daemon that was started.
+    """
+    await _run_daemon_script(
+        invoker, gateway, name, daemon_name, build_start_script(daemon_name)
+    )
     print(f"✓ Started daemon {daemon_name}")
-    _print_daemon_ready(invoker, config, name, daemon)
+    await _print_daemon_ready(invoker, gateway, config, name, daemon)
 
 
 @daemon_app.command(name="stop")
@@ -5615,7 +6422,7 @@ def daemon_stop(
     config, invoker = _resolve_invoker(workspace)
     try:
         target = resolve_workspace_project_target(
-            invoker, config, workspace, require_existing=True
+            create_gateway(config.binary), config, workspace, require_existing=True
         )
     except AgentCircusError as e:
         typer.echo(f"Error: {e}", err=True)
@@ -5623,7 +6430,15 @@ def daemon_stop(
     name = target.identity.sandbox_name
     _require_daemon(config, daemon_name)
     _require_running_sandbox(invoker, name)
-    _run_daemon_script(invoker, name, daemon_name, build_stop_script(daemon_name))
+    run_async(
+        _run_daemon_script(
+            invoker,
+            create_gateway(config.binary),
+            name,
+            daemon_name,
+            build_stop_script(daemon_name),
+        )
+    )
     print(f"✓ Stopped daemon {daemon_name}")
 
 
@@ -5648,7 +6463,7 @@ def daemon_restart(
     config = with_harness_env(config, harnesses)
     try:
         target = resolve_workspace_project_target(
-            invoker, config, workspace, require_existing=True
+            create_gateway(config.binary), config, workspace, require_existing=True
         )
     except AgentCircusError as e:
         typer.echo(f"Error: {e}", err=True)
@@ -5656,10 +6471,36 @@ def daemon_restart(
     name = target.identity.sandbox_name
     daemon = _require_daemon(config, daemon_name)
     _require_running_sandbox(invoker, name)
-    _ensure_shadow_masks(invoker, config, name, workspace, running=True)
-    _run_daemon_script(invoker, name, daemon_name, build_restart_script(daemon_name))
+    gateway = create_gateway(config.binary)
+    _ensure_shadow_masks(invoker, gateway, config, name, workspace, running=True)
+    run_async(
+        _daemon_restart_steps(invoker, gateway, name, daemon_name, config, daemon)
+    )
+
+
+async def _daemon_restart_steps(
+    invoker: MsbInvoker,
+    gateway: MsbGateway,
+    name: str,
+    daemon_name: str,
+    config: AgentCircusConfig,
+    daemon: DaemonConfig,
+) -> None:
+    """Run the restart script, then wait for the daemon port.
+
+    :param invoker: Invoker bound to the resolved msb binary (cli
+        backend).
+    :param gateway: SDK gateway.
+    :param name: Sandbox name.
+    :param daemon_name: Daemon that was restarted.
+    :param config: Resolved agent-circus configuration.
+    :param daemon: Daemon that was restarted.
+    """
+    await _run_daemon_script(
+        invoker, gateway, name, daemon_name, build_restart_script(daemon_name)
+    )
     print(f"✓ Restarted daemon {daemon_name}")
-    _print_daemon_ready(invoker, config, name, daemon)
+    await _print_daemon_ready(invoker, gateway, config, name, daemon)
 
 
 @daemon_app.command(name="logs")
@@ -5689,7 +6530,7 @@ def daemon_logs(
     config, invoker = _resolve_invoker(workspace)
     try:
         target = resolve_workspace_project_target(
-            invoker, config, workspace, require_existing=True
+            create_gateway(config.binary), config, workspace, require_existing=True
         )
     except AgentCircusError as e:
         typer.echo(f"Error: {e}", err=True)
@@ -5697,21 +6538,20 @@ def daemon_logs(
     name = target.identity.sandbox_name
     _require_daemon(config, daemon_name)
     _require_running_sandbox(invoker, name)
+    gateway = create_gateway(config.binary)
     try:
-        result = invoker.run(
-            build_exec_args(
-                name, build_logs_command(daemon_name, lines, follow), tty=None
-            ),
-            check=False,
-            capture_output=False,
+        returncode = run_async(
+            _guest_exec_pass_through(name, invoker, gateway)(
+                build_logs_command(daemon_name, lines, follow)
+            )
         )
     except KeyboardInterrupt:
         raise typer.Exit(code=130) from None
     except MsbCommandError as e:
         typer.echo(f"Error: {e}", err=True)
         raise typer.Exit(code=1) from e
-    if result.returncode != 0:
-        raise typer.Exit(code=result.returncode)
+    if returncode != 0:
+        raise typer.Exit(code=returncode)
 
 
 @hook_app.command(name="run")
@@ -5739,7 +6579,7 @@ def hook_run(
     config = with_harness_env(config, harnesses)
     try:
         target = resolve_workspace_project_target(
-            invoker, config, workspace, require_existing=True
+            create_gateway(config.binary), config, workspace, require_existing=True
         )
     except AgentCircusError as e:
         typer.echo(f"Error: {e}", err=True)
@@ -5752,16 +6592,22 @@ def hook_run(
     except ConfigurationError as e:
         typer.echo(f"Error: {e}", err=True)
         raise typer.Exit(code=1) from e
-    ok = _run_hook(
-        invoker,
-        config,
-        name,
-        workspace,
-        hook,
-        content,
-        force=force,
-        quiet=False,
-        strict=True,
+    gateway = create_gateway(config.binary)
+    guest_exec = _guest_exec(name, invoker, gateway)
+    pass_through = _guest_exec_pass_through(name, invoker, gateway)
+    ok = run_async(
+        _run_hook(
+            guest_exec,
+            pass_through,
+            config,
+            name,
+            workspace,
+            hook,
+            content,
+            force=force,
+            quiet=False,
+            strict=True,
+        )
     )
     if not ok:
         raise typer.Exit(code=1)
@@ -5794,7 +6640,7 @@ def hook_logs(
     config, invoker = _resolve_invoker(workspace)
     try:
         target = resolve_workspace_project_target(
-            invoker, config, workspace, require_existing=True
+            create_gateway(config.binary), config, workspace, require_existing=True
         )
     except AgentCircusError as e:
         typer.echo(f"Error: {e}", err=True)
@@ -5802,21 +6648,20 @@ def hook_logs(
     name = target.identity.sandbox_name
     _require_hook(config, hook_name)
     _require_running_sandbox(invoker, name)
+    gateway = create_gateway(config.binary)
     try:
-        result = invoker.run(
-            build_exec_args(
-                name, build_hook_logs_command(hook_name, lines, follow), tty=None
-            ),
-            check=False,
-            capture_output=False,
+        returncode = run_async(
+            _guest_exec_pass_through(name, invoker, gateway)(
+                build_hook_logs_command(hook_name, lines, follow)
+            )
         )
     except KeyboardInterrupt:
         raise typer.Exit(code=130) from None
     except MsbCommandError as e:
         typer.echo(f"Error: {e}", err=True)
         raise typer.Exit(code=1) from e
-    if result.returncode != 0:
-        raise typer.Exit(code=result.returncode)
+    if returncode != 0:
+        raise typer.Exit(code=returncode)
 
 
 @app.command(name="proxy")
@@ -5914,8 +6759,13 @@ def proxy(
     else:
         token = None
 
-    def shell_argv(sandbox: str, workspace: str | None) -> list[str]:
-        """Build the shell exec argv for one sandbox.
+    # The shell sessions need the backend gateway; the dashboard
+    # collector shares it (one gateway per process, see the plan's
+    # backend rules).
+    backend = _dashboard_backend(_config)
+
+    def _shell_launch(sandbox: str, workspace: str | None) -> ShellLaunch:
+        """Load the launch spec and verify the shadow masks.
 
         Uses the proxy's own msb binary (resolved at start), never the
         workspace config's ``binary``: the workspace is writable from
@@ -5928,16 +6778,42 @@ def proxy(
             workspace_path = Path(workspace)
             _verify_shadow_masks(
                 invoker,
+                create_gateway(_config.binary),
                 load_config(workspace_path),
                 sandbox,
                 workspace_path,
                 running=True,
             )
-        return build_shell_argv(invoker.binary, sandbox, launch)
+        return launch
+
+    async def spawn_shell(
+        sandbox: str, workspace: str | None, cols: int, rows: int
+    ) -> ShellProcess:
+        """Start one shell session through the gateway.
+
+        The session runs through the gateway's ``exec_stream`` with
+        ``tty=True`` (G13) and carries the same guest environment and
+        workdir as ``agent-circus exec``.
+        """
+        launch = await asyncio.to_thread(_shell_launch, sandbox, workspace)
+        shell_env = {k: launch.env[k] for k in launch.shell_env} or None
+        command, literal_env = exec_command_with_env(
+            ["sh", "-c", SHELL_SCRIPT],
+            env=launch.env or None,
+            shell_env=shell_env,
+        )
+        return await backend.open_shell(
+            sandbox,
+            command,
+            env=literal_env or None,
+            workdir=launch.workdir,
+            cols=cols,
+            rows=rows,
+        )
 
     shells = ShellManager(
         token=token,
-        argv_factory=shell_argv,
+        spawn=spawn_shell,
         # Audit lines go through the logger so they carry a level, like
         # every other proxy log line.
         notify=logger.info,
@@ -5957,14 +6833,14 @@ def proxy(
         typer.echo("Shell: off (start with --shell to enable)")
     try:
         tracker = ConnectionTracker()
-        collector = DashboardCollector(invoker, resolved_port)
+        collector = DashboardCollector(invoker, resolved_port, backend=backend)
         dashboard = DashboardApp(
             collector, tracker, resolved_port, shells=shells, public_url=public
         )
         asyncio.run(
             serve(
                 resolved_port,
-                RouterResolver(invoker),
+                RouterResolver(invoker, backend),
                 tracker=tracker,
                 dashboard=dashboard,
                 public_url=public,

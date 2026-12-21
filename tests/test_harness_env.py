@@ -8,9 +8,10 @@ import json
 import logging
 from pathlib import Path
 from types import SimpleNamespace
-from typing import ClassVar, cast
+from typing import Any, ClassVar, cast
 
 import pytest
+from conftest import CallsGateway
 from typer.testing import CliRunner
 
 import agent_circus.cli as cli_module
@@ -97,34 +98,43 @@ class FakeExecInvoker:
 
 @pytest.fixture
 def exec_argv(monkeypatch, tmp_path):
-    """Patch the CLI so exec boots a sandbox; record the interactive argv.
+    """Patch the CLI so exec runs through the gateway; record the command.
 
-    The interactive ``msb exec`` runs through ``subprocess.run``; the
-    fixture records its argv under ``"last"``.
+    The interactive exec runs through the SDK gateway (attach on a
+    TTY, a piped stream otherwise); the fixture records the command
+    list and its env overrides under ``"last"``.
 
     :param monkeypatch: Pytest environment patch helper.
     :param tmp_path: Workspace directory.
-    :returns: Dict with the last interactive argv.
+    :returns: Dict with the last recorded ``(command, env)`` pair.
     """
     recorded: dict = {"last": None}
 
-    def fake_run(argv, **kwargs):
-        recorded["last"] = list(argv)
-        return SimpleNamespace(returncode=0)
+    class RecordingGateway(CallsGateway):
+        async def attach(self, name, command, **kwargs) -> int:
+            recorded["last"] = (list(command), dict(kwargs.get("env") or {}))
+            return 0
+
+        async def exec_piped(self, name, command, **kwargs) -> int:
+            recorded["last"] = (list(command), dict(kwargs.get("env") or {}))
+            return 0
 
     monkeypatch.setattr(cli_module, "resolve_msb_binary", lambda b: Path("/fake"))
     monkeypatch.setattr(cli_module, "check_version", lambda binary: "0.7.12")
     monkeypatch.setattr(cli_module, "MsbInvoker", FakeExecInvoker)
-    monkeypatch.setattr(cli_module.subprocess, "run", fake_run)
+    monkeypatch.setattr(
+        cli_module,
+        "create_gateway",
+        lambda b: RecordingGateway(FakeExecInvoker(Path("/fake")).run),
+    )
     return recorded
 
 
 def test_exec_env_contains_claude_node_options(tmp_path, exec_argv):
     result = runner.invoke(app, ["exec", "--workspace", str(tmp_path), "--", "true"])
     assert result.exit_code == 0
-    argv = exec_argv["last"] or []
-    envs = [argv[i + 1] for i, a in enumerate(argv) if a == "--env"]
-    assert NODE_OPTIONS in envs
+    _command, env = exec_argv["last"] or ([], {})
+    assert env.get("NODE_OPTIONS") == "--max-old-space-size=4096"
 
 
 def test_exec_env_without_claude_code_has_no_node_options(tmp_path, exec_argv):
@@ -133,9 +143,8 @@ def test_exec_env_without_claude_code_has_no_node_options(tmp_path, exec_argv):
     (config_dir / CONFIG_FILE_NAME).write_bytes(b'[harnesses]\nenabled = ["pi"]\n')
     result = runner.invoke(app, ["exec", "--workspace", str(tmp_path), "--", "true"])
     assert result.exit_code == 0
-    argv = exec_argv["last"] or []
-    envs = [argv[i + 1] for i, a in enumerate(argv) if a == "--env"]
-    assert not any(v.startswith("NODE_OPTIONS=") for v in envs)
+    _command, env = exec_argv["last"] or ([], {})
+    assert "NODE_OPTIONS" not in env
 
 
 class FakeHookInvoker:
@@ -186,6 +195,12 @@ def hook_msb(monkeypatch, tmp_path):
     monkeypatch.setattr(cli_module, "resolve_msb_binary", lambda b: Path("/fake"))
     monkeypatch.setattr(cli_module, "check_version", lambda binary: "0.7.12")
     monkeypatch.setattr(cli_module, "MsbInvoker", FakeHookInvoker)
+    FakeHookInvoker.behavior["gateway"] = CallsGateway(
+        FakeHookInvoker(Path("/fake")).run, FakeHookInvoker.behavior
+    )
+    monkeypatch.setattr(
+        cli_module, "create_gateway", lambda b: FakeHookInvoker.behavior["gateway"]
+    )
     return FakeHookInvoker.behavior
 
 
@@ -197,17 +212,20 @@ def test_hook_env_contains_harness_env(tmp_path, hook_msb):
         app, ["hook", "run", "startup", "--workspace", str(tmp_path)]
     )
     assert result.exit_code == 0
-    run_args = next(
-        c for c in hook_msb["calls"] if c[0] == "exec" and "flock 9" in str(c)
-    )
-    envs = [run_args[i + 1] for i, a in enumerate(run_args) if a == "--env"]
-    assert NODE_OPTIONS in envs
+    gateway = hook_msb["gateway"]
+    pairs = list(zip(gateway.exec_calls, gateway.exec_envs))
+    _command, env = next((c, e) for c, e in pairs if e and "CIRCUS_HOOK_B64" in e)
+    assert env.get("NODE_OPTIONS") == "--max-old-space-size=4096"
 
 
 class FakeUpInvoker:
     """Invoker double for ``up`` with daemon registration."""
 
     calls: ClassVar[list] = []
+    #: Inspect document the fake serves (the workspace's own project).
+    inspect_json: ClassVar[str] = "{}"
+    #: The gateway the fixture patched into the CLI.
+    gateway: ClassVar[Any] = None
 
     def __init__(self, binary: Path) -> None:
         self.binary = binary
@@ -219,7 +237,9 @@ class FakeUpInvoker:
         if args[:2] == ["volume", "list"]:
             return SimpleNamespace(returncode=0, stdout="[]", stderr="")
         if args[0] == "inspect":
-            return SimpleNamespace(returncode=0, stdout="{}", stderr="")
+            return SimpleNamespace(
+                returncode=0, stdout=FakeUpInvoker.inspect_json, stderr=""
+            )
         if args[0] == "exec" and args[-2:] == ["cat", "/proc/1/comm"]:
             return SimpleNamespace(returncode=0, stdout="init.krun\n", stderr="")
         return SimpleNamespace(returncode=0, stdout="[]", stderr="")
@@ -229,11 +249,25 @@ class FakeUpInvoker:
 def up_msb(monkeypatch, tmp_path):
     """Patch the CLI invoker for ``up`` and record every call."""
     FakeUpInvoker.calls = []
+    FakeUpInvoker.inspect_json = json.dumps(
+        {
+            "config": {
+                "spec": {
+                    "mounts": [
+                        {"type": "Bind", "host": str(tmp_path), "guest": "/workspace"}
+                    ]
+                }
+            }
+        }
+    )
     monkeypatch.setattr(cli_module, "resolve_msb_binary", lambda b: Path("/fake"))
     monkeypatch.setattr(cli_module, "check_version", lambda binary: "0.7.12")
     monkeypatch.setattr(cli_module, "MsbInvoker", FakeUpInvoker)
     monkeypatch.setattr(cli_module, "DOCKERD_PROBE_ATTEMPTS", 1)
     monkeypatch.setattr(cli_module, "SSH_AGENT_PROBE_DELAY", 0)
+    gateway = CallsGateway(FakeUpInvoker(Path("/fake")).run)
+    monkeypatch.setattr(cli_module, "create_gateway", lambda b: gateway)
+    FakeUpInvoker.gateway = gateway
     return FakeUpInvoker
 
 
@@ -248,15 +282,14 @@ def test_daemon_env_contains_harness_env(tmp_path, up_msb):
     )
     result = runner.invoke(app, ["up", "--workspace", str(tmp_path)])
     assert result.exit_code == 0
-    installs = [
-        c
-        for c in FakeUpInvoker.calls
-        if c[0] == "exec" and any("CIRCUS_DAEMON_ENV_" in a for a in c)
-    ]
-    assert installs
-    envs = [installs[0][i + 1] for i, a in enumerate(installs[0]) if a == "--env"]
+    gateway = up_msb.gateway
+    _index, env = next(
+        (i, e)
+        for i, e in enumerate(gateway.exec_envs)
+        if e and any(k.startswith("CIRCUS_DAEMON_ENV_") for k in e)
+    )
     encoded = next(
-        v.split("=", 1)[1] for v in envs if v.startswith("CIRCUS_DAEMON_ENV_")
+        value for key, value in env.items() if key.startswith("CIRCUS_DAEMON_ENV_")
     )
     content = base64.b64decode(encoded).decode()
     assert NODE_OPTIONS in content

@@ -7,6 +7,7 @@ from types import SimpleNamespace
 from typing import ClassVar
 
 import pytest
+from conftest import CallsGateway
 from typer.testing import CliRunner
 
 import agent_circus.cli as cli_module
@@ -55,12 +56,39 @@ def fake_msb(monkeypatch):
         recorded["interactive_argv"] = argv
         return SimpleNamespace(returncode=0)
 
+    class RecordingGateway(CallsGateway):
+        """Record the attach command the exec command hands to the SDK."""
+
+        @staticmethod
+        def _argv(command, kwargs):
+            argv = ["exec"]
+            for key, value in (kwargs.get("env") or {}).items():
+                argv += ["--env", f"{key}={value}"]
+            argv.append("--")
+            argv.extend(command)
+            return argv
+
+        async def attach(self, name, command, **kwargs) -> int:
+            argv = self._argv(command, kwargs)
+            recorded["interactive_argv"] = argv[:1] + ["--tty"] + argv[1:]
+            return 0
+
+        async def exec_piped(self, name, command, **kwargs) -> int:
+            recorded["interactive_argv"] = self._argv(command, kwargs)
+            return 0
+
     monkeypatch.setattr(cli_module, "resolve_msb_binary", lambda b: Path("/fake"))
     monkeypatch.setattr(cli_module, "check_version", lambda binary: "0.7.12")
     monkeypatch.setattr(cli_module, "probe_version", lambda binary: "0.7.12")
     monkeypatch.setattr(cli_module, "MsbInvoker", FakeInvoker)
-    monkeypatch.setattr(cli_module.subprocess, "run", fake_interactive_run)
     monkeypatch.setattr(cli_module, "DOCKERD_PROBE_ATTEMPTS", 1)
+    monkeypatch.setattr(
+        cli_module,
+        "create_gateway",
+        lambda b: RecordingGateway(
+            FakeInvoker(Path("/fake")).run, FakeInvoker.behavior
+        ),
+    )
     return recorded
 
 

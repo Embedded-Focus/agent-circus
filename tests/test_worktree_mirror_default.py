@@ -17,6 +17,7 @@ from agent_circus.config import (
 )
 from agent_circus.exceptions import ConfigurationError, MsbCommandError
 from agent_circus.msb import MsbInvoker
+from agent_circus.sandbox import build_inspect_args
 
 
 class StubInvoker(MsbInvoker):
@@ -130,7 +131,12 @@ def test_mount_drift_warning_mentions_new_default(tmp_path, caplog):
     config = parse_config({})
     invoker = StubInvoker(json.dumps({"config": {"unrelated": 1}}))
     with caplog.at_level(logging.WARNING):
-        _warn_on_mount_drift(invoker, config, "agents-x", tmp_path)
+        _warn_on_mount_drift(
+            config,
+            "agents-x",
+            tmp_path,
+            invoker.run(build_inspect_args("agents-x")).stdout,
+        )
     messages = [record.getMessage() for record in caplog.records]
     assert any("defaults to true" in message for message in messages)
     assert any("agents-x" in message for message in messages)
@@ -140,7 +146,12 @@ def test_mount_drift_warning_keeps_text_for_explicit_true(tmp_path, caplog):
     config = parse_config({"git": {"worktree_mirror": True}})
     invoker = StubInvoker(json.dumps({"config": {"unrelated": 1}}))
     with caplog.at_level(logging.WARNING):
-        _warn_on_mount_drift(invoker, config, "agents-x", tmp_path)
+        _warn_on_mount_drift(
+            config,
+            "agents-x",
+            tmp_path,
+            invoker.run(build_inspect_args("agents-x")).stdout,
+        )
     messages = [record.getMessage() for record in caplog.records]
     assert any(
         "worktree_mirror is enabled in the configuration" in message
