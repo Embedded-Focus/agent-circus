@@ -60,10 +60,10 @@ RUN apt-get update \
     && ln -s /usr/bin/fdfind /usr/local/bin/fd \
     && rm -f /usr/local/bin/dind /usr/local/bin/dockerd-entrypoint.sh
 
-# s6-overlay: init system and service supervisor (PID 1 via
-# `msb run --init auto`, which recognizes /init). Pinned by version and
-# sha256; both architecture tarballs are fetched and the matching one is
-# installed (uname -m is x86_64 or aarch64).
+# s6-overlay: init system and service supervisor (PID 1 via the SDK
+# boot with the init option, which recognizes /init). Pinned by version
+# and sha256; both architecture tarballs are fetched and the matching
+# one is installed (uname -m is x86_64 or aarch64).
 ADD https://github.com/just-containers/s6-overlay/releases/download/v3.2.3.2/s6-overlay-noarch.tar.xz /tmp/s6/
 ADD https://github.com/just-containers/s6-overlay/releases/download/v3.2.3.2/s6-overlay-x86_64.tar.xz /tmp/s6/
 ADD https://github.com/just-containers/s6-overlay/releases/download/v3.2.3.2/s6-overlay-aarch64.tar.xz /tmp/s6/
@@ -248,7 +248,7 @@ LABEL io.agent-circus.image-api="${BASE_VERSION}" \
     org.opencontainers.image.revision="${BASE_REVISION}" \
     org.opencontainers.image.licenses="MIT"
 
-# s6-overlay's /init becomes PID 1 via `msb run --init auto`.
+# s6-overlay's /init becomes PID 1 via the SDK boot with the init option.
 ENTRYPOINT ["/init"]
 
 # No main program: s6-overlay only supervises the services. With a CMD,

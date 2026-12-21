@@ -201,9 +201,10 @@ PASS  host.platform     Linux x86_64, Python 3.13.2, agent-circus 3.0.0
 PASS  config.parse      Configuration is valid.
 PASS  msb.binary        msb binary found.
 PASS  msb.version       msb 0.7.12 matches microsandbox 0.7.12.
+PASS  msb.runtime       The microsandbox runtime answers (2 sandbox(es) known).
 PASS  msb.storage       msb can read its sandbox storage (2 sandbox(es) known).
 
-5 passed
+6 passed
 ```
 
 For scripts and bug reports, `--format json` prints one JSON document and
@@ -213,7 +214,7 @@ nothing else:
 {
   "schema_version": 1,
   "ok": true,
-  "summary": {"pass": 5, "warn": 0, "fail": 0, "skip": 0},
+  "summary": {"pass": 6, "warn": 0, "fail": 0, "skip": 0},
   "results": [
     {
       "id": "config.parse",
@@ -259,6 +260,7 @@ scripts can rely on it.
 | `workspace.skill_links` | That skill links resolve in the sandbox. Broken links warn. |
 | `msb.binary` | That an msb binary was found. Sources in order: `MSB_PATH` from the environment, `[msb] binary`, the binary bundled in the `microsandbox` package, or `msb` on `PATH`. `MSB_PATH` and `[msb] binary` together must name the same file. Verbose mode shows which source selected the binary. |
 | `msb.version` | That the msb binary reports a version. Drift from the `microsandbox` package warns. |
+| `msb.runtime` | That the microsandbox runtime answers a sandbox list through the SDK; an incomplete runtime (no libkrunfw next to the binary) fails with a remedy. |
 | `msb.storage` | That msb can read its sandbox storage. Known permission problems fail. |
 | `harness.definitions` | That every enabled harness definition loads and every pin is valid. |
 | `image.base` | That a usable base image is stored (right reference, platform, and image-api version). |

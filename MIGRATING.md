@@ -27,6 +27,14 @@ and composes both into the image of each sandbox. This section moves a
 - **Version updates are yours to make.** 2.x shipped the agent versions
   inside the image. 3.0 installs them from definitions, so you pin a
   version or refresh it (see below).
+- **agent-circus talks to the runtime through the Python SDK.** It uses
+  the SDK of the `microsandbox` package instead of starting the `msb`
+  binary for every call. The `microsandbox` package must be version
+  0.8.5 or newer (0.8.x).
+- **`MSB_PATH` is honoured ahead of `[msb] binary`.** If you already
+  set `MSB_PATH`, agent-circus uses that binary too. When `MSB_PATH`
+  and `binary` name different files, agent-circus stops with an error
+  that names both paths.
 
 ### Removed Config Keys
 
@@ -90,6 +98,7 @@ renames:
 | `msb.image` | `image.composite` |
 | – | `image.base` (new) |
 | – | `harness.definitions` (new) |
+| – | `msb.runtime` (new) |
 
 ### Root Disks and Docker
 
@@ -195,9 +204,8 @@ Remove the 1.x containers while 1.x is still installed:
 agent-circus rm
 ```
 
-2.x manages sandboxes through msb, not through Docker Compose. It
-talks to msb through the Python SDK of the `microsandbox` package. It
-does not see or remove the 1.x containers.
+2.x manages sandboxes through msb, not through Docker Compose. It does
+not see or remove the 1.x containers.
 
 ### Config Keys
 
@@ -212,9 +220,7 @@ an error.
 
 - `[msb]` with `binary`, and the sub-tables `[msb.sandbox]`,
   `[msb.network]`, `[msb.mounts]` (settings that map directly to the
-  msb runtime). The `MSB_PATH` environment variable wins over
-  `binary`; when both name different files, agent-circus stops with an
-  error that names both paths;
+  msb binary);
 - the top-level tables `[image]`, `[agent]`, `[tracing]`, `[skills]`,
   `[[daemons]]`, `[hooks]`, `[env]`, `[logging]`, `[git]`, `[ssh]`,
   `[hosts]`, plus `env_passthrough`, `shadow`, `[[additional_dirs]]` and
