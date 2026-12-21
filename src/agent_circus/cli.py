@@ -253,7 +253,6 @@ from .sandbox import (
     SandboxInfo,
     VolumeInfo,
     build_inspect_args,
-    build_volume_list_args,
     build_volume_remove_args,
     parse_inspect_bind_mounts,
     parse_inspect_disk_config,
@@ -262,7 +261,6 @@ from .sandbox import (
     parse_inspect_ports_ordered,
     parse_root_disk_spec,
     parse_size_mib,
-    parse_volume_list_output,
     router_forward,
     sandbox_image,
 )
@@ -4031,24 +4029,24 @@ async def _ensure_git_wrapper(
 
 
 def _check_docker_volume(
-    invoker: MsbInvoker, config: AgentCircusConfig, volume: str
+    gateway: MsbGateway, config: AgentCircusConfig, volume: str
 ) -> None:
     """Check that an existing persistent docker volume fits the config.
 
-    Reads ``msb volume list`` and compares the volume's kind and size
-    with ``msb.sandbox.docker_disk``. When msb itself cannot be queried
-    the check is skipped at debug level: ``msb run`` still validates the
-    volume when it attaches it. When the volume does not exist yet,
-    ``--mount-named`` creates it with the configured size.
+    Reads the volume list through the gateway and compares the volume's
+    kind and size with ``msb.sandbox.docker_disk``. When msb itself
+    cannot be queried the check is skipped at debug level: the boot
+    still validates the volume when it attaches it. When the volume
+    does not exist yet, the named-volume boot creates it with the
+    configured size.
 
-    :param invoker: Invoker bound to the resolved msb binary.
+    :param gateway: The SDK gateway.
     :param config: Resolved agent-circus configuration.
     :param volume: Name of the persistent docker volume.
     :raises typer.Exit: If the volume exists with another kind or size.
     """
     try:
-        result = invoker.run(build_volume_list_args())
-        volumes = parse_volume_list_output(result.stdout)
+        volumes = run_async(gateway.list_volumes())
     except (MsbCommandError, ConfigurationError) as e:
         logger.debug(
             "Could not list msb volumes to check %s; msb validates the "
@@ -4881,7 +4879,7 @@ def _ensure_sandbox_running(
         )
         uv_environment = uv_project_environment(config)
         if docker_volume is not None:
-            _check_docker_volume(invoker, config, docker_volume)
+            _check_docker_volume(create_gateway(config.binary), config, docker_volume)
         _fail_on_occupied_ports(config)
 
         async def boot_and_provision() -> None:
