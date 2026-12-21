@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import io
 import json
 import logging
@@ -1484,6 +1485,40 @@ def acp_sdk(
     return gateway, acp_handle, handle
 
 
+class EofReplyHandle:
+    """A fake SDK handle that replies only after the stdin sink closes.
+
+    Simulates an agent that reads the whole request before it answers:
+    the stdout event and the exit code come only after
+    ``take_stdin().close()``.
+    """
+
+    def __init__(self, reply: bytes = b"late reply\n", code: int = 4) -> None:
+        self.sink = FakeExecSink()
+        self.reply = reply
+        self.code = code
+        self.killed = False
+
+    def take_stdin(self) -> FakeExecSink:
+        return self.sink
+
+    async def kill(self) -> None:
+        self.killed = True
+
+    def __aiter__(self) -> Any:
+        return self._iterate()
+
+    async def _iterate(self) -> Any:
+        while not self.sink.closed:
+            await asyncio.sleep(0.005)
+        yield SimpleNamespace(event_type="stdout", data=self.reply)
+
+    async def wait(self) -> tuple[int, bool]:
+        while not self.sink.closed:
+            await asyncio.sleep(0.005)
+        return (self.code, True)
+
+
 class TestAcpStream:
     def test_acp_stream_is_byte_exact_and_separates_stderr(
         self, monkeypatch: pytest.MonkeyPatch
@@ -1631,6 +1666,44 @@ class TestAcpStream:
             run_async(
                 gateway.acp_stream("a", [], stdin=io.BytesIO(b""), stdout=io.BytesIO())
             )
+
+    def test_acp_stream_delivers_the_reply_after_stdin_eof(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A guest reply written after host stdin EOF still arrives.
+
+        The binary pump keeps copying stdout and stderr during the
+        grace period after EOF; the gateway pump must do the same,
+        instead of cancelling the output pump as soon as stdin ends.
+        """
+        sdk = make_fake_sdk()
+        acp_handle = EofReplyHandle()
+
+        class Handle2(FakeSandboxHandle):
+            async def exec_stream(self, cmd, args=None, **kwargs):
+                self.calls.append(("exec_stream", (cmd, args)))
+                self.exec_calls.append(((cmd, args), kwargs))
+                return acp_handle
+
+        handle = Handle2(sandbox_info("a", "running"))
+        sdk.sandboxes["a"] = handle
+        gateway = make_gateway(monkeypatch, sdk)
+        out = io.BytesIO()
+
+        code = run_async(
+            gateway.acp_stream(
+                "a",
+                ["agent"],
+                stdin=io.BytesIO(b"request\n"),
+                stdout=out,
+                stderr=io.BytesIO(),
+            )
+        )
+
+        assert code == 4
+        assert out.getvalue() == b"late reply\n"
+        assert acp_handle.sink.closed
+        assert not acp_handle.killed
 
 
 class TestVolumesAndImages:

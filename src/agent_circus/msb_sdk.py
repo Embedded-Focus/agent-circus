@@ -1329,9 +1329,14 @@ class MsbSdkGateway:
         the ACP log file, never the terminal, because the ACP backend
         treats stderr as an error channel.
 
-        The session ends when the guest command exits, the host stdin
-        reaches EOF (the guest gets the grace period, then a kill), or
-        a stream write fails (the editor went away: kill and return 0).
+        The session ends when the guest command exits or, after the
+        host stdin reaches EOF, when the grace period expires. On EOF
+        the sink is closed so the guest sees EOF, but the output pump
+        keeps running: a reply the guest writes after EOF still reaches
+        the host (the binary pump behaves the same during its grace
+        period). A guest that does not exit within the grace period is
+        killed and the session reports 0. A broken host stdout (the
+        editor went away) stops the session at once and reports 0.
         Genuine exit codes propagate unchanged.
 
         :param name: Sandbox name.
@@ -1394,7 +1399,12 @@ class MsbSdkGateway:
         reader.start()
 
         async def pump_stdin() -> None:
-            """Forward queued host chunks to the guest sink."""
+            """Forward queued host chunks to the guest sink.
+
+            The sink is closed by the main flow after the pumps stop, so
+            a reply the guest writes after stdin EOF is not cut off by
+            the pump that feeds it.
+            """
             while True:
                 chunk = await chunks.get()
                 if chunk is None or host_gone.is_set():
@@ -1402,7 +1412,6 @@ class MsbSdkGateway:
                 if observer is not None:
                     observer("client-to-agent", chunk)
                 await sink.write(chunk)
-            await sink.close()
 
         async def pump_output() -> None:
             """Write guest stdout out and route stderr to the sink."""
@@ -1435,27 +1444,51 @@ class MsbSdkGateway:
         done, _pending = await asyncio.wait(
             {stdin_task, output_task}, return_when=asyncio.FIRST_COMPLETED
         )
-        for task in (stdin_task, output_task):
-            if task not in done:
-                task.cancel()
-        await asyncio.gather(stdin_task, output_task, return_exceptions=True)
-        if output_task in done and output_task.exception() is None:
-            # The guest output ended or the host went away: close the
-            # sink so a still-running guest sees EOF.
-            await _close_sink_best_effort(sink)
         if host_gone.is_set():
-            # The editor went away: stop the guest, report 0.
+            # The editor went away (a broken stdout or a stdin read
+            # error): stop the pumps and the guest, report 0.
+            for task in (stdin_task, output_task, wait_task):
+                task.cancel()
+            await asyncio.gather(
+                stdin_task, output_task, wait_task, return_exceptions=True
+            )
             await _kill_best_effort(handle)
             return 0
-        # The guest ended its output or stdin hit EOF: give it the grace
-        # period to exit on its own, then kill. asyncio.wait never
-        # cancels the waiter, so the native wait stays usable.
+        if stdin_task in done:
+            # Host stdin reached EOF: close the sink so the guest sees
+            # EOF, and keep the output pump running. A guest reply
+            # written after EOF still reaches the host, like the binary
+            # pump does during its grace period.
+            await _close_sink_best_effort(sink)
+        # The guest gets the grace period to exit on its own; the exit
+        # code or the stream end completes the session. After the grace
+        # period the guest is killed and the session reports 0.
         killed = False
-        await asyncio.wait({wait_task}, timeout=grace_seconds)
-        if not wait_task.done():
+        deadline = loop.time() + grace_seconds
+        while (
+            not wait_task.done() and not host_gone.is_set() and loop.time() < deadline
+        ):
+            await asyncio.wait({wait_task, output_task}, timeout=deadline - loop.time())
+        if host_gone.is_set():
+            killed = True
+        elif not wait_task.done():
             killed = True
             await _kill_best_effort(handle)
             await asyncio.wait({wait_task}, timeout=grace_seconds)
+            if not wait_task.done():
+                wait_task.cancel()
+        # The exit code is in (or the session was stopped): give the
+        # output pump a moment to flush the stream end, so no final
+        # bytes are dropped, then stop the pumps.
+        await asyncio.wait({output_task}, timeout=1.0)
+        for task in (stdin_task, output_task):
+            if not task.done():
+                task.cancel()
+        await asyncio.gather(stdin_task, output_task, return_exceptions=True)
+        if stdin_task not in done and not killed:
+            # The guest output ended while the host was still sending:
+            # the stdin pump is stopped now, so close the sink here.
+            await _close_sink_best_effort(sink)
         if killed:
             return 0
         if wait_task.cancelled():
