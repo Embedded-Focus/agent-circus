@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import subprocess
 import sys
 import threading
@@ -583,6 +584,35 @@ def build_exec_args(
     return args
 
 
+def read_input_chunk(src, size: int) -> bytes:
+    """Read one chunk from *src* for a pump that may run in a thread.
+
+    The read goes through :func:`os.read` on the file descriptor when
+    *src* has a usable one. :func:`os.read` does not touch the
+    :class:`io.BufferedReader` lock, while ``read1`` on
+    ``sys.stdin.buffer`` holds it for the whole blocking read. A daemon
+    pump thread parked in that read at interpreter shutdown aborts the
+    process with ``Fatal Python error: _enter_buffered_busy`` (host
+    repro: the guest exits while the host stdin pipe is still open, the
+    command died with signal 6 instead of its exit code). Streams
+    without a ``fileno`` (the :class:`io.BytesIO` test fakes) fall back
+    to ``read1``, then ``read``.
+
+    :param src: Source binary stream.
+    :param size: Maximum bytes to read; the read may return fewer.
+    :returns: The bytes read; ``b""`` at EOF.
+    :raises OSError: If the read fails (a broken pipe, for example).
+    """
+    try:
+        fd = src.fileno()
+    except (AttributeError, OSError, ValueError):
+        read = getattr(src, "read1", None) or src.read
+        return read(size)
+    # One syscall, short reads allowed: a pump that needs a partially
+    # filled pipe forwarded immediately keeps that property.
+    return os.read(fd, size)
+
+
 def _copy_bytes(
     src,
     dst,
@@ -592,12 +622,12 @@ def _copy_bytes(
 ) -> bool:
     """Copy *src* to *dst* in chunks until EOF.
 
-    Reads use ``read1`` when available (buffered and raw streams) so a
-    partially filled pipe is forwarded immediately. A blocking
-    ``BufferedReader.read(n)`` would wait for the full chunk or EOF — an
-    ACP peer that writes one small request and then waits for the reply
-    would deadlock the stream. Sources without ``read1`` (e.g.
-    :class:`io.BytesIO` in tests) fall back to ``read``.
+    Reads return whatever is available, so a partially filled pipe is
+    forwarded immediately: a blocking ``BufferedReader.read(n)`` would
+    wait for the full chunk or EOF — an ACP peer that writes one small
+    request and then waits for the reply would deadlock the stream.
+    The read itself goes through :func:`read_input_chunk`, so a daemon
+    thread parked in it cannot abort the interpreter at shutdown.
 
     :param src: Source binary file-like object (blocking reads).
     :param dst: Destination binary file-like object.
@@ -607,9 +637,8 @@ def _copy_bytes(
         broken pipe because the peer went away).
     """
     try:
-        read = getattr(src, "read1", None) or src.read
         while True:
-            chunk = read(COPY_CHUNK)
+            chunk = read_input_chunk(src, COPY_CHUNK)
             if not chunk:
                 return True
             if observer is not None:

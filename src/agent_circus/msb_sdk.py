@@ -37,7 +37,7 @@ from microsandbox_core._native import set_runtime_msb_path
 from microsandbox_core.errors import MicrosandboxError, SandboxNotFoundError
 
 from .exceptions import ConfigurationError, MsbCommandError
-from .exec_ import COPY_CHUNK, remove_guest_symlink_command
+from .exec_ import COPY_CHUNK, read_input_chunk, remove_guest_symlink_command
 from .images import ImageEntry
 from .msb import remediation_hint, resolve_msb_binary
 from .sandbox import SandboxInfo, SandboxMetrics, VolumeInfo
@@ -317,9 +317,13 @@ async def _forward_piped_stream(
     def _read_host_stdin() -> None:
         """Read the host stdin in a thread; queue chunks for the pump."""
         try:
-            read = getattr(stdin, "read1", None) or stdin.read
             while True:
-                chunk = read(COPY_CHUNK)
+                # read_input_chunk reads the fd (os.read) when there is
+                # one: a read1 on the buffered sys.stdin would hold the
+                # buffer lock, and this daemon thread parked in it at
+                # interpreter shutdown aborts the process (signal 6)
+                # instead of returning the guest's exit code.
+                chunk = read_input_chunk(stdin, COPY_CHUNK)
                 if not chunk:
                     break
                 _queue_chunk(loop, chunks, host_gone, chunk)

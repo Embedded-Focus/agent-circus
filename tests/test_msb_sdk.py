@@ -6,6 +6,9 @@ import asyncio
 import io
 import json
 import logging
+import os
+import subprocess
+import sys
 import time
 from datetime import UTC, datetime
 from pathlib import Path
@@ -2086,6 +2089,95 @@ class TestExecPiped:
 
         with pytest.raises(ValueError, match="empty"):
             run_async(gateway.exec_piped("a", []))
+
+    def test_piped_stream_exit_code_survives_stdin_left_open(
+        self, tmp_path: Path
+    ) -> None:
+        """The guest exit code survives a host stdin that never EOFs.
+
+        Regression test, run in a subprocess: the stdin pump thread
+        blocks on the host stdin, the guest exits first, and the
+        interpreter shuts down with the thread still parked in the
+        read. A read1 on the buffered ``sys.stdin.buffer`` holds the
+        buffer lock there, and CPython aborts with
+        ``_enter_buffered_busy`` (exit 134, seen as SIGABRT on the host
+        S1 check) instead of returning the exit code. The fd read
+        (``os.read``) does not hold the lock, so the exit code arrives.
+        The helper is shared, so this covers acp_stream and exec_piped.
+        """
+        child_code = """
+import asyncio
+import io
+import sys
+from types import SimpleNamespace
+
+from agent_circus.msb_sdk import _forward_piped_stream
+
+
+class Sink:
+    async def write(self, data):
+        pass
+
+    async def close(self):
+        pass
+
+
+class Handle:
+    def __init__(self):
+        self.sink = Sink()
+
+    def take_stdin(self):
+        return self.sink
+
+    def __aiter__(self):
+        return self._iterate()
+
+    async def _iterate(self):
+        # The guest ends the stream at once, while the host stdin is
+        # still open and the stdin pump thread is parked in a read.
+        yield SimpleNamespace(event_type="exited", data=b"", code=7)
+
+    async def wait(self):
+        return (7, True)
+
+
+code = asyncio.run(
+    _forward_piped_stream(
+        Handle(),
+        operation="exec",
+        stdin=sys.stdin.buffer,
+        stdout=io.BytesIO(),
+        stderr=io.BytesIO(),
+    )
+)
+sys.exit(int(code))
+"""
+        # The write end stays open in this process for the whole child
+        # run, so the child's stdin never reaches EOF.
+        read_fd, write_fd = os.pipe()
+        try:
+            proc = subprocess.Popen(
+                [sys.executable, "-c", child_code],
+                stdin=read_fd,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+            )
+        finally:
+            os.close(read_fd)
+        try:
+            assert proc.stderr is not None  # a PIPE, set above
+            stderr_text = proc.stderr.read().decode(errors="replace")
+            returncode = proc.wait(timeout=60)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait(timeout=10)
+            pytest.fail("the child hung instead of exiting with code 7")
+        finally:
+            os.close(write_fd)
+        assert returncode == 7, (
+            f"exit code was {returncode} (134 = the shutdown abort), "
+            f"stderr:\n{stderr_text}"
+        )
 
 
 class LateOutputHandle:
