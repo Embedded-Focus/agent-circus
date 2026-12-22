@@ -135,3 +135,35 @@ agent-circus exec -- plannotator annotate plannotator-smoke.md
 
 Open <http://127.0.0.1:19432> while the command waits. Send feedback to see
 it in your terminal.
+
+## Plannotator with Vibe CLI (experimental)
+
+Experimental: Plannotator does not support Vibe CLI officially. The setup
+below worked in testing, but you must prompt the agent to interact with
+Plannotator. No automatic plan-review gate exists on current Vibe.
+
+Vibe 3.0.0 removed the `plan` agent and the `exit_plan_mode` tool. An
+automatic variant of this integration exists: a `pre_tool` hook on
+`exit_plan_mode` in `~/.vibe/hooks.toml`. It needs that tool, so it works
+only on Vibe 2.25 to 2.x. The built-in `mistral-vibe` harness installs a
+Vibe 3.x release, so use the manual flow below. If you limit
+`[harnesses].enabled`, include `mistral-vibe`. Sign in as described in
+[Signing in to Mistral Vibe](agents.md#signing-in-to-mistral-vibe).
+
+Install the `plannotator` command in the guest with the provision hook from
+[Standalone Plannotator commands](#standalone-plannotator-commands). That
+hook symlinks the binary to `/usr/local/bin/plannotator`. Start the sandbox
+as shown in [Plannotator sandbox setup](#plannotator-sandbox-setup), then run
+Vibe:
+
+```sh
+agent-circus up
+agent-circus exec -- vibe
+```
+
+Prompt the agent to interact with Plannotator, for example: "Review the plan
+in `plan.md` with Plannotator." The agent runs the `plannotator` command in
+the sandbox, and the review server waits on the forwarded port. Open
+<http://127.0.0.1:19432> in your host browser and send your feedback there.
+The feedback returns to the agent's terminal, and the agent reads it and
+revises the plan.
