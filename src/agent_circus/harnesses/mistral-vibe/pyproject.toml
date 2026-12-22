@@ -2,4 +2,4 @@
 name = "agent-circus-harness-mistral-vibe"
 version = "0"
 requires-python = ">=3.12"
-dependencies = ["mistral-vibe==3.2.7"]
+dependencies = ["mistral-vibe==3.2.8"]

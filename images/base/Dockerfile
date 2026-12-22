@@ -213,7 +213,7 @@ ENV S6_CMD_WAIT_FOR_SERVICES_MAXTIME=0
 # The npm download cache (/root/.npm) lives in a build cache mount, so it
 # never ends up in the image.
 RUN --mount=type=cache,target=/root/.npm \
-    npm install --global skills@1.11.0 \
+    npm install --global skills@1.12.2 \
     && skills --version >/dev/null
 
 # Empty mount point for the harness layers that agent-circus adds below

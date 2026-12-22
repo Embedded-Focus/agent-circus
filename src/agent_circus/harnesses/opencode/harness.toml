@@ -8,7 +8,7 @@ file = "install.sh"
 
 # Default versions. Keep them equal to the dependencies in package.json.
 [versions]
-opencode = "2.6.4"
+opencode = "2.6.7"
 
 [commands]
 opencode = "node_modules/.bin/opencode"
