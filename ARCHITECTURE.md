@@ -584,7 +584,7 @@ Implemented. See `plan-msb-s6.md`.
 |---|---|---|---|---|
 | `v1` | Docker/Podman implementation, security updates only | `1.0.x` | `v1.0.x` | PyPI |
 | `v2` | Microsandbox implementation with the 2.x local image build, fixes only (starts from `main` at `v2.1.0`) | `2.Y.Z`, `2.Y.ZrcN` | `v2.1.1`, ... | PyPI |
-| `develop` | agent-circus 3.x pre-releases, new and not yet battle-tested | `3.Y.ZaN`, `bN`, `rcN` | `v3.0.0rc1`, ... | PyPI, as pre-release |
+| `develop` | agent-circus 3.x pre-releases, new and not yet battle-tested | `3.Y.ZaN`, `bN`, `rcN` | `v3.0.0rc2`, ... | PyPI, as pre-release |
 | `main` | Battle-tested releases; stays on 2.x until 3.0.0 is out, then carries 3.x | `2.Y.Z`, then `3.Y.Z` | `v2.Y.Z`, then `v3.Y.Z` | PyPI |
 
 A fix raises `PATCH`, a backward-compatible feature raises `MINOR`, a
