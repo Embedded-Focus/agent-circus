@@ -39,7 +39,7 @@ Add the package to `.pi/settings.json` in your project.
 
 ```json
 {
-  "packages": ["npm:@plannotator/pi-extension@0.29.47"]
+  "packages": ["npm:@plannotator/pi-extension@latest"]
 }
 ```
 
@@ -69,20 +69,20 @@ Add the plugin to `opencode.json` in your project.
 ```json
 {
   "$schema": "https://opencode.ai/config.json",
-  "plugin": ["@plannotator/opencode@0.29.47"]
+  "plugin": ["@plannotator/opencode@latest"]
 }
 ```
 
-The example pins the version for a repeatable setup. Use `@latest` to follow
-new releases. The default `plan-agent` workflow exposes the `submit_plan` tool
-to OpenCode's built-in `plan` agent only. To use other planning agents, keep
-the options inside the same plugin entry:
+The examples use `@latest` to follow new releases. Replace `@latest` with a
+pinned version for a repeatable setup. The default `plan-agent` workflow
+exposes the `submit_plan` tool to OpenCode's built-in `plan` agent only. To
+use other planning agents, keep the options inside the same plugin entry:
 
 ```json
 {
   "$schema": "https://opencode.ai/config.json",
   "plugin": [
-    ["@plannotator/opencode@0.29.47", { "planningAgents": ["plan", "sisyphus"] }]
+    ["@plannotator/opencode@latest", { "planningAgents": ["plan", "sisyphus"] }]
   ]
 }
 ```
@@ -120,7 +120,8 @@ installer=$(mktemp)
 trap 'rm -f -- "$installer"' EXIT
 
 curl -fsSL https://plannotator.ai/install.sh -o "$installer"
-bash "$installer" --minimal --non-interactive --version v0.29.47
+# No --version flag: the installer fetches the latest release.
+bash "$installer" --minimal --non-interactive
 
 ln -sf "$HOME/.local/bin/plannotator" /usr/local/bin/plannotator
 plannotator --version
