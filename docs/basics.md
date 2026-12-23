@@ -36,7 +36,8 @@ from that version, because command line flags can change between releases.
 
 To run the msb binary that agent-circus uses, run `agent-circus msb`
 followed by the msb arguments, for example `agent-circus msb image ls`.
-msb commands use the internal sandbox name `agents-<project>`.
+msb commands use the internal sandbox name `agents-<project>`. See
+[Direct Engine Access](#direct-engine-access) for details.
 `agent-circus version --msb-path` prints only the path of the binary.
 
 ### Installing a Pre-release
@@ -76,6 +77,42 @@ two checkouts named `learning`) must set different `[project]` names;
 otherwise the second workspace cannot operate on the first workspace's
 sandbox. All agent harnesses run in the one sandbox of the project. You
 select the harness per command, not per sandbox.
+
+### Direct Engine Access
+
+agent-circus runs each sandbox as a micro-VM (a small virtual machine)
+through Microsandbox. `agent-circus msb` runs the msb command line tool
+of that engine. Everything after `msb` goes to msb unchanged, so every
+msb command works. Use this for tasks that agent-circus has no command
+for. For example, you can increase the size of the root disk of a
+running sandbox:
+
+``` shell
+agent-circus msb modify agents-sensor-tools --root-disk 8G
+```
+
+msb addresses a sandbox by its internal name `agents-<project>`, not by
+the public project name. For a project named `sensor-tools`, the
+internal name is `agents-sensor-tools`. `agent-circus msb list` shows
+all micro-VMs on the host with their internal names, also micro-VMs
+that other tools run:
+
+``` console
+$ agent-circus msb list
+NAME                               IMAGE                                  STATUS     CREATED
+agents-sensor-tools                localhost/agent-circus:13113d3c5e64    running    2026-12-22 20:42:15
+agents-beacon-flash                localhost/agent-circus:ff7e754b4b58    running    2026-12-22 17:46:38
+agents-rtos-playground             localhost/agent-circus:13113d3c5e64    running    2026-12-21 23:12:58
+```
+
+`agent-circus ps` shows the public project names instead. See
+[Lifecycle](#lifecycle) for that table. Use the internal name for every
+msb command.
+
+msb changes the sandbox outside of agent-circus. agent-circus records
+its own state, and it cannot see or undo these changes. Do not stop,
+restart, or remove the sandbox with msb. Use the agent-circus commands
+for that. See [Lifecycle](#lifecycle) for the details.
 
 The lifecycle has three steps:
 

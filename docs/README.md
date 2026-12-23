@@ -133,7 +133,8 @@ below links to the section that explains it.
 - An [execution trace](agents.md#execution-traces) records the resource use of one
   agent session and metadata about its ACP traffic.
 - `agent-circus msb` runs the [resolved msb binary](basics.md#version-information)
-  with your arguments.
+  with your arguments. See [Direct Engine Access](basics.md#direct-engine-access)
+  for the internal sandbox names.
 
 agent-circus also has limits. By default, the sandbox has open network
 access (see [Networking](networking.md#networking)). For the other limits, read
