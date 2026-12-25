@@ -1,0 +1,32 @@
+# OpenCode, which has ACP support built in.
+name = "opencode"
+description = "OpenCode agent CLI"
+image_api = "1"
+
+[install]
+file = "install.sh"
+
+# Default versions. Keep them equal to the dependencies in package.json.
+[versions]
+opencode = "2.6.7"
+
+[commands]
+opencode = "node_modules/.bin/opencode"
+
+# Copied into the guest after each boot or start; guest edits are lost.
+[[config_copies]]
+host = "~/.config/opencode/opencode.json"
+guest = "/root/.config/opencode/opencode.json"
+
+# Read-only skill mounts. OpenCode reads both "skill" and "skills" below
+# its config directory, so both are mounted.
+[[skill_mounts]]
+host = "~/.config/opencode/skills"
+guest = "/root/.config/opencode/skills"
+
+[[skill_mounts]]
+host = "~/.config/opencode/skill"
+guest = "/root/.config/opencode/skill"
+
+[check]
+command = ["opencode", "--version"]

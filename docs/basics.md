@@ -23,25 +23,33 @@ uv run agent-circus version
 ### Version Information
 
 The `version` command prints the version of agent-circus, the path of the msb
-binary, and the msb version. agent-circus expects the msb version that matches
-the installed `microsandbox` package. It logs a warning when a msb binary on
-your `PATH` differs from that version, because command line flags can
-change between releases.
+binary, and the msb version. agent-circus talks to the msb runtime through the
+Python SDK of the `microsandbox` package. The SDK runs an msb binary, and
+agent-circus finds that binary through `MSB_PATH` in the environment, `binary`
+in the `[msb]` section of your configuration, the binary bundled in the
+`microsandbox` package, or `msb` on your `PATH`, in that order. `MSB_PATH` and
+`binary` together must name the same file. When they name different files,
+agent-circus stops with an error that names both paths. agent-circus expects
+the msb version that matches the installed `microsandbox` package. It logs a
+warning when a binary from `MSB_PATH`, the configuration, or `PATH` differs
+from that version, because command line flags can change between releases.
 
 To run the msb binary that agent-circus uses, run `agent-circus msb`
 followed by the msb arguments, for example `agent-circus msb image ls`.
-msb commands use the internal sandbox name `agents-<project>`.
+msb commands use the internal sandbox name `agents-<project>`. See
+[Direct Engine Access](#direct-engine-access) for details.
 `agent-circus version --msb-path` prints only the path of the binary.
 
 ### Installing a Pre-release
 
-Pre-releases (for example `2.1.0rc1`) are on PyPI. `uv`, `pip`, and
-`pipx` do not install them unless you ask for the exact version, so a
-normal upgrade keeps you on the latest stable version:
+Pre-releases are on PyPI too. `uv`, `pip`, and `pipx` do not install
+them unless you ask for the exact version, so a normal upgrade keeps you
+on the latest stable version. Replace the example version `3.1.0rc1` with
+the pre-release that you want:
 
 ``` shell
-uv tool install agent-circus==2.1.0rc1
-uvx agent-circus@2.1.0rc1 version
+uv tool install agent-circus==3.1.0rc1
+uvx agent-circus@3.1.0rc1 version
 ```
 
 ## How It Works
@@ -71,18 +79,61 @@ otherwise the second workspace cannot operate on the first workspace's
 sandbox. All agent harnesses run in the one sandbox of the project. You
 select the harness per command, not per sandbox.
 
+### Direct Engine Access
+
+agent-circus runs each sandbox as a micro-VM (a small virtual machine)
+through Microsandbox. `agent-circus msb` runs the msb command line tool
+of that engine. Everything after `msb` goes to msb unchanged, so every
+msb command works. Use this for tasks that agent-circus has no command
+for. For example, you can increase the size of the root disk of a
+running sandbox:
+
+``` shell
+agent-circus msb modify agents-sensor-tools --root-disk 8G
+```
+
+msb addresses a sandbox by its internal name `agents-<project>`, not by
+the public project name. For a project named `sensor-tools`, the
+internal name is `agents-sensor-tools`. `agent-circus msb list` shows
+all micro-VMs on the host with their internal names, also micro-VMs
+that other tools run:
+
+``` console
+$ agent-circus msb list
+NAME                               IMAGE                                  STATUS     CREATED
+agents-sensor-tools                localhost/agent-circus:13113d3c5e64    running    2026-12-22 20:42:15
+agents-beacon-flash                localhost/agent-circus:ff7e754b4b58    running    2026-12-22 17:46:38
+agents-rtos-playground             localhost/agent-circus:13113d3c5e64    running    2026-12-21 23:12:58
+```
+
+`agent-circus ps` shows the public project names instead. See
+[Lifecycle](#lifecycle) for that table. Use the internal name for every
+msb command.
+
+msb changes the sandbox outside of agent-circus. agent-circus records
+its own state, and it cannot see or undo these changes. Do not stop,
+restart, or remove the sandbox with msb. Use the agent-circus commands
+for that. See [Lifecycle](#lifecycle) for the details.
+
 The lifecycle has three steps:
 
-1. Build the agent image on the host and import it into the msb image cache.
-2. Boot the sandbox from that image with `agent-circus up`.
+1. agent-circus pulls the published base image into its local cache
+   and installs the harness layers (only what is missing).
+2. Boot the sandbox from the composed image with `agent-circus up`.
 3. Start a harness with `agent-circus exec` whenever you need one.
 
-The sandbox boots with `msb run --detach --init auto`. That hands PID 1
-to s6-overlay, the init system in the image. s6 starts and supervises
-the services of the image: the SSH agent bridge, the TLS CA import, and
-the Docker engine. The services start on every boot, including
-`agent-circus start`, and s6 restarts them when they crash. A
-`msb create` boot skips this hand-off. agent-circus never uses it.
+The first `up` takes about a minute: it pulls the base image and
+installs the harnesses. Later boots reuse the cached layers and take
+about 2 seconds.
+
+agent-circus boots the sandbox through the Python SDK of the
+`microsandbox` package, detached, with the `init` option set. That hands
+PID 1 to s6-overlay, the init system in the image. s6 starts and
+supervises the services of the image: the SSH agent bridge, the TLS CA
+import, and the Docker engine. The services start on every boot,
+including `agent-circus start`, and s6 restarts them when they crash. A
+boot without the `init` option skips this hand-off. agent-circus never
+uses it.
 
 After a boot or a start, agent-circus asks the guest for `docker info` until
 the Docker engine answers. If the engine does not answer within the probe
@@ -100,7 +151,7 @@ vendor-specific integrations:
 - [ACP — Agent Client Protocol](https://agentclientprotocol.com/) connects
   editors and IDEs to coding agents through a shared client protocol.
   The image contains an ACP entry point for every harness (`opencode acp`,
-  `pi-acp`, `claude-agent-acp`, `codex-acp`); see
+  `pi-acp`, `claude-agent-acp`, `codex-acp`, `vibe-acp`); see
   [Setting up Editors to Work with ACP](agents.md#setting-up-editors-to-work-with-acp).
 - [MCP — Model Context Protocol](https://modelcontextprotocol.io/) connects
   agents to tools, services, and contextual data sources. The agents
@@ -117,39 +168,38 @@ vendor-specific integrations:
 
 ## Images
 
-The `build` command builds the agent image on the host and imports it into
-the msb image cache:
+The sandbox image is composed, not built. agent-circus pulls the base
+image `ghcr.io/embedded-focus/agent-circus-base` with its own registry
+client (no Podman, no Docker), stores its blobs under
+`$XDG_CACHE_HOME/agent-circus/oci/blobs`, and records the pull in
+`$XDG_STATE_HOME/agent-circus/image-state.json`. The base image holds
+the Linux system, the agent-circus services, and the tools; it holds no
+agent harness. See [images/base](../images/base/README.md) for its
+contents and its versioning.
+
+agent-circus installs each enabled harness with its definition (see
+[Harnesses](harnesses.md)) in a short-lived installer sandbox, caches
+the result as a layer tar under
+`$XDG_CACHE_HOME/agent-circus/layers/`, and composes the base layers
+plus the harness layers into the sandbox image. `msb load` imports the
+composite image as `localhost/agent-circus:<hash12>`. A changed base
+image, a changed definition, or a changed version pin changes the hash,
+so the next `up` composes the new image. Existing sandboxes keep their
+image until you re-create them; `up` warns about the drift.
+
+The `build` command runs the same preparation without a sandbox. Use it
+to warm the caches before a first `up`:
 
 ``` shell
-agent-circus build --platform linux/amd64
+agent-circus build
 ```
 
-The image comes from a Dockerfile that ships with agent-circus. That
-Dockerfile pins the base image, the uv image, and all agent versions by
-hash, so builds are reproducible. `build` writes the image to a temporary
-tar file, imports it with `msb load`, and deletes the tar file. Use
-`--keep-tar <path>` to write the tar file to a path and keep it.
-
-The build skips itself when the image tag is already in the msb image cache.
-A new agent-circus release with a changed Dockerfile has a new tag, so
-`build` builds again. Use `--force` to rebuild anyway. agent-circus builds
-with Podman when it works, else with Docker. Use `--engine podman` or
-`--engine docker` to choose the
-engine yourself. If your account can use Docker only with `sudo`, see
-[Troubleshooting](operations.md#troubleshooting).
-
-If you use your own Dockerfile instead (see `[image] dockerfile`), it
-needs an init system for the sandbox services, or the setting
-`init = "none"` under `[msb.sandbox]`. Without an init, the image must
-not set `ENTRYPOINT ["/init"]`; msb then keeps its own guest agent as
-PID 1. See "Configuration Reference" and "Lifecycle".
-
-The `import` command loads an existing docker-archive tar file into the msb
-image cache:
-
-``` shell
-agent-circus import msb-agents.tar
-```
+`agent-circus image pull` checks the registry for a newer base image by
+the `[image] pull` policy (see
+[Configuration Reference](configuration.md#configuration-reference))
+without composing anything. `agent-circus image prune` removes images
+and layers that no sandbox uses; see
+[Images and Disk Use](operations.md#images-and-disk-use).
 
 ## Lifecycle
 
@@ -174,9 +224,9 @@ as a conflict instead of being adopted. The commands are:
 
 `up` never replaces an existing sandbox. Guest state survives every `up`.
 Your workspace files come from the host and stay on the host, so `rm` and
-`destroy` do not touch them. After a build, agent-circus removes old
-agent-circus images that no sandbox uses. `msb image prune` removes all
-images that no sandbox uses, also images of other tools.
+`destroy` do not touch them. After it composes a new image, agent-circus
+removes old composite images that no sandbox uses. `msb image prune`
+removes all images that no sandbox uses, also images of other tools.
 
 `ps` prints a `docker compose ps`-style table (`PROJECT`, `CREATED`,
 `STATUS`, `PORTS`) with relative creation ages. The `PROJECT` column

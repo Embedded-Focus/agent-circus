@@ -22,12 +22,15 @@ from .config import (
     AgentCircusConfig,
     docker_volume_name_for_sandbox,
     mask_guest_targets,
-    resolve_agent_config_mounts,
-    resolve_agent_skill_mounts,
     shadow_source_file,
     share_exposes_file,
 )
 from .exceptions import ConfigurationError
+from .harness import (
+    SelectedHarnesses,
+    resolve_agent_config_mounts,
+    resolve_agent_skill_mounts,
+)
 from .sandbox import (
     GuestDiskConfig,
     configured_ports,
@@ -263,18 +266,23 @@ def host_cas_drift(config: AgentCircusConfig, answer: str) -> bool:
     return (answer == "present") != config.network.trust_host_cas
 
 
-def missing_agent_config_mounts(binds: list[tuple[str, str]]) -> list[str]:
+def missing_agent_config_mounts(
+    binds: list[tuple[str, str]], harnesses: SelectedHarnesses
+) -> list[str]:
     """Return the guest paths of agent config mounts missing in a sandbox.
 
     :param binds: Bind mounts parsed from ``msb inspect``.
-    :returns: Missing guest paths, in declaration order.
+    :param harnesses: The selected harnesses.
+    :returns: Missing guest paths, in harness name order.
     """
-    expected = resolve_agent_config_mounts(warn_missing=False)
+    expected = resolve_agent_config_mounts(harnesses, warn_missing=False)
     return [guest for host, guest in expected if (host, guest) not in binds]
 
 
 def missing_agent_skill_mounts(
-    config: AgentCircusConfig, binds: list[tuple[str, str]]
+    config: AgentCircusConfig,
+    binds: list[tuple[str, str]],
+    harnesses: SelectedHarnesses,
 ) -> list[str]:
     """Return the guest paths of skill mounts missing in a sandbox.
 
@@ -284,9 +292,10 @@ def missing_agent_skill_mounts(
 
     :param config: Resolved agent-circus configuration.
     :param binds: Bind mounts parsed from ``msb inspect``.
-    :returns: Missing guest paths, in declaration order.
+    :param harnesses: The selected harnesses.
+    :returns: Missing guest paths, in harness name order.
     """
-    expected = resolve_agent_skill_mounts() + resolve_system_skill_mounts(
+    expected = resolve_agent_skill_mounts(harnesses) + resolve_system_skill_mounts(
         config, create=False
     )
     mounted = {(host, guest.split(":", 1)[0]) for host, guest in binds}

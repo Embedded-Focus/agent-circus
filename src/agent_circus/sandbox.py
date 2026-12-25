@@ -474,6 +474,34 @@ def parse_inspect_ports(output: str) -> frozenset[tuple[str, int, int, str]]:
     return frozenset(parse_inspect_ports_ordered(output))
 
 
+def inspect_resources_cpus(output: str) -> int | None:
+    """Return the allocated CPU count from the saved config.
+
+    The bulk metrics report carries no CPU count (spike gap G11), so
+    the dashboard merges it from the saved config's
+    ``spec.resources.cpus``.
+
+    :param output: Raw stdout of ``msb inspect --format json``, or the
+        SDK gateway's saved-config document.
+    :returns: ``spec.resources.cpus`` as a positive integer, or ``None``
+        when the config omits it or the shape is unexpected. An
+        unparseable document also yields ``None``: the count is
+        optional enrichment, and the dedicated readers report the bad
+        output.
+    """
+    try:
+        config = _load_inspect_config(output)
+        resources = config.get("resources")
+    except ConfigurationError:
+        return None
+    if not isinstance(resources, dict):
+        return None
+    cpus = resources.get("cpus")
+    if isinstance(cpus, bool) or not isinstance(cpus, int) or cpus <= 0:
+        return None
+    return cpus
+
+
 def configured_ports(
     port_forwards: tuple[PortForward, ...] | list[PortForward],
 ) -> frozenset[tuple[str, int, int, str]]:
@@ -841,7 +869,8 @@ class SandboxInfo:
     :ivar ports: Published port mappings as ``(host, host_port,
         guest_port, protocol)`` tuples in msb's order; only populated
         by commands that inspect the sandbox (e.g. ``ps``).
-    :ivar raw: The original JSON entry.
+    :ivar raw: The original JSON entry; the SDK gateway preserves only
+        the fields it fills itself (currently ``image``).
     """
 
     name: str

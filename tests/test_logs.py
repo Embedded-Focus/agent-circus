@@ -4,17 +4,16 @@ import json
 import os
 import signal
 import subprocess
-import sys
 import time
 from pathlib import Path
 from types import SimpleNamespace
 from typing import ClassVar
 
 import pytest
+from conftest import CallsGateway
 from typer.testing import CliRunner
 
 import agent_circus.cli as cli_module
-import agent_circus.logs as logs_module
 from agent_circus.cli import app
 from agent_circus.config import sandbox_name_for_workspace
 from agent_circus.logs import (
@@ -118,6 +117,9 @@ def fake_msb(tmp_path, monkeypatch):
     monkeypatch.setattr(cli_module, "resolve_msb_binary", lambda b: Path("/fake"))
     monkeypatch.setattr(cli_module, "check_version", lambda binary: "0.7.12")
     monkeypatch.setattr(cli_module, "MsbInvoker", FakeInvoker)
+    fake_gateway = CallsGateway(FakeInvoker(Path("/fake")).run, FakeInvoker.behavior)
+    monkeypatch.setattr(cli_module, "create_gateway", lambda b: fake_gateway)
+    FakeInvoker.behavior["gateway"] = fake_gateway
     return FakeInvoker.behavior
 
 
@@ -327,29 +329,6 @@ def test_parse_log_files_output_empty_text():
     assert parse_log_files_output("") == []
 
 
-def test_stream_logs_transforms_lines_and_returns_exit_code(capsys):
-    returncode = cli_module._stream_logs(
-        ["echo", "[daemon.web] 2026-11-15 10:43:39.777605362  hi"],
-        normalize_log_line,
-    )
-    assert returncode == 0
-    assert capsys.readouterr().out == (
-        "2026-11-15T10:43:39.777605362+00:00 [daemon.web] hi\n"
-    )
-
-
-def test_stream_logs_propagates_nonzero_exit_code(capsys):
-    assert cli_module._stream_logs(["sh", "-c", "echo out; exit 3"], str) == 3
-    assert capsys.readouterr().out == "out\n"
-
-
-def test_stream_logs_reports_missing_binary_as_command_error():
-    with pytest.raises(cli_module.MsbCommandError):
-        cli_module._stream_logs(
-            ["/definitely/not/a/binary"], logs_module.normalize_log_line
-        )
-
-
 def test_logs_list_prints_kernel_first_without_a_sandbox(tmp_path, fake_msb):
     result = runner.invoke(app, ["logs", "--list", "--workspace", str(tmp_path)])
     assert result.exit_code == 0
@@ -433,7 +412,11 @@ def test_logs_follow_streams_labeled_pipelines_for_files_and_kernel(tmp_path, fa
         call for call in FakeInvoker.behavior["calls"] if '[ -r "$f" ]' in call[0][-1]
     ]
     assert len(discovery) == 1
-    _follow_args, follow_kwargs = FakeInvoker.behavior["calls"][-1]
+    # The follow exec went through the gateway (live output, no capture).
+    follow_calls = [
+        c for c in fake_msb["gateway"].exec_calls if "tail -F" in " ".join(c)
+    ]
+    assert len(follow_calls) == 1
     assert FakeInvoker.behavior["follow_args"] == [
         "[dockerd]|/tmp/dockerd.log",
         "[daemon.web]|/var/log/circus-daemons/web/current",
@@ -443,7 +426,6 @@ def test_logs_follow_streams_labeled_pipelines_for_files_and_kernel(tmp_path, fa
     # The kernel is part of the default selection and follows via the
     # two-stage snapshot plus dmesg --follow-new.
     assert "dmesg --follow-new" in script
-    assert follow_kwargs["capture_output"] is False
 
 
 def test_logs_follow_with_timestamps_pumps_through_the_transform(
@@ -452,15 +434,22 @@ def test_logs_follow_with_timestamps_pumps_through_the_transform(
     fake_msb["files_stdout"] = "/tmp/dockerd.log\n"
     recorded: dict = {}
 
-    def fake_stream(argv, transform):
-        recorded["argv"] = argv
-        recorded["transform"] = transform
-        return 0
+    class TransformGateway(CallsGateway):
+        async def exec_pass_through(self, name, command, **kwargs) -> int:
+            recorded["argv"] = list(command)
+            recorded["stream"] = kwargs.get("stdout")
+            return 0
 
-    monkeypatch.setattr(cli_module, "_stream_logs", fake_stream)
+    monkeypatch.setattr(
+        cli_module,
+        "create_gateway",
+        lambda b: TransformGateway(
+            FakeInvoker(Path("/fake")).run, FakeInvoker.behavior
+        ),
+    )
     result = runner.invoke(app, ["logs", "-f", "-t", "--workspace", str(tmp_path)])
     assert result.exit_code == 0
-    assert recorded["transform"] is logs_module.normalize_log_line
+    assert recorded["stream"] is not None
     argv_text = " ".join(recorded["argv"])
     assert "[dockerd]|/tmp/dockerd.log" in argv_text
     assert "dmesg --follow-new" in argv_text
@@ -671,15 +660,6 @@ def test_follow_script_trap_stops_the_kernel_follower(tmp_path, monkeypatch):
     _wait_until_gone(str(fake))
 
 
-def test_stream_logs_fast_children_repeatedly_return_real_status(capsys):
-    """The EOF path must never terminate an exited child (no -15)."""
-    for _ in range(20):
-        assert cli_module._stream_logs(["echo", "hi"], str) == 0
-    for _ in range(20):
-        assert cli_module._stream_logs(["sh", "-c", "echo out; exit 3"], str) == 3
-    assert capsys.readouterr().out.count("hi") == 20
-
-
 class _InterruptingTransform:
     """Transform that raises KeyboardInterrupt after the first line."""
 
@@ -707,33 +687,6 @@ class _BrokenPipeStdout:
 
     def flush(self) -> None:
         pass
-
-
-def test_stream_logs_interrupt_stops_and_reaps_the_child(tmp_path, monkeypatch):
-    """KeyboardInterrupt terminates the follower and re-raises."""
-    marker = "stream-logs-interrupt-marker"
-    proc_argv = [
-        "sh",
-        "-c",
-        f"echo first; echo second; exec sleep 300 {marker}",
-    ]
-    transform = _InterruptingTransform()
-    with pytest.raises(KeyboardInterrupt):
-        cli_module._stream_logs(proc_argv, transform)
-    assert transform.seen >= 2
-    _wait_until_gone(marker)
-
-
-def test_stream_logs_broken_pipe_stops_and_reaps_the_child(tmp_path, monkeypatch):
-    """A closed viewer pipe stops the child and returns zero."""
-    marker = "stream-logs-broken-pipe-marker"
-    fake_stdout = _BrokenPipeStdout()
-    monkeypatch.setattr(sys, "stdout", fake_stdout)
-    returncode = cli_module._stream_logs(
-        ["sh", "-c", f"echo first; echo second; exec sleep 300 {marker}"], str
-    )
-    assert returncode == 0
-    _wait_until_gone(marker)
 
 
 def test_follow_script_labels_each_file_with_its_own_label(tmp_path):

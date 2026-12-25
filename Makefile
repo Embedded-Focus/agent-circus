@@ -29,10 +29,10 @@ audit: ## Audit locked Python dependencies
 pre-commit: ## Run pre-commit hooks on all tracked files
 	uv run pre-commit run --all-files
 
-update-templates-dryrun: ## Print current vs. latest pinned versions in the msb-agents template
+update-templates-dryrun: ## Print current vs. latest base image and built-in harness versions
 	uv run python scripts/update_templates.py
 
-update-templates: ## Write latest pinned versions into the msb-agents template
+update-templates: ## Write latest base image and built-in harness versions
 	uv run python scripts/update_templates.py --apply
 
 sops-edit: ## Edit a SOPS-encrypted file

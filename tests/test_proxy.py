@@ -13,6 +13,7 @@ if TYPE_CHECKING:
     from agent_circus.dashboard_http import DashboardApp
 
 import pytest
+from conftest import CallsGateway
 from typer.testing import CliRunner
 
 import agent_circus.cli as cli_module
@@ -146,7 +147,7 @@ def test_resolver_caches_within_ttl(monkeypatch):
         )
     }
     invoker = FakeInvoker(Path("/fake"))
-    resolver = RouterResolver(invoker)
+    resolver = RouterResolver(invoker, CallsGateway(invoker.run))
     clock = {"now": 0.0}
     monkeypatch.setattr(
         proxy_module, "time", SimpleNamespace(monotonic=lambda: clock["now"])
@@ -169,7 +170,9 @@ def test_resolver_caches_within_ttl(monkeypatch):
 
 def test_resolver_unknown_sandbox():
     FakeInvoker.behavior = {"inspect_rc": 1}
-    resolver = RouterResolver(FakeInvoker(Path("/fake")))
+    resolver = RouterResolver(
+        FakeInvoker(Path("/fake")), CallsGateway(FakeInvoker(Path("/fake")).run)
+    )
     assert asyncio.run(resolver.resolve("agents-nope")) == RouterLookup("unknown")
 
 
@@ -192,7 +195,9 @@ def test_resolver_no_router_forward():
             }
         )
     }
-    resolver = RouterResolver(FakeInvoker(Path("/fake")))
+    resolver = RouterResolver(
+        FakeInvoker(Path("/fake")), CallsGateway(FakeInvoker(Path("/fake")).run)
+    )
     assert asyncio.run(resolver.resolve("agents-foo")) == RouterLookup("no-router")
 
 
@@ -366,7 +371,10 @@ def test_serve_starts_and_closes_the_dashboard_on_shutdown():
         task = asyncio.create_task(
             pm.serve(
                 0,
-                RouterResolver(_FakeInvoker(Path("/fake"))),
+                RouterResolver(
+                    _FakeInvoker(Path("/fake")),
+                    CallsGateway(_FakeInvoker(Path("/fake")).run),
+                ),
                 dashboard=cast("DashboardApp", Dashboard()),
             )
         )
@@ -412,7 +420,10 @@ def test_serve_bind_failure_never_starts_the_dashboard():
             task = asyncio.create_task(
                 pm.serve(
                     port,
-                    RouterResolver(_FakeInvoker(Path("/fake"))),
+                    RouterResolver(
+                        _FakeInvoker(Path("/fake")),
+                        CallsGateway(_FakeInvoker(Path("/fake")).run),
+                    ),
                     dashboard=cast("DashboardApp", Dashboard()),
                 )
             )

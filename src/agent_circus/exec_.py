@@ -4,10 +4,8 @@ from __future__ import annotations
 
 import json
 import logging
-import subprocess
-import sys
-import threading
-from collections.abc import Callable, Mapping, Sequence
+import os
+from collections.abc import Mapping, Sequence
 
 from .config import (
     SSH_AGENT_GUEST_SOCKET,
@@ -22,7 +20,10 @@ S6_PID1_COMM = "s6-svscan"
 ACP_FLAGS: tuple[str, ...] = ("--stream", "--quiet")
 INTERACTIVE_FLAGS: tuple[str, ...] = ("--tty",)
 
-_COPY_CHUNK = 65536
+#: Chunk size for byte-faithful stream copies (ACP pump, gateway stdin
+#: pump). Shared so both pumps forward a partially filled pipe at the
+#: same granularity.
+COPY_CHUNK = 65536
 
 logger = logging.getLogger(__name__)
 
@@ -82,9 +83,21 @@ def build_write_hosts_args(name: str, block: str) -> list[str]:
         :func:`agent_circus.hosts.render_host_block`.
     :returns: Argv list for :class:`agent_circus.msb.MsbInvoker`.
     """
-    return build_exec_args(
-        name, ["sh", "-c", _hosts_script(GUEST_HOSTS_FILE), "sh", block], tty=None
-    )
+    return build_exec_args(name, write_hosts_command(block), tty=None)
+
+
+def write_hosts_command(block: str) -> list[str]:
+    """Return the guest command replacing the managed hosts block.
+
+    The command part of :func:`build_write_hosts_args`, for callers
+    that hand commands to the SDK gateway instead of argv to the
+    invoker.
+
+    :param block: Rendered host lines.
+    :returns: Command list for
+        :meth:`agent_circus.msb_sdk.MsbGateway.exec`.
+    """
+    return ["sh", "-c", _hosts_script(GUEST_HOSTS_FILE), "sh", block]
 
 
 def build_write_trust_args(name: str, dirs: Sequence[str]) -> list[str]:
@@ -103,6 +116,22 @@ def build_write_trust_args(name: str, dirs: Sequence[str]) -> list[str]:
     """
     if not dirs:
         raise ValueError("at least one directory is required")
+    return build_exec_args(name, write_trust_command(dirs), tty=None)
+
+
+def write_trust_command(dirs: Sequence[str]) -> list[str]:
+    """Return the guest command writing the pi trust file.
+
+    The command part of :func:`build_write_trust_args`, for gateway
+    callers.
+
+    :param dirs: Guest directories to trust (non-empty).
+    :returns: Command list for
+        :meth:`agent_circus.msb_sdk.MsbGateway.exec`.
+    :raises ValueError: If *dirs* is empty.
+    """
+    if not dirs:
+        raise ValueError("at least one directory is required")
     payload = json.dumps(dict.fromkeys(dirs, True))
     script = (
         'mkdir -p "$HOME/.pi/agent" && '
@@ -111,7 +140,7 @@ def build_write_trust_args(name: str, dirs: Sequence[str]) -> list[str]:
         f"{payload}\n"
         f"{_TRUST_HEREDOC_DELIMITER}"
     )
-    return build_exec_args(name, ["sh", "-c", script], tty=None)
+    return ["sh", "-c", script]
 
 
 #: Node.js script merging Claude Code folder trust into the guest state file.
@@ -156,10 +185,26 @@ def build_write_claude_trust_args(name: str, dirs: Sequence[str]) -> list[str]:
     """
     if not dirs:
         raise ValueError("at least one directory is required")
+    return build_exec_args(name, write_claude_trust_command(dirs), tty=None)
+
+
+def write_claude_trust_command(dirs: Sequence[str]) -> list[str]:
+    """Return the guest command pre-trusting dirs for Claude Code.
+
+    The command part of :func:`build_write_claude_trust_args`, for
+    gateway callers.
+
+    :param dirs: Guest directories to trust (non-empty).
+    :returns: Command list for
+        :meth:`agent_circus.msb_sdk.MsbGateway.exec`.
+    :raises ValueError: If *dirs* is empty.
+    """
+    if not dirs:
+        raise ValueError("at least one directory is required")
     script = _CLAUDE_TRUST_SCRIPT.replace(
         "__DIRS__", json.dumps(list(dict.fromkeys(dirs)))
     )
-    return build_exec_args(name, ["node", "-e", script], tty=None)
+    return ["node", "-e", script]
 
 
 def build_repair_codex_daemon_args(name: str) -> list[str]:
@@ -181,6 +226,18 @@ def build_repair_codex_daemon_args(name: str) -> list[str]:
     :param name: Sandbox name.
     :returns: Argv list for :class:`agent_circus.msb.MsbInvoker`.
     """
+    return build_exec_args(name, repair_codex_daemon_command(), tty=None)
+
+
+def repair_codex_daemon_command() -> list[str]:
+    """Return the guest command repairing the codex daemon install.
+
+    The command part of :func:`build_repair_codex_daemon_args`, for
+    gateway callers.
+
+    :returns: Command list for
+        :meth:`agent_circus.msb_sdk.MsbGateway.exec`.
+    """
     script = (
         'd="$HOME/.codex/packages/app-server-daemon"\n'
         'if [ -L "$d/current" ]; then\n'
@@ -192,7 +249,7 @@ def build_repair_codex_daemon_args(name: str) -> list[str]:
         's="$HOME/.codex/app-server-control/app-server-control.sock"\n'
         'if [ -L "$s" ] && [ ! -e "$s" ]; then rm -f "$s"; fi'
     )
-    return build_exec_args(name, ["sh", "-c", script], tty=None)
+    return ["sh", "-c", script]
 
 
 def build_prepare_ssh_dir_args(name: str) -> list[str]:
@@ -201,8 +258,20 @@ def build_prepare_ssh_dir_args(name: str) -> list[str]:
     :param name: Sandbox name.
     :returns: Argv list for :class:`agent_circus.msb.MsbInvoker`.
     """
+    return build_exec_args(name, prepare_ssh_dir_command(), tty=None)
+
+
+def prepare_ssh_dir_command() -> list[str]:
+    """Return the guest command creating the SSH directory.
+
+    The command part of :func:`build_prepare_ssh_dir_args`, for gateway
+    callers.
+
+    :returns: Command list for
+        :meth:`agent_circus.msb_sdk.MsbGateway.exec`.
+    """
     script = f"mkdir -p {SSH_GUEST_DIR} && chmod 700 {SSH_GUEST_DIR}"
-    return build_exec_args(name, ["sh", "-c", script], tty=None)
+    return ["sh", "-c", script]
 
 
 def build_remove_guest_symlink_args(name: str, guest_path: str) -> list[str]:
@@ -217,8 +286,26 @@ def build_remove_guest_symlink_args(name: str, guest_path: str) -> list[str]:
     :param guest_path: Absolute guest path of the copy destination.
     :returns: Argv list for :class:`agent_circus.msb.MsbInvoker`.
     """
-    script = 'if [ -L "$1" ]; then rm -f "$1"; fi'
-    return build_exec_args(name, ["sh", "-c", script, "sh", guest_path], tty=None)
+    return build_exec_args(name, remove_guest_symlink_command(guest_path), tty=None)
+
+
+#: Guest script removing a path only when it is a symlink (see
+#: :func:`build_remove_guest_symlink_args` for the full contract).
+_REMOVE_GUEST_SYMLINK_SCRIPT = 'if [ -L "$1" ]; then rm -f "$1"; fi'
+
+
+def remove_guest_symlink_command(guest_path: str) -> list[str]:
+    """Return the guest command removing a symlink at *guest_path*.
+
+    The command part of :func:`build_remove_guest_symlink_args`, for
+    callers that hand commands to the SDK gateway instead of argv to
+    the invoker.
+
+    :param guest_path: Absolute guest path of the copy destination.
+    :returns: Command list for
+        :meth:`agent_circus.msb_sdk.MsbGateway.exec`.
+    """
+    return ["sh", "-c", _REMOVE_GUEST_SYMLINK_SCRIPT, "sh", guest_path]
 
 
 def build_host_cas_probe_args(name: str) -> list[str]:
@@ -231,8 +318,20 @@ def build_host_cas_probe_args(name: str) -> list[str]:
     :param name: Sandbox name.
     :returns: Argv list for :class:`agent_circus.msb.MsbInvoker`.
     """
+    return build_exec_args(name, host_cas_probe_command(), tty=None)
+
+
+def host_cas_probe_command() -> list[str]:
+    """Return the guest command reporting the host CA bundle presence.
+
+    The command part of :func:`build_host_cas_probe_args`, for gateway
+    callers.
+
+    :returns: Command list for
+        :meth:`agent_circus.msb_sdk.MsbGateway.exec`.
+    """
     script = f"if [ -s {HOST_CAS_GUEST_PATH} ]; then echo present; else echo absent; fi"
-    return build_exec_args(name, ["sh", "-c", script], tty=None)
+    return ["sh", "-c", script]
 
 
 def build_ssh_agent_probe_args(name: str) -> list[str]:
@@ -245,11 +344,25 @@ def build_ssh_agent_probe_args(name: str) -> list[str]:
     :returns: Argv list for :class:`agent_circus.msb.MsbInvoker`.
     """
     return build_exec_args(
-        name,
-        ["ssh-add", "-l"],
-        env={"SSH_AUTH_SOCK": SSH_AGENT_GUEST_SOCKET},
-        tty=None,
+        name, ssh_agent_probe_command(), env=SSH_AGENT_PROBE_ENV, tty=None
     )
+
+
+#: Environment of the SSH agent probe (see
+#: :func:`build_ssh_agent_probe_args`).
+SSH_AGENT_PROBE_ENV: dict[str, str] = {"SSH_AUTH_SOCK": SSH_AGENT_GUEST_SOCKET}
+
+
+def ssh_agent_probe_command() -> list[str]:
+    """Return the guest command listing the forwarded agent's keys.
+
+    The command part of :func:`build_ssh_agent_probe_args`, for gateway
+    callers.
+
+    :returns: Command list for
+        :meth:`agent_circus.msb_sdk.MsbGateway.exec`.
+    """
+    return ["ssh-add", "-l"]
 
 
 def _gitconfig_script() -> str:
@@ -290,19 +403,28 @@ def build_write_gitconfig_args(name: str, content: str) -> list[str]:
         :func:`agent_circus.gitconfig.render_managed_gitconfig`.
     :returns: Argv list for :class:`agent_circus.msb.MsbInvoker`.
     """
-    return build_exec_args(
-        name,
-        [
-            "sh",
-            "-c",
-            _gitconfig_script(),
-            "sh",
-            content,
-            GIT_GUEST_MANAGED_CONFIG,
-            GIT_GUEST_GLOBAL_CONFIG,
-        ],
-        tty=None,
-    )
+    return build_exec_args(name, write_gitconfig_command(content), tty=None)
+
+
+def write_gitconfig_command(content: str) -> list[str]:
+    """Return the guest command writing the managed git config.
+
+    The command part of :func:`build_write_gitconfig_args`, for gateway
+    callers.
+
+    :param content: Managed file text.
+    :returns: Command list for
+        :meth:`agent_circus.msb_sdk.MsbGateway.exec`.
+    """
+    return [
+        "sh",
+        "-c",
+        _gitconfig_script(),
+        "sh",
+        content,
+        GIT_GUEST_MANAGED_CONFIG,
+        GIT_GUEST_GLOBAL_CONFIG,
+    ]
 
 
 def build_pid1_probe_args(name: str) -> list[str]:
@@ -348,6 +470,42 @@ def build_env_exports(shell_env: Mapping[str, str]) -> str:
             raise ValueError(f"invalid environment variable name: {key!r}")
         lines.append(f"export {key}={quote_shell_word(shell_env[key])}\n")
     return "".join(lines)
+
+
+def exec_command_with_env(
+    command: list[str],
+    *,
+    env: Mapping[str, str] | None = None,
+    shell_env: Mapping[str, str] | None = None,
+) -> tuple[list[str], dict[str, str]]:
+    """Return the guest command and env overrides for one exec call.
+
+    Mirrors the command wrapping of :func:`build_exec_args`: guest shell
+    words (``$`` references) are exported by a ``sh -c`` wrapper around
+    the command, and the wrapper's keys are removed from the literal
+    env overrides (the wrapper's exports win). Use the returned pair for
+    a gateway exec call; :func:`build_exec_args` produces the same argv
+    from them for the binary invoker.
+
+    :param command: Command and arguments.
+    :param env: Literal per-execution env overrides.
+    :param shell_env: Per-execution overrides that are guest shell words.
+    :returns: The (possibly wrapped) command list and the filtered
+        literal env overrides.
+    :raises ValueError: If a shell env key is not a valid POSIX variable
+        name.
+    """
+    env_map = dict(env or {})
+    if shell_env:
+        env_map = {k: v for k, v in env_map.items() if k not in shell_env}
+        command = [
+            "sh",
+            "-c",
+            build_env_exports(shell_env) + 'exec "$@"',
+            "sh",
+            *command,
+        ]
+    return command, env_map
 
 
 def build_exec_args(
@@ -423,183 +581,33 @@ def build_exec_args(
     return args
 
 
-def _copy_bytes(
-    src,
-    dst,
-    *,
-    observer: Callable[[str, bytes], None] | None = None,
-    direction: str = "",
-) -> bool:
-    """Copy *src* to *dst* in chunks until EOF.
+def read_input_chunk(src, size: int) -> bytes:
+    """Read one chunk from *src* for a pump that may run in a thread.
 
-    Reads use ``read1`` when available (buffered and raw streams) so a
-    partially filled pipe is forwarded immediately. A blocking
-    ``BufferedReader.read(n)`` would wait for the full chunk or EOF — an
-    ACP peer that writes one small request and then waits for the reply
-    would deadlock the stream. Sources without ``read1`` (e.g.
-    :class:`io.BytesIO` in tests) fall back to ``read``.
+    The read goes through :func:`os.read` on the file descriptor when
+    *src* has a usable one. :func:`os.read` does not touch the
+    :class:`io.BufferedReader` lock, while ``read1`` on
+    ``sys.stdin.buffer`` holds it for the whole blocking read. A daemon
+    pump thread parked in that read at interpreter shutdown aborts the
+    process with ``Fatal Python error: _enter_buffered_busy`` (host
+    repro: the guest exits while the host stdin pipe is still open, the
+    command died with signal 6 instead of its exit code). Streams
+    without a ``fileno`` (the :class:`io.BytesIO` test fakes) fall back
+    to ``read1``, then ``read``.
 
-    :param src: Source binary file-like object (blocking reads).
-    :param dst: Destination binary file-like object.
-    :param observer: Optional callback that receives each copied chunk.
-    :param direction: Direction label passed to *observer*.
-    :returns: ``True`` on clean EOF, ``False`` on an I/O error (e.g. a
-        broken pipe because the peer went away).
+    :param src: Source binary stream.
+    :param size: Maximum bytes to read; the read may return fewer.
+    :returns: The bytes read; ``b""`` at EOF.
+    :raises OSError: If the read fails (a broken pipe, for example).
     """
     try:
+        fd = src.fileno()
+    except (AttributeError, OSError, ValueError):
         read = getattr(src, "read1", None) or src.read
-        while True:
-            chunk = read(_COPY_CHUNK)
-            if not chunk:
-                return True
-            if observer is not None:
-                try:
-                    observer(direction, chunk)
-                except (OSError, ValueError) as error:
-                    logger.warning("ACP trace observer failed: %s", error)
-            dst.write(chunk)
-            dst.flush()
-    except (OSError, ValueError):
-        return False
-
-
-def _terminate(proc: subprocess.Popen) -> None:
-    """Terminate *proc* if it is still running (best effort)."""
-    if proc.poll() is None:
-        try:
-            proc.terminate()
-        except OSError:
-            pass
-
-
-def run_acp_stream(
-    argv: list[str],
-    *,
-    stdin=None,
-    stdout=None,
-    stderr=None,
-    grace_seconds: float = 5.0,
-    observer: Callable[[str, bytes], None] | None = None,
-    on_started: Callable[[subprocess.Popen], None] | None = None,
-) -> int:
-    """Run *argv* as a bidirectional, byte-faithful ACP stream.
-
-    Host stdin is forwarded verbatim to the child process, child stdout to
-    host stdout, and child stderr to host stderr — the latter concurrently
-    on a separate thread so heavy stderr output cannot deadlock the ACP
-    channel. Bytes are never buffered, transformed, or re-framed.
-
-    The child is terminated (without affecting the reported exit code,
-    which becomes 0) when the host side disappears, and shortly after
-    host stdin reaches EOF if the child does not exit on its own — so an
-    IDE disconnect never leaves an unintended agent process behind.
-    Genuine child exit codes propagate unchanged.
-
-    :param argv: Full argv (including the msb binary) to execute.
-    :param stdin: Host stdin (binary); defaults to ``sys.stdin.buffer``.
-    :param stdout: Host stdout (binary); defaults to ``sys.stdout.buffer``.
-    :param stderr: Host stderr (binary); defaults to ``sys.stderr.buffer``.
-    :param grace_seconds: Grace period after stdin EOF or before forced
-        kill on termination.
-    :param observer: Optional callback for exact stream chunks.
-    :param on_started: Optional callback after the child starts.
-    :returns: Child exit code; 0 when the host side disconnected.
-    """
-    if stdin is None:
-        stdin = sys.stdin.buffer
-    if stdout is None:
-        stdout = sys.stdout.buffer
-    if stderr is None:
-        stderr = sys.stderr.buffer
-
-    proc = subprocess.Popen(
-        argv,
-        stdin=subprocess.PIPE,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        bufsize=0,
-    )
-    if on_started is not None:
-        on_started(proc)
-    child_stdin = proc.stdin
-    child_stdout = proc.stdout
-    child_stderr = proc.stderr
-    assert child_stdin is not None and child_stdout is not None  # PIPEs
-    assert child_stderr is not None
-    stdin_done = threading.Event()
-    host_gone = threading.Event()
-    killed = threading.Event()
-
-    def pump_input() -> None:
-        try:
-            if not _copy_bytes(
-                stdin,
-                child_stdin,
-                observer=observer,
-                direction="client-to-agent",
-            ):
-                host_gone.set()
-        finally:
-            try:
-                child_stdin.close()
-            except OSError:
-                pass
-            stdin_done.set()
-
-    def pump_errors() -> None:
-        if not _copy_bytes(
-            child_stderr,
-            stderr,
-            observer=observer,
-            direction="agent-stderr",
-        ):
-            host_gone.set()
-
-    def watchdog() -> None:
-        """After stdin EOF, kill a child that refuses to exit on its own."""
-        stdin_done.wait()
-        try:
-            proc.wait(timeout=grace_seconds)
-        except subprocess.TimeoutExpired:
-            _terminate(proc)
-            killed.set()
-
-    input_thread = threading.Thread(target=pump_input, daemon=True)
-    error_thread = threading.Thread(target=pump_errors, daemon=True)
-    watchdog_thread = threading.Thread(target=watchdog, daemon=True)
-    input_thread.start()
-    error_thread.start()
-    watchdog_thread.start()
-
-    if not _copy_bytes(
-        child_stdout,
-        stdout,
-        observer=observer,
-        direction="agent-to-client",
-    ):
-        host_gone.set()
-
-    if host_gone.is_set() and proc.poll() is None:
-        _terminate(proc)
-        killed.set()
-
-    try:
-        returncode = proc.wait(timeout=grace_seconds)
-    except subprocess.TimeoutExpired:
-        proc.kill()
-        killed.set()
-        try:
-            proc.wait(timeout=grace_seconds)
-        except subprocess.TimeoutExpired:
-            pass
-        returncode = proc.returncode
-
-    for thread in (input_thread, error_thread, watchdog_thread):
-        thread.join(timeout=1)
-
-    if host_gone.is_set() or killed.is_set():
-        return 0
-    return returncode if returncode is not None else 0
+        return read(size)
+    # One syscall, short reads allowed: a pump that needs a partially
+    # filled pipe forwarded immediately keeps that property.
+    return os.read(fd, size)
 
 
 #: Guest script installing an executable file atomically: ``$1`` content,
@@ -621,8 +629,18 @@ def build_install_executable_args(name: str, content: str, path: str) -> list[st
     :param path: Absolute guest destination path.
     :returns: Argv list for :class:`agent_circus.msb.MsbInvoker`.
     """
-    return build_exec_args(
-        name,
-        ["sh", "-c", _INSTALL_EXECUTABLE_SCRIPT, "sh", content, path],
-        tty=None,
-    )
+    return build_exec_args(name, install_executable_command(content, path), tty=None)
+
+
+def install_executable_command(content: str, path: str) -> list[str]:
+    """Return the guest command writing an executable file atomically.
+
+    The command part of :func:`build_install_executable_args`, for
+    gateway callers.
+
+    :param content: File content.
+    :param path: Absolute guest destination path.
+    :returns: Command list for
+        :meth:`agent_circus.msb_sdk.MsbGateway.exec`.
+    """
+    return ["sh", "-c", _INSTALL_EXECUTABLE_SCRIPT, "sh", content, path]

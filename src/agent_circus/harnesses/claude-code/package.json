@@ -1,0 +1,8 @@
+{
+  "name": "agent-circus-harness-claude-code",
+  "private": true,
+  "dependencies": {
+    "@agentclientprotocol/claude-agent-acp": "0.119.2",
+    "@anthropic-ai/claude-code": "2.1.358"
+  }
+}

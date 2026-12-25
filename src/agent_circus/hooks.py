@@ -1,15 +1,17 @@
-"""Shell script generation and output parsing for project hooks.
+"""Shell script generation and output parsing for project and harness hooks.
 
-agent-circus runs the two project hooks ``provision`` and ``startup``
-inside the microsandbox VM ("guest") via ``msb exec <sandbox> -- sh -c
-<script> ...``.  State lives in :data:`HOOK_STATE_DIR`: a ``<hook>.state``
-file holds ``key=``, ``exit=`` and ``finished=`` lines.  ``provision`` is
-due when its key differs from the SHA-256 of the user script (a failed
-run keeps its old key so it stays due); ``startup`` is due when its key
-differs from the guest boot id (it stores the boot id even on failure).
-Script content and parameters travel in environment variables because
-``msb exec`` has no stdin here.  Hook logs accumulate under
-:data:`HOOK_LOG_DIR` as ``<hook>.log``.
+agent-circus runs three kinds of hooks inside the microsandbox VM
+("guest") via ``msb exec <sandbox> -- sh -c <script> ...``: the two
+project hooks ``provision`` and ``startup`` from ``[hooks]``, and the
+startup hook of each selected harness under the name
+``harness-<name>``. State lives in :data:`HOOK_STATE_DIR`: a
+``<hook>.state`` file holds ``key=``, ``exit=`` and ``finished=`` lines.
+``provision`` is due when its key differs from the SHA-256 of the user
+script (a failed run keeps its old key so it stays due); every other
+hook is due when its key differs from the guest boot id (it stores the
+boot id even on failure). Script content and parameters travel in
+environment variables because ``msb exec`` has no stdin here. Hook logs
+accumulate under :data:`HOOK_LOG_DIR` as ``<hook>.log``.
 """
 
 from __future__ import annotations
@@ -18,6 +20,8 @@ import base64
 import hashlib
 import shlex
 from dataclasses import dataclass
+
+from agent_circus.config import HARNESS_NAME_PATTERN
 
 #: Guest directory with hook state, scripts and locks.
 HOOK_STATE_DIR = "/var/lib/agent-circus/hooks"
@@ -40,6 +44,8 @@ ENV_STARTUP = "CIRCUS_HOOK_STARTUP"
 
 #: Hook names accepted by the run script and the argument builders.
 HOOK_NAMES = ("provision", "startup")
+#: Prefix of the hook name that runs a harness startup hook.
+HARNESS_HOOK_PREFIX = "harness-"
 #: Valid check result words per hook in the check script output.
 _CHECK_STATES = {
     "provision": frozenset(("new", "changed")),
@@ -54,6 +60,23 @@ def _q(x: str) -> str:
     :returns: The quoted string.
     """
     return shlex.quote(x)
+
+
+def is_hook_name(name: str) -> bool:
+    """Return whether *name* is a hook name the run script accepts.
+
+    The run script takes the two project hook names and the harness hook
+    names ``harness-<n>``, where ``<n>`` is a harness name.
+
+    :param name: Candidate hook name.
+    :returns: ``True`` for ``provision``, ``startup``, and
+        ``harness-<n>`` with a valid harness name.
+    """
+    if name in HOOK_NAMES:
+        return True
+    if not name.startswith(HARNESS_HOOK_PREFIX):
+        return False
+    return bool(HARNESS_NAME_PATTERN.fullmatch(name[len(HARNESS_HOOK_PREFIX) :]))
 
 
 def hook_key_hash(content: str) -> str:
@@ -186,7 +209,7 @@ def build_run_script(
     b = _q(boot_id_file)
     return f"""hook=$1
 mode=$2
-case "$hook" in provision|startup) ;; *) exit {EXIT_RUNNER_FAILED} ;; esac
+case "$hook" in provision|startup|harness-*) ;; *) exit {EXIT_RUNNER_FAILED} ;; esac
 d={d}
 logd={logd}
 mkdir -p "$d" "$logd" || exit {EXIT_RUNNER_FAILED}
@@ -211,7 +234,7 @@ rm -f "$d/$hook.rc"
 {{ "$@" </dev/null 9>&-; echo $? > "$d/$hook.rc"; }} 2>&1 | tee "$logd/$hook.log" >&2
 rc=$(cat "$d/$hook.rc" 2>/dev/null)
 [ -n "$rc" ] || rc={EXIT_RUNNER_FAILED}
-if [ "$rc" -eq 0 ] || [ "$hook" = startup ]; then new=$key; else new=$stored; fi
+if [ "$rc" -eq 0 ] || [ "$hook" != provision ]; then new=$key; else new=$stored; fi
 printf 'key=%s\\nexit=%s\\nfinished=%s\\n' "$new" "$rc" "$(date +%s)" > "$d/$hook.state.tmp" \\
   && mv -f "$d/$hook.state.tmp" "$d/$hook.state"
 exit "$rc"
@@ -223,12 +246,13 @@ def build_run_args(hook: str, force: bool) -> list[str]:
 
     The list is meant for ``msb exec <sandbox> --``.
 
-    :param hook: Hook name, ``provision`` or ``startup``.
+    :param hook: Hook name; see :func:`is_hook_name` for the accepted
+        names.
     :param force: Whether to run even when the hook is not due.
     :returns: ``["sh", "-c", <run script>, "sh", hook, mode]``.
     :raises ValueError: If the hook name is unknown.
     """
-    if hook not in HOOK_NAMES:
+    if not is_hook_name(hook):
         raise ValueError(f"unknown hook: {hook!r}")
     return ["sh", "-c", build_run_script(), "sh", hook, "force" if force else "ensure"]
 

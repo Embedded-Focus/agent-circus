@@ -1,14 +1,11 @@
 """Tests for the persistent docker volume helpers: config, builders, parsing."""
 
 import json
-from pathlib import Path
 
 import pytest
 
 from agent_circus.config import (
-    docker_volume_name_for_workspace,
     parse_config,
-    sandbox_name_for_workspace,
 )
 from agent_circus.exceptions import ConfigurationError
 from agent_circus.sandbox import (
@@ -44,27 +41,11 @@ def test_parse_config_rejects_docker_disk_persist_without_docker_disk():
         parse_config({"msb": {"sandbox": {"docker_disk_persist": True}}})
 
 
-def test_parse_config_rejects_docker_disk_persist_with_flat_root_disk_only():
+def test_parse_config_rejects_docker_disk_persist_with_root_disk_only():
     with pytest.raises(ConfigurationError, match=r"requires msb.sandbox.docker_disk"):
         parse_config(
-            {"msb": {"sandbox": {"root_disk": "flat:32G", "docker_disk_persist": True}}}
+            {"msb": {"sandbox": {"root_disk": "16G", "docker_disk_persist": True}}}
         )
-
-
-def test_docker_volume_name_for_workspace_extends_sandbox_name():
-    workspace = Path("/tmp/My Project")
-    assert docker_volume_name_for_workspace(workspace) == (
-        sandbox_name_for_workspace(workspace) + "-docker"
-    )
-
-
-def test_docker_volume_name_for_workspace_follows_explicit_project_name():
-    """The volume derives from the project identity, not the directory name."""
-    workspace = Path("/tmp/My Project")
-    config = parse_config({"project": {"name": "personal-learning"}})
-    assert docker_volume_name_for_workspace(workspace, config) == (
-        "agents-personal-learning-docker"
-    )
 
 
 def test_build_run_args_sends_docker_volume_as_mount_named():

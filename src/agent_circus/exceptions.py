@@ -13,6 +13,26 @@ class ConfigurationError(AgentCircusError):
     """Raised when configuration is missing, malformed, or contradictory."""
 
 
+class HarnessError(ConfigurationError):
+    """Raised when a harness definition or the harness selection is invalid."""
+
+
+class HarnessInstallError(AgentCircusError):
+    """Raised when installing a harness layer failed.
+
+    :ivar log_path: Log of the failed harness, when there is one.
+    """
+
+    def __init__(self, message: str, log_path: Path | None = None) -> None:
+        """Initialize the error.
+
+        :param message: Human-readable error description.
+        :param log_path: Log of the failed harness, when there is one.
+        """
+        super().__init__(message)
+        self.log_path = log_path
+
+
 class ProjectWorkspaceConflictError(AgentCircusError):
     """Raised when a project sandbox belongs to a different workspace.
 
@@ -54,6 +74,18 @@ class MsbNotFoundError(AgentCircusError):
     """Raised when no usable ``msb`` binary can be located."""
 
 
+class MsbPathNotFoundError(MsbNotFoundError):
+    """Raised when ``MSB_PATH`` names a file that does not exist."""
+
+
+class MsbPathConflictError(ConfigurationError):
+    """Raised when ``MSB_PATH`` and the configured binary differ.
+
+    The SDK resolver and the direct binary calls must run the same
+    ``msb`` binary, so both settings together must name the same file.
+    """
+
+
 class MsbCommandError(AgentCircusError):
     """Raised when an ``msb`` invocation fails.
 
@@ -73,5 +105,10 @@ class MsbCommandError(AgentCircusError):
         self.stderr = stderr
 
 
-class BuildEngineError(AgentCircusError):
-    """Raised when no working container engine can be found for a build."""
+class OciError(AgentCircusError):
+    """Raised when an image cannot be pulled, read, or written."""
+
+
+class BaseChangeDeclined(OciError):
+    """The user or the caller did not accept a base image with a new
+    major version."""

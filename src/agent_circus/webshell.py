@@ -1,36 +1,27 @@
-"""Browser shell sessions: token, origin check, PTY and manager.
+"""Browser shell sessions: token, origin check and manager.
 
 The dashboard's shell endpoint runs an interactive shell inside a
-sandbox VM. The proxy spawns ``msb exec --tty`` behind a host
-pseudo-terminal (msb has no attach or resize API of its own), forwards
-PTY output and WebSocket input, and maps resizes to ``TIOCSWINSZ`` plus
-``SIGWINCH``.
+sandbox VM. The proxy spawns the session through the SDK gateway
+(``exec_stream`` with ``tty=True``), forwards the stream output and
+WebSocket input, and maps resizes to the gateway ``resize`` call.
 
 The shell is off by default: the CLI only creates a :class:`ShellManager`
-with a token when the user passes ``--shell``. Everything here assumes
-Linux or macOS (``pty``, ``fcntl``, ``termios``); Windows is not a
-target of agent-circus.
+with a token when the user passes ``--shell``.
 """
 
 from __future__ import annotations
 
 import asyncio
-import errno
-import fcntl
 import hmac
 import json
 import logging
 import os
-import pty
 import secrets
-import signal
-import struct
-import termios
 import time
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Protocol
 
 from .browser_protocol import (
     BROWSER_PROTOCOL_VERSION,
@@ -40,7 +31,8 @@ from .browser_protocol import (
 )
 from .config import ConfigurationError, resolve_agent_workdir
 from .envs import merged_env
-from .exec_ import build_exec_args
+from .exceptions import HarnessError
+from .harness import select_harnesses, with_harness_env
 from .public_url import PublicUrl
 from .websocket import OP_BINARY, OP_TEXT, WebSocket, WebSocketClosed
 
@@ -108,6 +100,14 @@ def shell_launch_for_workspace(
             f"The workspace config cannot be used for a shell: {e}"
         ) from e
     try:
+        harnesses = select_harnesses(config.harnesses, Path(workspace))
+    except HarnessError as e:
+        # The shell works without the harness env; a broken definition
+        # must not take the shell down.
+        logger.warning("Harness env is not applied: %s", e)
+    else:
+        config = with_harness_env(config, harnesses)
+    try:
         merged, shell_words = merged_env(config, (), {}, environ=environ)
     except ConfigurationError as e:
         raise ConfigurationError(
@@ -120,168 +120,33 @@ def shell_launch_for_workspace(
     )
 
 
-def build_shell_argv(binary: Path, sandbox: str, launch: ShellLaunch) -> list[str]:
-    """Return the host argv that starts the shell in a sandbox.
+class ShellProcess(Protocol):
+    """One running browser shell session.
 
-    Uses :func:`agent_circus.exec_.build_exec_args` with the same keyword
-    arguments ``agent-circus exec`` passes, so the guest sees the same
-    environment and directory. The only intended differences from the
-    ``exec`` command: the command (``SHELL_SCRIPT`` instead of ``bash``),
-    the two terminal variables and no ``-e`` overrides.
-
-    :param binary: Path of the msb binary to run (the proxy's own).
-    :param sandbox: Sandbox name.
-    :param launch: Launch spec from
-        :func:`shell_launch_for_workspace`.
-    :returns: Full argv, including the binary path.
+    The gateway's :class:`ShellSession` (an SDK ``exec_stream`` with
+    ``tty=True``) implements it; the shell manager drives the session
+    through this protocol.
     """
-    shell_env = {k: launch.env[k] for k in launch.shell_env} or None
-    return [
-        str(binary),
-        *build_exec_args(
-            sandbox,
-            ["sh", "-c", SHELL_SCRIPT],
-            env=launch.env or None,
-            shell_env=shell_env,
-            workdir=launch.workdir,
-            tty=True,
-        ),
-    ]
-
-
-class PtyProcess:
-    """A child process whose stdin, stdout and stderr are a new PTY.
-
-    Spawned with ``start_new_session=True``, so the child leads its own
-    process group (``pgid == pid``). The PTY is not its controlling
-    terminal, so resizes write the size with ``TIOCSWINSZ`` and signal
-    ``SIGWINCH`` to the group explicitly.
-    """
-
-    def __init__(self, process: asyncio.subprocess.Process, master_fd: int) -> None:
-        """Store the process and the connected pipe transports.
-
-        :param process: The spawned child process.
-        :param master_fd: The PTY master file descriptor (a dup of it is
-            used for writing).
-        """
-        self.process = process
-        self._master_fd = master_fd
-        self._read_transport: Any = None
-        self._write_transport: Any = None
-        self._reader: asyncio.StreamReader | None = None
-        self._terminated = False
-
-    @classmethod
-    async def spawn(cls, argv: list[str], cols: int, rows: int) -> PtyProcess:
-        """Spawn *argv* on a new PTY of the given size.
-
-        :param argv: Full host argv (binary included).
-        :param cols: Terminal columns (1..1000).
-        :param rows: Terminal rows (1..500).
-        :returns: The running PTY process.
-        :raises OSError: If the PTY or the child cannot be started.
-        """
-        master, slave = pty.openpty()
-        fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
-        process = await asyncio.create_subprocess_exec(
-            *argv,
-            stdin=slave,
-            stdout=slave,
-            stderr=slave,
-            start_new_session=True,
-        )
-        os.close(slave)
-        instance = cls(process, master)
-        loop = asyncio.get_running_loop()
-        reader = asyncio.StreamReader()
-        read_transport, _protocol = await loop.connect_read_pipe(
-            lambda: asyncio.StreamReaderProtocol(reader),
-            os.fdopen(master, "rb", buffering=0),
-        )
-        instance._read_transport = read_transport
-        instance._reader = reader
-        write_transport, _ = await loop.connect_write_pipe(
-            asyncio.Protocol, os.fdopen(os.dup(master), "wb", buffering=0)
-        )
-        instance._write_transport = write_transport
-        return instance
-
-    def resize(self, cols: int, rows: int) -> None:
-        """Set the PTY size and signal the child's process group.
-
-        :param cols: Terminal columns (1..1000).
-        :param rows: Terminal rows (1..500).
-        """
-        if self._terminated:
-            return
-        fcntl.ioctl(
-            self._master_fd, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0)
-        )
-        try:
-            os.killpg(self.process.pid, signal.SIGWINCH)
-        except ProcessLookupError:
-            pass
 
     async def read(self) -> bytes:
-        """Return the next PTY output chunk, or ``b""`` at EOF.
+        """Return the next output chunk, or ``b""`` at the end."""
+        ...
 
-        On Linux a read from the master after the child has gone fails
-        with ``OSError(EIO)``; that is mapped to ``b""``.
+    async def write(self, data: bytes) -> None:
+        """Send browser input to the session."""
+        ...
 
-        :returns: Up to 64 KiB of output.
-        """
-        assert self._reader is not None
-        try:
-            return await self._reader.read(65536)
-        except OSError as e:
-            if e.errno == errno.EIO:
-                return b""
-            raise
-
-    def write(self, data: bytes) -> None:
-        """Write *data* to the PTY input (non-blocking, buffered).
-
-        Writes after the transport closed are ignored.
-
-        :param data: Raw input bytes.
-        """
-        if self._write_transport is None or self._write_transport.is_closing():
-            return
-        self._write_transport.write(data)
+    async def resize(self, cols: int, rows: int) -> None:
+        """Resize the guest terminal."""
+        ...
 
     async def wait(self) -> int | None:
-        """Return the child's exit code, or ``None`` when signalled.
-
-        :returns: The exit code, or ``None``.
-        """
-        return await self.process.wait()
+        """Return the exit code, or ``None`` when signalled."""
+        ...
 
     async def terminate(self) -> None:
-        """End the child and its process group. Idempotent.
-
-        Sends ``SIGHUP``, waits up to KILL_GRACE_S, then ``SIGKILL``,
-        and closes the PTY transports. Ignores a child that already
-        exited.
-        """
-        if self._terminated:
-            return
-        self._terminated = True
-        try:
-            os.killpg(self.process.pid, signal.SIGHUP)
-        except ProcessLookupError:
-            pass
-        try:
-            await asyncio.wait_for(self.process.wait(), KILL_GRACE_S)
-        except TimeoutError:
-            try:
-                os.killpg(self.process.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-            await self.process.wait()
-        for transport in (self._read_transport, self._write_transport):
-            if transport is not None:
-                transport.close()
+        """End the session. Idempotent, best effort."""
+        ...
 
 
 # ---- token -----------------------------------------------------------------
@@ -454,28 +319,30 @@ class ShellManager:
         self,
         *,
         token: str | None,
-        argv_factory: Callable[[str, str | None], list[str]],
+        spawn: Callable[[str, str | None, int, int], Awaitable[ShellProcess]],
         notify: Callable[[str], None],
         clock: Callable[[], float] = time.time,
         max_sessions: int = SHELL_MAX_SESSIONS,
     ) -> None:
-        """Store the token, the argv factory and the audit callback.
+        """Store the token, the spawn factory and the audit callback.
 
         :param token: The shell token, or ``None`` to disable the shell.
-        :param argv_factory: ``factory(sandbox, workspace) -> argv``; may
-            raise :class:`ConfigurationError`.
+        :param spawn: ``spawn(sandbox, workspace, cols, rows)``; starts
+            one shell session and returns the running
+            :class:`ShellProcess`. May raise
+            :class:`ConfigurationError`.
         :param notify: Audit callback (one line per open/close).
         :param clock: Epoch-seconds callable (injected for tests).
         :param max_sessions: Maximum number of open sessions.
         """
         self._token = token
-        self._argv_factory = argv_factory
+        self._spawn = spawn
         self._notify = notify
         self._clock = clock
         self._max_sessions = max_sessions
         self._next_id = 1
         self._sessions: dict[int, ShellInfo] = {}
-        self._processes: dict[int, PtyProcess] = {}
+        self._processes: dict[int, ShellProcess] = {}
 
     @property
     def enabled(self) -> bool:
@@ -607,14 +474,10 @@ class ShellManager:
             )
             return
         try:
-            argv = await asyncio.to_thread(
-                self._argv_factory, sandbox, view.get("workspace")
-            )
+            proc = await self._spawn(sandbox, view.get("workspace"), cols, rows)
         except ConfigurationError as e:
             await self._error_and_close(ws, 4422, str(e))
             return
-        try:
-            proc = await PtyProcess.spawn(argv, cols, rows)
         except OSError as e:
             await self._error_and_close(ws, 1011, f"Could not start the shell: {e}")
             return
@@ -690,11 +553,11 @@ class ShellManager:
             return None
         return cols, rows, token
 
-    async def _pump(self, ws: WebSocket, proc: PtyProcess) -> bool:
-        """Forward PTY output and WebSocket input until one side ends.
+    async def _pump(self, ws: WebSocket, proc: ShellProcess) -> bool:
+        """Forward session output and WebSocket input until one side ends.
 
         :param ws: The WebSocket connection.
-        :param proc: The PTY process.
+        :param proc: The running shell session.
         :returns: ``True`` when the shell exited (output hit EOF);
             ``False`` when the WebSocket ended first.
         """
@@ -713,7 +576,7 @@ class ShellManager:
                 except WebSocketClosed:
                     return
                 if frame_type == OP_BINARY:
-                    proc.write(payload)
+                    await proc.write(payload)
                     continue
                 try:
                     data = json.loads(payload)
@@ -729,7 +592,7 @@ class ShellManager:
                     and 1 <= data["cols"] <= 1000
                     and 1 <= data["rows"] <= 500
                 ):
-                    proc.resize(data["cols"], data["rows"])
+                    await proc.resize(data["cols"], data["rows"])
 
         output_task = asyncio.create_task(pump_output())
         input_task = asyncio.create_task(pump_input())

@@ -3,6 +3,56 @@
 import asyncio
 import json
 import sys
+
+
+class PipedShellProcess:
+    """A :class:`agent_circus.webshell.ShellProcess` over plain pipes.
+
+    The ShellManager tests need a real interactive child process; the
+    gateway session is covered by the SDK tests, so this helper plays
+    the session with an asyncio subprocess.
+    """
+
+    def __init__(self, process: asyncio.subprocess.Process) -> None:
+        self.process = process
+        self._terminated = False
+
+    async def read(self) -> bytes:
+        """Return the next output chunk, or ``b""`` at the end."""
+        assert self.process.stdout is not None
+        return await self.process.stdout.read(65536)
+
+    async def write(self, data: bytes) -> None:
+        """Send input to the child."""
+        if self.process.stdin is None or self.process.stdin.is_closing():
+            return
+        self.process.stdin.write(data)
+        await self.process.stdin.drain()
+
+    async def resize(self, cols: int, rows: int) -> None:
+        """No terminal attached; sizes are ignored."""
+        return
+
+    async def wait(self) -> int | None:
+        """Return the child's exit code."""
+        return await self.process.wait()
+
+    async def terminate(self) -> None:
+        """End the child; idempotent."""
+        if self._terminated:
+            return
+        self._terminated = True
+        try:
+            self.process.terminate()
+        except ProcessLookupError:
+            pass
+        try:
+            await asyncio.wait_for(self.process.wait(), 5)
+        except TimeoutError:
+            self.process.kill()
+            await self.process.wait()
+
+
 from importlib import resources
 from pathlib import Path
 from typing import TYPE_CHECKING, cast
@@ -49,6 +99,35 @@ CONTRACT_KEYS = {
     "traffic",
     "resource_history",
 }
+
+
+def _no_spawn(sandbox, workspace, cols, rows):
+    """Spawn factory for managers whose tests open no session.
+
+    The tests pass a token so the manager is enabled, but their
+    scenarios never reach the spawn, so a failed spawn would surface
+    any accidental one loudly.
+    """
+    raise AssertionError(f"unexpected shell spawn for {sandbox!r}")
+
+
+def _counting_spawn(calls: list, argv: list[str] | None = None):
+    """Return a spawn factory that records calls and runs a child.
+
+    :param calls: List the ``(sandbox, workspace)`` calls append to.
+    :param argv: Child argv; defaults to a short echo child.
+    """
+
+    async def spawn(sandbox, workspace, cols, rows):
+        calls.append((sandbox, workspace))
+        process = await asyncio.create_subprocess_exec(
+            *list(argv or [sys.executable, "-c", "print('up')"]),
+            stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE,
+        )
+        return PipedShellProcess(process)
+
+    return spawn
 
 
 def _api_get(path: str) -> bytes:
@@ -114,9 +193,7 @@ class FakeCollector:
 def _manager():
     from agent_circus.webshell import ShellManager
 
-    return ShellManager(
-        token=None, argv_factory=lambda s, w: [], notify=lambda line: None
-    )
+    return ShellManager(token=None, spawn=_no_spawn, notify=lambda line: None)
 
 
 def _app(collector=None, public_url=None):
@@ -973,17 +1050,13 @@ class _StubResolver:
 
 
 def test_shell_rejects_foreign_origin_with_403():
-    app = _shell_app(
-        ShellManager(token="t", argv_factory=lambda s, w: [], notify=lambda l: None)
-    )
+    app = _shell_app(ShellManager(token="t", spawn=_no_spawn, notify=lambda l: None))
     data = _raw_exchange(_upgrade_head(7700, "http://evil.com"), app)
     assert data.startswith(b"HTTP/1.1 403 Forbidden")
 
 
 def test_shell_path_on_daemon_host_goes_to_the_daemon():
-    app = _shell_app(
-        ShellManager(token="t", argv_factory=lambda s, w: [], notify=lambda l: None)
-    )
+    app = _shell_app(ShellManager(token="t", spawn=_no_spawn, notify=lambda l: None))
     head = _upgrade_head(7700).replace(
         b"Host: localhost:7700", b"Host: web.agents-foo.localhost:7700"
     )
@@ -994,17 +1067,13 @@ def test_shell_path_on_daemon_host_goes_to_the_daemon():
 
 
 def test_shell_rejects_missing_origin_with_403():
-    app = _shell_app(
-        ShellManager(token="t", argv_factory=lambda s, w: [], notify=lambda l: None)
-    )
+    app = _shell_app(ShellManager(token="t", spawn=_no_spawn, notify=lambda l: None))
     data = _raw_exchange(_upgrade_head(7700, None), app)
     assert data.startswith(b"HTTP/1.1 403 Forbidden")
 
 
 def test_shell_rejects_bad_upgrade_with_400():
-    app = _shell_app(
-        ShellManager(token="t", argv_factory=lambda s, w: [], notify=lambda l: None)
-    )
+    app = _shell_app(ShellManager(token="t", spawn=_no_spawn, notify=lambda l: None))
     head = _upgrade_head(7700).replace(
         b"Sec-WebSocket-Version: 13", b"Sec-WebSocket-Version: 8"
     )
@@ -1013,9 +1082,7 @@ def test_shell_rejects_bad_upgrade_with_400():
 
 
 def test_shell_rejects_invalid_sandbox_name_with_400():
-    app = _shell_app(
-        ShellManager(token="t", argv_factory=lambda s, w: [], notify=lambda l: None)
-    )
+    app = _shell_app(ShellManager(token="t", spawn=_no_spawn, notify=lambda l: None))
     head = _upgrade_head(7700).replace(b"sandbox=agents-foo", b"sandbox=../x")
     data = _raw_exchange(head, app)
     assert data.startswith(b"HTTP/1.1 400 Bad Request")
@@ -1025,18 +1092,14 @@ def test_shell_rejects_invalid_sandbox_name_with_400():
 
 
 def test_shell_accepts_supported_subprotocol_and_echoes_it():
-    app = _shell_app(
-        ShellManager(token="t", argv_factory=lambda s, w: [], notify=lambda l: None)
-    )
+    app = _shell_app(ShellManager(token="t", spawn=_no_spawn, notify=lambda l: None))
     data = _raw_exchange(_upgrade_head(7700, subprotocol="agent-circus.v1"), app)
     assert data.startswith(b"HTTP/1.1 101 Switching Protocols")
     assert b"Sec-WebSocket-Protocol: agent-circus.v1" in data
 
 
 def test_shell_accepts_comma_separated_offer_with_supported_value():
-    app = _shell_app(
-        ShellManager(token="t", argv_factory=lambda s, w: [], notify=lambda l: None)
-    )
+    app = _shell_app(ShellManager(token="t", spawn=_no_spawn, notify=lambda l: None))
     head = _upgrade_head(7700, subprotocol="other.v9, agent-circus.v1")
     data = _raw_exchange(head, app)
     assert data.startswith(b"HTTP/1.1 101 Switching Protocols")
@@ -1048,7 +1111,7 @@ def test_shell_rejects_unknown_subprotocol_with_400():
     app = _shell_app(
         ShellManager(
             token="t",
-            argv_factory=lambda s, w: factory_calls.append((s, w)) or [],
+            spawn=_counting_spawn(factory_calls),
             notify=lambda l: None,
         )
     )
@@ -1060,18 +1123,14 @@ def test_shell_rejects_unknown_subprotocol_with_400():
 
 def test_shell_without_subprotocol_reaches_hello_validation():
     """An old page (no offer) upgrades and fails in the hello check."""
-    app = _shell_app(
-        ShellManager(token="t", argv_factory=lambda s, w: [], notify=lambda l: None)
-    )
+    app = _shell_app(ShellManager(token="t", spawn=_no_spawn, notify=lambda l: None))
     data = _raw_exchange(_upgrade_head(7700), app)
     assert data.startswith(b"HTTP/1.1 101 Switching Protocols")
     assert b"Sec-WebSocket-Protocol" not in data
 
 
 def test_shell_disabled_by_default_closes_with_4503():
-    app = _shell_app(
-        ShellManager(token=None, argv_factory=lambda s, w: [], notify=lambda l: None)
-    )
+    app = _shell_app(ShellManager(token=None, spawn=_no_spawn, notify=lambda l: None))
 
     async def scenario():
         server = await asyncio.start_server(
@@ -1134,9 +1193,7 @@ def test_shell_end_to_end_through_proxy_handle(tmp_path):
 
         manager = ShellManager(
             token="secret",
-            argv_factory=lambda s, w: (
-                calls.append((s, w)) or [sys.executable, str(child)]
-            ),
+            spawn=_counting_spawn(calls, argv=[sys.executable, str(child)]),
             notify=lambda line: None,
         )
         app = DashboardApp(
@@ -1207,9 +1264,7 @@ def test_state_reports_shell_enabled_and_sessions():
         cast("DashboardCollector", FakeCollector({"name": "agents-foo"})),
         ConnectionTracker(),
         7700,
-        shells=SessionManager(
-            token="t", argv_factory=lambda s, w: [], notify=lambda l: None
-        ),
+        shells=SessionManager(token="t", spawn=_no_spawn, notify=lambda l: None),
     )
     response = _respond(_api_get("/api/state"), app)
     body = json.loads(response.split(b"\r\n\r\n", 1)[1])
@@ -1218,9 +1273,7 @@ def test_state_reports_shell_enabled_and_sessions():
 
 
 def test_shell_page_has_relaxed_style_csp_and_ws_connect_src():
-    app = _shell_app(
-        ShellManager(token="t", argv_factory=lambda s, w: [], notify=lambda l: None)
-    )
+    app = _shell_app(ShellManager(token="t", spawn=_no_spawn, notify=lambda l: None))
     response = _respond(b"GET /shell HTTP/1.1\r\nHost: localhost\r\n\r\n", app)
     head = response.split(b"\r\n\r\n", 1)[0]
     assert b"style-src 'self' 'unsafe-inline'" in head
@@ -1231,9 +1284,7 @@ def test_dashboard_page_allows_style_attributes_but_blocks_inline_style():
     """uPlot sets canvas sizes and legend marks through style
     attributes, so the dashboard policy allows those while inline
     style elements and inline scripts stay blocked."""
-    app = _shell_app(
-        ShellManager(token="t", argv_factory=lambda s, w: [], notify=lambda l: None)
-    )
+    app = _shell_app(ShellManager(token="t", spawn=_no_spawn, notify=lambda l: None))
     response = _respond(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n", app)
     head = response.split(b"\r\n\r\n", 1)[0]
     assert b"style-src 'self';" in head
@@ -1347,7 +1398,7 @@ def test_api_state_on_localhost_keeps_local_urls_after_public_request():
 
 def test_shell_page_csp_allows_public_websocket_origin():
     app = _shell_app(
-        ShellManager(token="t", argv_factory=lambda s, w: [], notify=lambda l: None),
+        ShellManager(token="t", spawn=_no_spawn, notify=lambda l: None),
         public_url=PUBLIC,
     )
     response = _respond(b"GET /shell HTTP/1.1\r\nHost: circus.example\r\n\r\n", app)
@@ -1357,7 +1408,7 @@ def test_shell_page_csp_allows_public_websocket_origin():
 
 def test_dashboard_is_served_on_public_host():
     app = _shell_app(
-        ShellManager(token="t", argv_factory=lambda s, w: [], notify=lambda l: None),
+        ShellManager(token="t", spawn=_no_spawn, notify=lambda l: None),
         public_url=PUBLIC,
     )
     data = _raw_exchange(
@@ -1368,7 +1419,7 @@ def test_dashboard_is_served_on_public_host():
 
 def test_shell_accepts_public_origin_on_public_host():
     app = _shell_app(
-        ShellManager(token="t", argv_factory=lambda s, w: [], notify=lambda l: None),
+        ShellManager(token="t", spawn=_no_spawn, notify=lambda l: None),
         public_url=PUBLIC,
     )
     head = _upgrade_head(7700, "https://circus.example").replace(
@@ -1380,7 +1431,7 @@ def test_shell_accepts_public_origin_on_public_host():
 
 def test_shell_rejects_daemon_origin_on_public_host():
     app = _shell_app(
-        ShellManager(token="t", argv_factory=lambda s, w: [], notify=lambda l: None),
+        ShellManager(token="t", spawn=_no_spawn, notify=lambda l: None),
         public_url=PUBLIC,
     )
     head = _upgrade_head(7700, "https://web.agents-foo.circus.example").replace(
@@ -1391,9 +1442,7 @@ def test_shell_rejects_daemon_origin_on_public_host():
 
 
 def test_public_host_is_rejected_without_public_url():
-    app = _shell_app(
-        ShellManager(token="t", argv_factory=lambda s, w: [], notify=lambda l: None)
-    )
+    app = _shell_app(ShellManager(token="t", spawn=_no_spawn, notify=lambda l: None))
     data = _raw_exchange(b"GET /healthz HTTP/1.1\r\nHost: circus.example\r\n\r\n", app)
     assert data.startswith(b"HTTP/1.1 421")
 

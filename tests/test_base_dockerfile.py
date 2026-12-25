@@ -5,9 +5,6 @@ from pathlib import Path
 
 REPO_ROOT = Path(__file__).parent.parent
 BASE_DOCKERFILE = REPO_ROOT / "images" / "base" / "Dockerfile"
-MSB_AGENTS_DOCKERFILE = (
-    REPO_ROOT / "src" / "agent_circus" / "templates" / "Dockerfile.msb-agents"
-)
 
 # Harness npm packages that must never appear in the published base image.
 HARNESS_PACKAGES = [
@@ -65,11 +62,8 @@ def test_base_dockerfile_creates_harness_folder_and_package_list() -> None:
     assert "/usr/share/doc/agent-circus-base/packages.tsv" in content
 
 
-def test_base_dockerfile_installs_skills_with_same_pin_as_template() -> None:
-    """The skills CLI moves to the base image in 3.0 and keeps the template pin."""
-    pattern = r"skills@([0-9][0-9.]*)"
-    base_match = re.search(pattern, BASE_DOCKERFILE.read_text())
-    template_match = re.search(pattern, MSB_AGENTS_DOCKERFILE.read_text())
-    assert base_match is not None
-    assert template_match is not None
-    assert base_match.group(1) == template_match.group(1)
+def test_base_dockerfile_installs_skills_cli() -> None:
+    """The skills CLI ships in the base image, so every harness layer
+    and the guest services can use it."""
+    content = BASE_DOCKERFILE.read_text()
+    assert re.search(r"skills@[0-9][0-9.]*", content) is not None

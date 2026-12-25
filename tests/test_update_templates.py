@@ -1,27 +1,51 @@
-"""Tests for the update_templates maintainer script."""
+"""Tests for the update_templates maintainer script.
 
+The base image pin tests read the real ``images/base/Dockerfile`` (no
+network); the harness tests work on real files below ``tmp_path``. All
+network lookups and ``subprocess.run`` calls are monkeypatched.
+"""
+
+import json
 import re
+import tomllib
 import urllib.error
-from typing import Self
+from pathlib import Path
 from unittest.mock import MagicMock
 
 import pytest
+import typer
 from update_templates import (
-    ALL_PINS,
     BASE_IMAGE_DOCKERFILE,
     BASE_IMAGE_PINS,
-    MSB_AGENTS_DOCKERFILE,
-    MSB_AGENTS_PINS,
+    BUILTIN_HARNESS_DIR,
+    HARNESS_PINS,
+    NPM_LOCKFILE_ARGS,
+    NPM_MISSING_MESSAGE,
+    UV_LOCKFILE_ARGS,
+    UV_MISSING_MESSAGE,
+    HarnessPin,
+    PinResult,
     VersionPin,
+    apply_and_refresh,
+    apply_harness_folder,
+    apply_harness_version,
     apply_version,
     build_report,
+    ensure_lockfile_tools_available,
     fetch_latest_docker_digest,
     fetch_latest_github_asset_sha256,
+    fetch_latest_harness_version,
     fetch_latest_npm_version,
-    fetch_latest_tag,
+    fetch_latest_pypi_version,
     fetch_latest_version,
+    format_report,
     normalize_tag,
+    outdated_harness_folders,
+    read_current_harness_version,
     read_current_version,
+    refresh_harness_lockfile,
+    restore_harness_folder,
+    snapshot_harness_folder,
 )
 
 
@@ -38,8 +62,10 @@ def test_normalize_tag(tag_name: str, strip_prefix: str, expected: str) -> None:
     assert normalize_tag(tag_name, strip_prefix) == expected
 
 
-@pytest.mark.parametrize("pin", ALL_PINS, ids=[pin.name for pin in ALL_PINS])
-def test_read_current_version_matches_real_template(pin: VersionPin) -> None:
+@pytest.mark.parametrize(
+    "pin", BASE_IMAGE_PINS, ids=[pin.name for pin in BASE_IMAGE_PINS]
+)
+def test_read_current_version_matches_real_dockerfile(pin: VersionPin) -> None:
     content = pin.file.read_text()
     version = read_current_version(content, pin)
     assert version
@@ -90,7 +116,9 @@ def _outside_version_spans(text: str, matches: list[re.Match[str]]) -> str:
     return "".join(pieces)
 
 
-@pytest.mark.parametrize("pin", ALL_PINS, ids=[pin.name for pin in ALL_PINS])
+@pytest.mark.parametrize(
+    "pin", BASE_IMAGE_PINS, ids=[pin.name for pin in BASE_IMAGE_PINS]
+)
 def test_apply_version_round_trips_without_other_changes(pin: VersionPin) -> None:
     content = pin.file.read_text()
     current = read_current_version(content, pin)
@@ -98,8 +126,8 @@ def test_apply_version_round_trips_without_other_changes(pin: VersionPin) -> Non
 
     updated = apply_version(content, pin, new_version)
 
-    # Every occurrence of the pin's pattern is bumped (some Dockerfiles
-    # reference the same image more than once), and the version count is
+    # Every occurrence of the pin's pattern is bumped (the Dockerfile
+    # references some images more than once), and the version count is
     # unchanged.
     matches = list(pin.pattern.finditer(content))
     updated_matches = list(pin.pattern.finditer(updated))
@@ -112,81 +140,35 @@ def test_apply_version_round_trips_without_other_changes(pin: VersionPin) -> Non
 
 
 def test_apply_version_raises_when_pattern_missing() -> None:
-    pin = MSB_AGENTS_PINS[0]
-    with pytest.raises(ValueError, match=r"node \(msb-agents\)"):
+    pin = BASE_IMAGE_PINS[0]
+    with pytest.raises(ValueError, match="node"):
         apply_version("no version here", pin, "1.0.0")
 
 
-def test_base_image_pins_have_same_values_as_template() -> None:
-    """The base Dockerfile repeats the base pins; the two must not drift apart."""
-    for base_pin in BASE_IMAGE_PINS:
-        template_name = base_pin.name.replace("(base image)", "(msb-agents)")
-        template_pin = next(pin for pin in MSB_AGENTS_PINS if pin.name == template_name)
-        base_version = read_current_version(base_pin.file.read_text(), base_pin)
-        template_version = read_current_version(
-            template_pin.file.read_text(), template_pin
-        )
-        assert base_version == template_version
-
-
-def test_base_image_pins_exclude_harnesses() -> None:
-    """Harnesses are layered on the user's machine; only base pins are tracked."""
+def test_base_pins_point_at_base_dockerfile_only() -> None:
+    """Every base pin targets images/base/Dockerfile, and its pattern
+    matches the real file, so the pins cannot drift from the Dockerfile."""
+    assert BASE_IMAGE_DOCKERFILE.name == "Dockerfile"
+    assert BASE_IMAGE_DOCKERFILE.parent.name == "base"
     assert {pin.name for pin in BASE_IMAGE_PINS} == {
-        "node (base image)",
-        "uv (base image)",
-        "docker (base image)",
-        "skills (base image)",
-        "s6-overlay (base image)",
-        "s6-overlay noarch sha256 (base image)",
-        "s6-overlay x86_64 sha256 (base image)",
-        "s6-overlay aarch64 sha256 (base image)",
+        "node",
+        "uv",
+        "docker",
+        "skills",
+        "s6-overlay",
+        "s6-overlay noarch sha256",
+        "s6-overlay x86_64 sha256",
+        "s6-overlay aarch64 sha256",
     }
     for pin in BASE_IMAGE_PINS:
         assert pin.file == BASE_IMAGE_DOCKERFILE
+        assert read_current_version(pin.file.read_text(), pin)
 
 
-def test_all_pins_cover_both_dockerfiles() -> None:
-    """The updater must check the pins of both Dockerfiles."""
-    files = {pin.file for pin in ALL_PINS}
-    assert files == {MSB_AGENTS_DOCKERFILE, BASE_IMAGE_DOCKERFILE}
-
-
-def test_msb_pins_cover_every_pinned_component_in_msb_dockerfile() -> None:
-    # Each component pinned in Dockerfile.msb-agents is tracked; the parametrized
-    # read/apply tests above verify the patterns actually match the file.
-    msb_pin_names = {pin.name for pin in MSB_AGENTS_PINS}
-    assert msb_pin_names == {
-        "node (msb-agents)",
-        "uv (msb-agents)",
-        "docker (msb-agents)",
-        "opencode (msb-agents)",
-        "skills (msb-agents)",
-        "claude-code (msb-agents)",
-        "claude-agent-acp (msb-agents)",
-        "codex (msb-agents)",
-        "codex-acp (msb-agents)",
-        "pi (msb-agents)",
-        "pi-acp (msb-agents)",
-        "s6-overlay (msb-agents)",
-        "s6-overlay noarch sha256 (msb-agents)",
-        "s6-overlay x86_64 sha256 (msb-agents)",
-        "s6-overlay aarch64 sha256 (msb-agents)",
-    }
-
-
-def test_s6_overlay_version_pin_matches_all_three_add_urls() -> None:
-    # The tag appears once per ADD URL; apply_version must rewrite all of
-    # them together, or the sha256sum -c build check breaks.
-    pin = next(pin for pin in MSB_AGENTS_PINS if pin.name == "s6-overlay (msb-agents)")
-    assert pin.source == "github"
-    content = pin.file.read_text()
-    assert len(list(pin.pattern.finditer(content))) == 3
-
-
-def test_apply_version_updates_all_duplicate_image_references() -> None:
-    # The msb-agents Dockerfile copies from the dind image twice; both
+def test_docker_pin_covers_both_copy_from_lines() -> None:
+    # The base Dockerfile copies from the dind image twice; both
     # tag@digest references must be rewritten together.
-    pin = next(pin for pin in ALL_PINS if pin.name == "docker (msb-agents)")
+    pin = next(pin for pin in BASE_IMAGE_PINS if pin.name == "docker")
     content = pin.file.read_text()
     assert len(list(pin.pattern.finditer(content))) == 2
 
@@ -194,6 +176,15 @@ def test_apply_version_updates_all_duplicate_image_references() -> None:
     updated = apply_version(content, pin, new_version)
 
     assert updated.count(new_version) == 2
+
+
+def test_s6_overlay_version_pin_matches_all_three_add_urls() -> None:
+    # The tag appears once per ADD URL; apply_version must rewrite all of
+    # them together, or the sha256sum -c build check breaks.
+    pin = next(pin for pin in BASE_IMAGE_PINS if pin.name == "s6-overlay")
+    assert pin.source == "github"
+    content = pin.file.read_text()
+    assert len(list(pin.pattern.finditer(content))) == 3
 
 
 def test_fetch_latest_docker_digest_returns_hub_api_digest(
@@ -258,82 +249,36 @@ def test_fetch_ghcr_digest_returns_multiarch_content_digest(
 
 def test_fetch_latest_docker_digest_rejects_unsupported_registry() -> None:
     with pytest.raises(ValueError, match="Unsupported registry"):
-        fetch_latest_docker_digest("quay.io/example/image", "latest")
+        fetch_latest_docker_digest("example.registry/x/y", "1")
 
 
-def test_fetch_ghcr_digest_raises_without_digest_header(
+def test_fetch_latest_npm_version_reads_latest_dist_tag(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    token_response = MagicMock()
-    token_response.__enter__.return_value = token_response
-    token_response.read.return_value = b'{"token": "tok-123"}'
-    manifest_response = MagicMock()
-    manifest_response.__enter__.return_value = manifest_response
-    manifest_response.headers.get.return_value = None
-    urlopen = MagicMock(side_effect=[token_response, manifest_response])
+    response = MagicMock()
+    response.__enter__.return_value = response
+    response.read.return_value = b'{"dist-tags": {"latest": "1.2.3"}}'
+    urlopen = MagicMock(return_value=response)
     monkeypatch.setattr("update_templates.urllib.request.urlopen", urlopen)
 
-    with pytest.raises(ValueError, match="no digest"):
-        fetch_latest_docker_digest("ghcr.io/astral-sh/uv", "0.13.6")
+    version = fetch_latest_npm_version("@anthropic-ai/claude-code")
+
+    assert version == "1.2.3"
+    url = urlopen.call_args.args[0]
+    assert url == "https://registry.npmjs.org/@anthropic-ai/claude-code"
 
 
-def test_fetch_latest_version_routes_registry_digest_pin(
+def test_fetch_latest_github_asset_sha256_reads_sha256sum_line(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    pin = next(pin for pin in ALL_PINS if pin.name == "node (msb-agents)")
-    digest_mock = MagicMock(return_value="sha256:" + "b" * 64)
-    monkeypatch.setattr("update_templates.fetch_latest_docker_digest", digest_mock)
-
-    latest = fetch_latest_version(MagicMock(), pin)
-
-    assert latest == "sha256:" + "b" * 64
-    digest_mock.assert_called_once_with("docker.io/library/node", "26-slim")
-
-
-def test_fetch_latest_version_routes_github_image_pin(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    pin = next(pin for pin in ALL_PINS if pin.name == "docker (msb-agents)")
-    monkeypatch.setattr(
-        "update_templates.fetch_latest_tag",
-        lambda gh, repo: "docker-v29.9.2",
+    gh = MagicMock()
+    gh.get_repo.return_value.get_latest_release.return_value.tag_name = "v1.0.0"
+    response = MagicMock()
+    response.__enter__.return_value = response
+    response.read.return_value = (b"abc123  s6-overlay-noarch.tar.xz\n").replace(
+        b"abc123", b"a" * 64
     )
-    digest_mock = MagicMock(return_value="sha256:" + "c" * 64)
-    monkeypatch.setattr("update_templates.fetch_latest_docker_digest", digest_mock)
-
-    latest = fetch_latest_version(MagicMock(), pin)
-
-    assert latest == f"29.9.2-dind@sha256:{'c' * 64}"
-    digest_mock.assert_called_once_with("docker.io/library/docker", "29.9.2-dind")
-
-
-def test_fetch_latest_tag_returns_tag_name() -> None:
-    gh = MagicMock()
-    gh.get_repo.return_value.get_latest_release.return_value.tag_name = "v1.2.3"
-
-    tag = fetch_latest_tag(gh, "owner/repo")
-
-    assert tag == "v1.2.3"
-    gh.get_repo.assert_called_once_with("owner/repo")
-
-
-def test_fetch_latest_github_asset_sha256_parses_release_asset(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    gh = MagicMock()
-    gh.get_repo.return_value.get_latest_release.return_value.tag_name = "v3.2.3.2"
-
-    class Response:
-        def __enter__(self) -> Self:
-            return self
-
-        def __exit__(self, *args: object) -> None:
-            pass
-
-        def read(self) -> bytes:
-            return b"" + b"a" * 64 + b"  s6-overlay-noarch.tar.xz\n"
-
-    urlopen = MagicMock(return_value=Response())
+    urlopen = MagicMock(return_value=response)
     monkeypatch.setattr("update_templates.urllib.request.urlopen", urlopen)
 
     digest = fetch_latest_github_asset_sha256(
@@ -342,116 +287,941 @@ def test_fetch_latest_github_asset_sha256_parses_release_asset(
 
     assert digest == "a" * 64
     url = urlopen.call_args.args[0]
-    assert url == (
-        "https://github.com/just-containers/s6-overlay/releases/download/"
-        "v3.2.3.2/s6-overlay-noarch.tar.xz.sha256"
-    )
+    assert url.endswith("/s6-overlay-noarch.tar.xz.sha256")
 
 
-def test_fetch_latest_github_asset_sha256_rejects_malformed_asset(
+def test_fetch_latest_version_dispatches_by_source(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     gh = MagicMock()
-    gh.get_repo.return_value.get_latest_release.return_value.tag_name = "v1.0"
-
-    class Response:
-        def __enter__(self) -> Self:
-            return self
-
-        def __exit__(self, *args: object) -> None:
-            pass
-
-        def read(self) -> bytes:
-            return b"not a sha256sum line\n"
-
-    urlopen = MagicMock(return_value=Response())
-    monkeypatch.setattr("update_templates.urllib.request.urlopen", urlopen)
-
-    with pytest.raises(ValueError, match="not a sha256sum line"):
-        fetch_latest_github_asset_sha256(
-            gh, "just-containers/s6-overlay", "s6-overlay-noarch.tar.xz.sha256"
-        )
-
-
-def test_fetch_latest_version_routes_github_asset_sha256_pin(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    pin = next(
-        pin
-        for pin in MSB_AGENTS_PINS
-        if pin.source == "github-asset-sha256"
-        and pin.name == "s6-overlay noarch sha256 (msb-agents)"
+    gh.get_repo.return_value.get_latest_release.return_value.tag_name = "v1.2.3"
+    monkeypatch.setattr(
+        "update_templates.fetch_latest_npm_version", lambda package: "2.0.0"
     )
-    fetch = MagicMock(return_value="a" * 64)
-    monkeypatch.setattr("update_templates.fetch_latest_github_asset_sha256", fetch)
+    monkeypatch.setattr(
+        "update_templates.fetch_latest_docker_digest",
+        lambda image, tag: "sha256:" + "b" * 64,
+    )
 
-    latest = fetch_latest_version(MagicMock(), pin)
+    npm_pin = VersionPin(
+        name="npm thing",
+        repo="pkg",
+        file=Path("x"),
+        pattern=re.compile(r"x"),
+        source="npm",
+    )
+    github_pin = VersionPin(
+        name="gh thing", repo="o/r", file=Path("x"), pattern=re.compile(r"x")
+    )
 
-    assert latest == "a" * 64
-    fetch.assert_called_once()
-    args = fetch.call_args.args
-    assert args[1] == "just-containers/s6-overlay"
-    assert args[2] == "s6-overlay-noarch.tar.xz.sha256"
+    assert fetch_latest_version(gh, npm_pin) == "2.0.0"
+    # Without a strip_prefix, the raw tag name is kept.
+    assert fetch_latest_version(gh, github_pin) == "v1.2.3"
 
 
-def test_fetch_latest_npm_version_returns_latest_dist_tag(
+# --- Harness pins ------------------------------------------------------------
+
+
+def test_harness_pins_cover_every_builtin_version_key() -> None:
+    """One pin per [versions] key of every built-in harness, and each
+    package name is a dependency in the harness manifest (npm
+    package.json or PyPI pyproject.toml)."""
+    for folder in sorted(BUILTIN_HARNESS_DIR.iterdir()):
+        if not folder.is_dir():
+            continue
+        harness_toml = tomllib.loads((folder / "harness.toml").read_text())
+        pins = [pin for pin in HARNESS_PINS if pin.harness == folder.name]
+        assert {pin.version_key for pin in pins} == set(harness_toml["versions"])
+        for pin in pins:
+            version = harness_toml["versions"][pin.version_key]
+            if pin.registry == "pypi":
+                pyproject = tomllib.loads((folder / "pyproject.toml").read_text())
+                dependencies = pyproject["project"]["dependencies"]
+                assert f"{pin.package}=={version}" in dependencies
+                continue
+            package_json = json.loads((folder / "package.json").read_text())
+            assert pin.package in package_json["dependencies"]
+            assert package_json["dependencies"][pin.package] == version
+
+
+def _write_harness_definition(
+    tmp_path: Path, version: str, package_version: str | None = None
+) -> Path:
+    """Write a minimal harness definition folder; returns its path.
+
+    The definition deliberately repeats a version key in ``[commands]``
+    and carries comments, so the tests can check that the line edit
+    touches the ``[versions]`` table only.
+    """
+    definition = tmp_path / "demo-harness"
+    definition.mkdir()
+    (definition / "harness.toml").write_text(
+        "# Demo harness.\n"
+        'name = "demo-harness"\n'
+        "\n"
+        "# Default versions. Keep them equal to the dependencies in package.json.\n"
+        "[versions]\n"
+        f'demo = "{version}"\n'
+        "\n"
+        "[commands]\n"
+        'demo = "node_modules/.bin/demo"\n',
+        encoding="utf-8",
+    )
+    (definition / "package.json").write_text(
+        "{\n"
+        '  "name": "agent-circus-harness-demo",\n'
+        '  "private": true,\n'
+        '  "dependencies": {\n'
+        f'    "demo-pkg": "{package_version or version}"\n'
+        "  }\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    return definition
+
+
+def _harness_result(pin: HarnessPin, current: str, latest: str) -> PinResult:
+    """Build an outdated harness pin result for *pin*."""
+    return PinResult(pin=pin, kind="harness", current=current, latest=latest)
+
+
+def test_apply_updates_harness_toml_and_package_json(tmp_path: Path) -> None:
+    definition = _write_harness_definition(tmp_path, "1.0.0")
+    pin = HarnessPin(
+        harness="demo-harness",
+        version_key="demo",
+        package="demo-pkg",
+        definition_dir=definition,
+    )
+    assert read_current_harness_version(pin) == "1.0.0"
+
+    changed = apply_harness_version(pin, "1.1.0")
+
+    toml_text = (definition / "harness.toml").read_text()
+    versions = tomllib.loads(toml_text)["versions"]
+    assert versions["demo"] == "1.1.0"
+    # Comments, order, and the [commands] table are untouched.
+    assert "# Default versions." in toml_text
+    assert toml_text.index("[versions]") < toml_text.index("[commands]")
+    assert 'demo = "node_modules/.bin/demo"' in toml_text
+    package_text = (definition / "package.json").read_text()
+    assert package_text == (
+        "{\n"
+        '  "name": "agent-circus-harness-demo",\n'
+        '  "private": true,\n'
+        '  "dependencies": {\n'
+        '    "demo-pkg": "1.1.0"\n'
+        "  }\n"
+        "}\n"
+    )
+    assert sorted(changed) == sorted(
+        [definition / "harness.toml", definition / "package.json"]
+    )
+
+
+def test_apply_harness_folder_updates_one_folder(tmp_path: Path) -> None:
+    definition = _write_harness_definition(tmp_path, "1.0.0")
+    pin = HarnessPin(
+        harness="demo-harness",
+        version_key="demo",
+        package="demo-pkg",
+        definition_dir=definition,
+    )
+    result = _harness_result(pin, "1.0.0", "1.1.0")
+
+    changed_files = apply_harness_folder([result], definition)
+
+    assert read_current_harness_version(pin) == "1.1.0"
+    assert len(changed_files) == 2
+
+
+def test_apply_harness_folder_skips_other_folders(tmp_path: Path) -> None:
+    (tmp_path / "a").mkdir()
+    (tmp_path / "b").mkdir()
+    first_definition = _write_harness_definition(tmp_path / "a", "1.0.0")
+    second_definition = _write_harness_definition(tmp_path / "b", "1.0.0")
+    first = HarnessPin(
+        harness="demo-harness",
+        version_key="demo",
+        package="demo-pkg",
+        definition_dir=first_definition,
+    )
+    second = HarnessPin(
+        harness="demo-harness",
+        version_key="demo",
+        package="demo-pkg",
+        definition_dir=second_definition,
+    )
+    results = [
+        _harness_result(first, "1.0.0", "1.1.0"),
+        _harness_result(second, "1.0.0", "1.1.0"),
+    ]
+
+    changed_files = apply_harness_folder(results, first_definition)
+
+    assert read_current_harness_version(first) == "1.1.0"
+    assert read_current_harness_version(second) == "1.0.0"
+    assert len(changed_files) == 2
+
+
+def test_outdated_harness_folders_deduplicates_a_folder(tmp_path: Path) -> None:
+    definition = _write_harness_definition(tmp_path, "1.0.0")
+    first = HarnessPin(
+        harness="demo-harness",
+        version_key="demo",
+        package="demo-pkg",
+        definition_dir=definition,
+    )
+    second = HarnessPin(
+        harness="demo-harness",
+        version_key="other",
+        package="other-pkg",
+        definition_dir=definition,
+    )
+    results = [
+        _harness_result(first, "1.0.0", "1.1.0"),
+        _harness_result(second, "1.0.0", "1.2.0"),
+    ]
+
+    assert outdated_harness_folders(results) == [(definition, "npm")]
+
+
+def test_outdated_harness_folders_skips_other_results(tmp_path: Path) -> None:
+    definition = _write_harness_definition(tmp_path, "1.0.0")
+    pin = HarnessPin(
+        harness="demo-harness",
+        version_key="demo",
+        package="demo-pkg",
+        registry="pypi",
+        definition_dir=definition,
+    )
+    base_pin = VersionPin(
+        name="base",
+        repo="o/r",
+        file=BASE_IMAGE_DOCKERFILE,
+        pattern=re.compile(r"x"),
+    )
+    results = [
+        PinResult(pin=base_pin, kind="base", current="1", latest="2"),
+        _harness_result(pin, "1.0.0", "1.1.0"),
+        _harness_result(pin, "1.1.0", "1.1.0"),  # not outdated
+    ]
+
+    assert outdated_harness_folders(results) == [(definition, "pypi")]
+
+
+def test_refresh_harness_lockfile_reports_npm_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    runs: list[list] = []
+
+    def failing_run(argv, cwd=None, check=False):
+        runs.append(argv)
+        return MagicMock(returncode=1)
+
+    monkeypatch.setattr("update_templates.subprocess.run", failing_run)
+
+    with pytest.raises(ValueError, match="npm lockfile update failed"):
+        refresh_harness_lockfile(tmp_path)
+    assert runs == [NPM_LOCKFILE_ARGS]
+    assert NPM_LOCKFILE_ARGS == (
+        "npm",
+        "install",
+        "--package-lock-only",
+        "--ignore-scripts",
+        "--no-audit",
+        "--no-fund",
+    )
+
+
+def test_refresh_harness_lockfile_reports_uv_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    runs: list[list] = []
+
+    def failing_run(argv, cwd=None, check=False):
+        runs.append(argv)
+        return MagicMock(returncode=1)
+
+    monkeypatch.setattr("update_templates.subprocess.run", failing_run)
+
+    with pytest.raises(ValueError, match="uv lockfile update failed"):
+        refresh_harness_lockfile(tmp_path, "pypi")
+    # The argv is the documented lockfile-only command: no package code runs.
+    assert runs == [UV_LOCKFILE_ARGS]
+    assert UV_LOCKFILE_ARGS == ("uv", "lock")
+
+
+ORIGINAL_LOCKFILE = '{"lockfileVersion": 3, "packages": {}}\n'
+UPDATER_LOCKFILE = '{"lockfileVersion": 3, "packages": {"demo-pkg": {}}}\n'
+
+
+def _outdated_harness_results(
+    tmp_path: Path, registry: str, *, applied: bool = True
+) -> tuple[Path, list[PinResult]]:
+    """Write a demo harness at 1.0.0 and return it with outdated pins.
+
+    The result set pins the harness at 1.0.0 with 1.1.0 available. With
+    ``applied`` (the default) the definition files already carry the
+    1.1.0 versions, as the old all-at-once apply left them before the
+    lockfile refresh; with ``applied=False`` the files still hold 1.0.0,
+    the state before an ``--apply`` run.
+
+    :param tmp_path: Test folder that receives ``demo-harness/``.
+    :param registry: ``"npm"`` or ``"pypi"``.
+    :param applied: Write the 1.1.0 versions into the files.
+    :returns: The definition folder and the result list.
+    """
+    assert registry in ("npm", "pypi")
+    if registry == "pypi":
+        definition = _write_pypi_harness_definition(tmp_path, "1.0.0")
+    else:
+        definition = _write_harness_definition(tmp_path, "1.0.0")
+    pin = HarnessPin(
+        harness="demo-harness",
+        version_key="demo",
+        package="demo-pkg",
+        registry=registry,
+        definition_dir=definition,
+    )
+    if applied:
+        apply_harness_version(pin, "1.1.0")
+    return definition, [_harness_result(pin, "1.0.0", "1.1.0")]
+
+
+def test_apply_and_refresh_restores_a_failed_npm_refresh(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A failed refresh leaves the old versions and the old lockfile."""
+    definition, results = _outdated_harness_results(tmp_path, "npm", applied=False)
+    lockfile = definition / "package-lock.json"
+    lockfile.write_text(ORIGINAL_LOCKFILE, encoding="utf-8")
+
+    def npm_writes_then_fails(argv, cwd=None, check=False):
+        # npm can rewrite the lockfile before it exits non-zero.
+        lockfile.write_text(UPDATER_LOCKFILE, encoding="utf-8")
+        return MagicMock(returncode=1)
+
+    monkeypatch.setattr("update_templates.subprocess.run", npm_writes_then_fails)
+
+    with pytest.raises(ValueError, match="npm lockfile update failed"):
+        apply_and_refresh(results)
+
+    pin = results[0].pin
+    assert isinstance(pin, HarnessPin)
+    assert read_current_harness_version(pin) == "1.0.0"
+    assert (
+        json.loads((definition / "package.json").read_text())["dependencies"][
+            "demo-pkg"
+        ]
+        == "1.0.0"
+    )
+    assert lockfile.read_text(encoding="utf-8") == ORIGINAL_LOCKFILE
+
+
+def test_apply_and_refresh_restores_a_failed_uv_refresh(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The PyPI path restores ``pyproject.toml`` and ``uv.lock``."""
+    definition, results = _outdated_harness_results(tmp_path, "pypi", applied=False)
+    lockfile = definition / "uv.lock"
+    lockfile.write_text(ORIGINAL_LOCKFILE, encoding="utf-8")
+
+    def uv_writes_then_fails(argv, cwd=None, check=False):
+        lockfile.write_text(UPDATER_LOCKFILE, encoding="utf-8")
+        return MagicMock(returncode=1)
+
+    monkeypatch.setattr("update_templates.subprocess.run", uv_writes_then_fails)
+
+    with pytest.raises(ValueError, match="uv lockfile update failed"):
+        apply_and_refresh(results)
+
+    pin = results[0].pin
+    assert isinstance(pin, HarnessPin)
+    assert read_current_harness_version(pin) == "1.0.0"
+    pyproject = tomllib.loads((definition / "pyproject.toml").read_text())
+    assert pyproject["project"]["dependencies"] == ["demo-pkg==1.0.0"]
+    assert lockfile.read_text(encoding="utf-8") == ORIGINAL_LOCKFILE
+
+
+def test_apply_and_refresh_restores_a_failed_manifest_edit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A broken manifest is restored before the refresh starts.
+
+    The manifest edit runs after the ``harness.toml`` edit, so a
+    manifest without the dependency entry leaves a half-edited folder.
+    The snapshot taken before the first edit brings both files back,
+    and a retry after the repair updates the folder again.
+    """
+    definition, results = _outdated_harness_results(tmp_path, "pypi", applied=False)
+    lockfile = definition / "uv.lock"
+    lockfile.write_text(ORIGINAL_LOCKFILE, encoding="utf-8")
+    # Drop the dependency entry: _set_pyproject_dependency then fails.
+    (definition / "pyproject.toml").write_text(
+        '[project]\nname = "agent-circus-harness-demo"\nrequires-python = ">=3.12"\n',
+        encoding="utf-8",
+    )
+    runs: list[list] = []
+
+    def must_not_run(argv, cwd=None, check=False):  # pragma: no cover
+        runs.append(argv)
+        return MagicMock(returncode=0)
+
+    monkeypatch.setattr("update_templates.subprocess.run", must_not_run)
+
+    with pytest.raises(ValueError, match="demo-pkg"):
+        apply_and_refresh(results)
+
+    # No lockfile refresh ran, and both files are back at 1.0.0.
+    assert runs == []
+    pin = results[0].pin
+    assert isinstance(pin, HarnessPin)
+    assert read_current_harness_version(pin) == "1.0.0"
+    assert lockfile.read_text(encoding="utf-8") == ORIGINAL_LOCKFILE
+
+    # After the repair, a retry applies the folder again.
+    (definition / "pyproject.toml").write_text(
+        "[project]\n"
+        'name = "agent-circus-harness-demo"\n'
+        'requires-python = ">=3.12"\n'
+        'dependencies = ["demo-pkg==1.0.0"]\n',
+        encoding="utf-8",
+    )
+    changed_files = apply_and_refresh(results)
+
+    assert read_current_harness_version(pin) == "1.1.0"
+    pyproject = tomllib.loads((definition / "pyproject.toml").read_text())
+    assert pyproject["project"]["dependencies"] == ["demo-pkg==1.1.0"]
+    assert len(changed_files) == 2
+
+
+def test_apply_and_refresh_restores_a_missing_manifest(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A file I/O error mid-edit restores the folder too.
+
+    With the manifest missing, the ``harness.toml`` edit succeeds and
+    the manifest edit then raises ``FileNotFoundError``. The snapshot
+    brings ``harness.toml`` back, and a retry after the repair updates
+    the folder again instead of skipping it.
+    """
+    definition, results = _outdated_harness_results(tmp_path, "pypi", applied=False)
+    lockfile = definition / "uv.lock"
+    lockfile.write_text(ORIGINAL_LOCKFILE, encoding="utf-8")
+    manifest = definition / "pyproject.toml"
+    manifest.unlink()
+    runs: list[list] = []
+
+    def must_not_run(argv, cwd=None, check=False):  # pragma: no cover
+        runs.append(argv)
+        return MagicMock(returncode=0)
+
+    monkeypatch.setattr("update_templates.subprocess.run", must_not_run)
+
+    with pytest.raises(FileNotFoundError):
+        apply_and_refresh(results)
+
+    # No lockfile refresh ran, and the version file is back at 1.0.0.
+    assert runs == []
+    pin = results[0].pin
+    assert isinstance(pin, HarnessPin)
+    assert read_current_harness_version(pin) == "1.0.0"
+    assert lockfile.read_text(encoding="utf-8") == ORIGINAL_LOCKFILE
+
+    # After the repair, a retry applies the folder again.
+    manifest.write_text(
+        "[project]\n"
+        'name = "agent-circus-harness-demo"\n'
+        'requires-python = ">=3.12"\n'
+        'dependencies = ["demo-pkg==1.0.0"]\n',
+        encoding="utf-8",
+    )
+    changed_files = apply_and_refresh(results)
+
+    assert read_current_harness_version(pin) == "1.1.0"
+    pyproject = tomllib.loads(manifest.read_text())
+    assert pyproject["project"]["dependencies"] == ["demo-pkg==1.1.0"]
+    assert len(changed_files) == 2
+
+
+def test_restore_harness_folder_preserves_line_endings(tmp_path: Path) -> None:
+    """The restore writes the captured bytes back unchanged.
+
+    Text-mode I/O would convert CRLF line endings to LF and leave a
+    restored file that differs from what was on disk before the run.
+    """
+    definition = _write_pypi_harness_definition(tmp_path, "1.0.0")
+    original = (
+        b"[project]\r\n"
+        b'name = "agent-circus-harness-demo"\r\n'
+        b'requires-python = ">=3.12"\r\n'
+        b'dependencies = ["demo-pkg==1.0.0"]\r\n'
+    )
+    manifest = definition / "pyproject.toml"
+    manifest.write_bytes(original)
+    snapshot = snapshot_harness_folder(definition, "pypi")
+
+    # The edits run in text mode and normalize the file to LF.
+    pin = HarnessPin(
+        harness="demo-harness",
+        version_key="demo",
+        package="demo-pkg",
+        registry="pypi",
+        definition_dir=definition,
+    )
+    apply_harness_version(pin, "1.1.0")
+    assert manifest.read_bytes() != original
+
+    restore_harness_folder(snapshot)
+
+    assert manifest.read_bytes() == original
+
+
+def test_apply_and_refresh_removes_a_created_lockfile_on_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A lockfile that npm created during a failed run is removed.
+
+    The folder had no lockfile before the run; the restore must not
+    leave the created one behind, or the next run would trust a
+    lockfile that no longer matches the restored manifest.
+    """
+    definition, results = _outdated_harness_results(tmp_path, "npm", applied=False)
+    lockfile = definition / "package-lock.json"
+    assert not lockfile.exists()
+
+    def npm_creates_then_fails(argv, cwd=None, check=False):
+        lockfile.write_text(UPDATER_LOCKFILE, encoding="utf-8")
+        return MagicMock(returncode=1)
+
+    monkeypatch.setattr("update_templates.subprocess.run", npm_creates_then_fails)
+
+    with pytest.raises(ValueError, match="npm lockfile update failed"):
+        apply_and_refresh(results)
+
+    assert not lockfile.exists()
+
+
+def test_snapshot_and_restore_round_trips_a_folder(tmp_path: Path) -> None:
+    """Restore writes the captured contents back and removes new files."""
+    definition = _write_pypi_harness_definition(tmp_path, "1.0.0")
+    lockfile = definition / "uv.lock"
+    lockfile.write_text(ORIGINAL_LOCKFILE, encoding="utf-8")
+    snapshot = snapshot_harness_folder(definition, "pypi")
+
+    (definition / "harness.toml").write_text('name = "demo"\n', encoding="utf-8")
+    lockfile.unlink()
+
+    restore_harness_folder(snapshot)
+
+    assert (
+        read_current_harness_version(
+            HarnessPin(
+                harness="demo-harness",
+                version_key="demo",
+                package="demo-pkg",
+                registry="pypi",
+                definition_dir=definition,
+            )
+        )
+        == "1.0.0"
+    )
+    assert lockfile.read_text(encoding="utf-8") == ORIGINAL_LOCKFILE
+
+
+def test_snapshot_harness_folder_captures_missing_files(tmp_path: Path) -> None:
+    """A file that does not exist is captured as ``None``."""
+    definition = _write_harness_definition(tmp_path, "1.0.0")
+
+    snapshot = snapshot_harness_folder(definition, "npm")
+
+    assert snapshot[definition / "harness.toml"] is not None
+    assert snapshot[definition / "package.json"] is not None
+    assert snapshot[definition / "package-lock.json"] is None
+
+
+def test_apply_and_refresh_updates_every_folder_in_order(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Without failures, every folder is applied and refreshed."""
+    (tmp_path / "a").mkdir()
+    (tmp_path / "b").mkdir()
+    first, first_results = _outdated_harness_results(
+        tmp_path / "a", "npm", applied=False
+    )
+    second, second_results = _outdated_harness_results(
+        tmp_path / "b", "pypi", applied=False
+    )
+    results = first_results + second_results
+
+    def tracking_run(argv, cwd=None, check=False):
+        assert cwd in (first, second)
+        return MagicMock(returncode=0)
+
+    monkeypatch.setattr("update_templates.subprocess.run", tracking_run)
+
+    changed_files = apply_and_refresh(results)
+
+    first_pin = first_results[0].pin
+    second_pin = second_results[0].pin
+    assert isinstance(first_pin, HarnessPin)
+    assert isinstance(second_pin, HarnessPin)
+    assert read_current_harness_version(first_pin) == "1.1.0"
+    assert read_current_harness_version(second_pin) == "1.1.0"
+    assert len(changed_files) == 4
+
+
+def test_apply_and_refresh_leaves_later_folders_untouched(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A failure in the middle stops before the later folders.
+
+    The updater applies and refreshes one folder at a time, so the
+    third folder keeps its old manifest and old lockfile. The next run
+    still reports it as outdated and refreshes it.
+    """
+    (tmp_path / "a").mkdir()
+    (tmp_path / "b").mkdir()
+    (tmp_path / "c").mkdir()
+    _first, first_results = _outdated_harness_results(
+        tmp_path / "a", "npm", applied=False
+    )
+    middle, middle_results = _outdated_harness_results(
+        tmp_path / "b", "npm", applied=False
+    )
+    _last, last_results = _outdated_harness_results(
+        tmp_path / "c", "npm", applied=False
+    )
+    results = first_results + middle_results + last_results
+
+    def npm_fails_for_middle(argv, cwd=None, check=False):
+        if cwd == middle:
+            return MagicMock(returncode=1)
+        return MagicMock(returncode=0)
+
+    monkeypatch.setattr("update_templates.subprocess.run", npm_fails_for_middle)
+
+    with pytest.raises(ValueError, match="npm lockfile update failed"):
+        apply_and_refresh(results)
+
+    first_pin = first_results[0].pin
+    middle_pin = middle_results[0].pin
+    last_pin = last_results[0].pin
+    assert isinstance(first_pin, HarnessPin)
+    assert isinstance(middle_pin, HarnessPin)
+    assert isinstance(last_pin, HarnessPin)
+    # The first folder is done, the middle one was rolled back, and the
+    # last one was never touched: all are ready for a retry.
+    assert read_current_harness_version(first_pin) == "1.1.0"
+    assert read_current_harness_version(middle_pin) == "1.0.0"
+    assert read_current_harness_version(last_pin) == "1.0.0"
+
+
+def test_apply_and_refresh_reports_early_base_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A failed base version edit stops before any harness refresh."""
+    (tmp_path / "a").mkdir()
+    _definition, results = _outdated_harness_results(tmp_path / "a", "npm")
+    runs: list[list] = []
+
+    def failing_run(argv, cwd=None, check=False):  # pragma: no cover - must not run
+        runs.append(argv)
+        return MagicMock(returncode=0)
+
+    monkeypatch.setattr("update_templates.subprocess.run", failing_run)
+
+    def failing_base(_results):
+        raise ValueError("broken base pin")
+
+    monkeypatch.setattr("update_templates.apply_base_changes", failing_base)
+
+    with pytest.raises(ValueError, match="broken base pin"):
+        apply_and_refresh(results)
+
+    # No lockfile refresh ran for the harness folder.
+    assert runs == []
+
+
+def _write_pypi_harness_definition(tmp_path: Path, version: str) -> Path:
+    """Write a minimal PyPI harness definition folder for *tmp_path*.
+
+    :param tmp_path: Test folder that receives ``demo-harness/``.
+    :param version: Version pinned in both ``harness.toml`` and
+        ``pyproject.toml``.
+    :returns: The definition folder.
+    """
+    definition = tmp_path / "demo-harness"
+    definition.mkdir()
+    (definition / "harness.toml").write_text(
+        f'name = "demo-harness"\n# Default versions.\n[versions]\ndemo = "{version}"\n',
+        encoding="utf-8",
+    )
+    (definition / "pyproject.toml").write_text(
+        "[project]\n"
+        'name = "agent-circus-harness-demo"\n'
+        'requires-python = ">=3.12"\n'
+        f'dependencies = ["demo-pkg=={version}"]\n',
+        encoding="utf-8",
+    )
+    return definition
+
+
+def test_apply_updates_harness_toml_and_pyproject(tmp_path: Path) -> None:
+    definition = _write_pypi_harness_definition(tmp_path, "1.0.0")
+    pin = HarnessPin(
+        harness="demo-harness",
+        version_key="demo",
+        package="demo-pkg",
+        registry="pypi",
+        definition_dir=definition,
+    )
+    assert read_current_harness_version(pin) == "1.0.0"
+
+    changed = apply_harness_version(pin, "1.1.0")
+
+    toml_text = (definition / "harness.toml").read_text()
+    versions = tomllib.loads(toml_text)["versions"]
+    assert versions["demo"] == "1.1.0"
+    # Comments and order are untouched.
+    assert "# Default versions." in toml_text
+    pyproject_text = (definition / "pyproject.toml").read_text()
+    assert pyproject_text == (
+        "[project]\n"
+        'name = "agent-circus-harness-demo"\n'
+        'requires-python = ">=3.12"\n'
+        'dependencies = ["demo-pkg==1.1.0"]\n'
+    )
+    assert sorted(changed) == sorted(
+        [definition / "harness.toml", definition / "pyproject.toml"]
+    )
+
+
+def test_apply_harness_folder_updates_a_pypi_folder(tmp_path: Path) -> None:
+    definition = _write_pypi_harness_definition(tmp_path, "1.0.0")
+    pin = HarnessPin(
+        harness="demo-harness",
+        version_key="demo",
+        package="demo-pkg",
+        registry="pypi",
+        definition_dir=definition,
+    )
+
+    changed_files = apply_harness_folder(
+        [_harness_result(pin, "1.0.0", "1.1.0")], definition
+    )
+
+    assert read_current_harness_version(pin) == "1.1.0"
+    assert len(changed_files) == 2
+
+
+def test_fetch_latest_pypi_version_reads_the_registry(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    class Response:
-        def __enter__(self) -> Self:
+    class FakeResponse:
+        def __enter__(self):
             return self
 
-        def __exit__(self, *args: object) -> None:
-            pass
+        def __exit__(self, *_args):
+            return None
 
-        def read(self) -> bytes:
-            return b'{"dist-tags": {"latest": "12.0.2"}}'
+        def read(self):
+            return json.dumps({"info": {"version": "2.0.1"}}).encode()
 
-    urlopen = MagicMock(return_value=Response())
-    monkeypatch.setattr("update_templates.urllib.request.urlopen", urlopen)
+    seen: list[str] = []
 
-    latest = fetch_latest_npm_version("npm")
+    def fake_urlopen(url, timeout=None):
+        seen.append(url)
+        return FakeResponse()
 
-    assert latest == "12.0.2"
-    urlopen.assert_called_once_with("https://registry.npmjs.org/npm", timeout=30)
+    monkeypatch.setattr("update_templates.urllib.request.urlopen", fake_urlopen)
+
+    assert fetch_latest_pypi_version("mistral-vibe") == "2.0.1"
+    assert seen == ["https://pypi.org/pypi/mistral-vibe/json"]
 
 
-def test_fetch_latest_version_routes_npm_pin(
+def test_fetch_latest_pypi_version_reports_missing_version(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    npm_pin = next(pin for pin in MSB_AGENTS_PINS if pin.source == "npm")
-    fetch = MagicMock(return_value="2.3.2")
-    monkeypatch.setattr("update_templates.fetch_latest_npm_version", fetch)
+    class FakeResponse:
+        def __enter__(self):
+            return self
 
-    latest = fetch_latest_version(MagicMock(), npm_pin)
+        def __exit__(self, *_args):
+            return None
 
-    assert latest == "2.3.2"
-    fetch.assert_called_once_with(npm_pin.repo)
+        def read(self):
+            return json.dumps({"info": {}}).encode()
+
+    monkeypatch.setattr(
+        "update_templates.urllib.request.urlopen",
+        lambda url, timeout=None: FakeResponse(),
+    )
+
+    with pytest.raises(ValueError, match="latest PyPI version"):
+        fetch_latest_pypi_version("mistral-vibe")
 
 
-def test_build_report_records_error_and_continues(
+def test_fetch_latest_harness_version_dispatches_on_registry(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    calls = []
+    monkeypatch.setattr(
+        "update_templates.fetch_latest_npm_version", lambda package: "1.2.3"
+    )
+    monkeypatch.setattr(
+        "update_templates.fetch_latest_pypi_version", lambda package: "4.5.6"
+    )
+    definition = Path("/tmp/unused")
+    npm_pin = HarnessPin(
+        harness="demo", version_key="demo", package="demo", definition_dir=definition
+    )
+    pypi_pin = HarnessPin(
+        harness="demo",
+        version_key="demo",
+        package="demo",
+        registry="pypi",
+        definition_dir=definition,
+    )
+    assert fetch_latest_harness_version(npm_pin) == "1.2.3"
+    assert fetch_latest_harness_version(pypi_pin) == "4.5.6"
 
-    def fake_fetch(gh: object, pin: VersionPin) -> str:
-        calls.append(pin.repo)
-        if pin == ALL_PINS[0]:
-            raise urllib.error.URLError("Not Found")
-        return normalize_tag("v9.9.9", pin.strip_prefix)
 
-    monkeypatch.setattr("update_templates.fetch_latest_version", fake_fetch)
+def test_apply_without_npm_stops_before_any_change(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    definition = _write_harness_definition(tmp_path, "1.0.0")
+    pin = HarnessPin(
+        harness="demo-harness",
+        version_key="demo",
+        package="demo-pkg",
+        definition_dir=definition,
+    )
+    results = [_harness_result(pin, "1.0.0", "1.1.0")]
+    monkeypatch.setattr("update_templates.shutil.which", lambda name: None)
 
-    results = build_report(ALL_PINS, gh=MagicMock())
+    def fail_apply(results):  # pragma: no cover - must never run
+        raise AssertionError("apply_and_refresh ran despite missing npm")
 
-    assert len(results) == len(ALL_PINS)
-    assert len(calls) == len(ALL_PINS)
+    monkeypatch.setattr("update_templates.apply_and_refresh", fail_apply)
 
-    failed = results[0]
-    assert failed.error is not None
-    assert failed.latest is None
-    assert not failed.outdated
+    with pytest.raises(typer.Exit) as excinfo:
+        ensure_lockfile_tools_available(results)
+    assert excinfo.value.exit_code == 1
 
-    for pin, result in zip(ALL_PINS[1:], results[1:], strict=True):
-        assert result.error is None
-        assert result.latest == normalize_tag("v9.9.9", pin.strip_prefix)
+
+def test_apply_without_uv_stops_before_any_change(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    definition = _write_pypi_harness_definition(tmp_path, "1.0.0")
+    pin = HarnessPin(
+        harness="demo-harness",
+        version_key="demo",
+        package="demo-pkg",
+        registry="pypi",
+        definition_dir=definition,
+    )
+    results = [_harness_result(pin, "1.0.0", "1.1.0")]
+    monkeypatch.setattr("update_templates.shutil.which", lambda name: None)
+
+    def fail_apply(results):  # pragma: no cover - must never run
+        raise AssertionError("apply_and_refresh ran despite missing uv")
+
+    monkeypatch.setattr("update_templates.apply_and_refresh", fail_apply)
+
+    with pytest.raises(typer.Exit) as excinfo:
+        ensure_lockfile_tools_available(results)
+    assert excinfo.value.exit_code == 1
+
+
+def test_missing_message_names_the_sandbox() -> None:
+    assert NPM_MISSING_MESSAGE == (
+        "npm is not on PATH. Run this script in an agent-circus sandbox, which has npm."
+    )
+    assert UV_MISSING_MESSAGE == (
+        "uv is not on PATH. Run this script in an agent-circus sandbox, which has uv."
+    )
+
+
+def test_ensure_lockfile_tools_available_passes_without_outdated_harness(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Base-only updates need no npm or uv, even when both are missing.
+    monkeypatch.setattr("update_templates.shutil.which", lambda name: None)
+    pin = VersionPin(
+        name="base",
+        repo="o/r",
+        file=BASE_IMAGE_DOCKERFILE,
+        pattern=re.compile(r"x"),
+    )
+    results = [PinResult(pin=pin, kind="base", current="1", latest="2")]
+    ensure_lockfile_tools_available(results)
+
+
+def test_ensure_lockfile_tools_available_passes_with_tools(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    monkeypatch.setattr(
+        "update_templates.shutil.which", lambda name: f"/usr/bin/{name}"
+    )
+    definition = Path(tmp_path)
+    npm_pin = HarnessPin(
+        harness="demo-harness",
+        version_key="demo",
+        package="demo-pkg",
+        definition_dir=definition,
+    )
+    pypi_pin = HarnessPin(
+        harness="demo-harness",
+        version_key="demo",
+        package="demo-pkg",
+        registry="pypi",
+        definition_dir=definition,
+    )
+    ensure_lockfile_tools_available(
+        [
+            _harness_result(npm_pin, "1.0.0", "1.1.0"),
+            _harness_result(pypi_pin, "1.0.0", "1.1.0"),
+        ]
+    )
+
+
+def test_build_report_reads_real_pins_and_records_errors(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The report covers base and harness pins; a failed lookup is an
+    error entry, not a crash."""
+    gh = MagicMock()
+
+    def npm_fail(package: str) -> str:
+        raise urllib.error.URLError("offline")
+
+    monkeypatch.setattr("update_templates.fetch_latest_harness_version", npm_fail)
+    monkeypatch.setattr(
+        "update_templates.fetch_latest_version",
+        lambda gh, pin: read_current_version(pin.file.read_text(), pin),
+    )
+
+    results = build_report(gh)
+
+    assert [r.kind for r in results] == ["base"] * len(BASE_IMAGE_PINS) + [
+        "harness"
+    ] * len(HARNESS_PINS)
+    base_results = results[: len(BASE_IMAGE_PINS)]
+    assert all(not r.outdated and r.error is None for r in base_results)
+    harness_results = results[len(BASE_IMAGE_PINS) :]
+    assert all(r.error is not None and r.latest is None for r in harness_results)
+
+
+def test_format_report_lists_harness_pins_by_harness_and_key() -> None:
+    definition = Path("/tmp/unused")
+    pin = HarnessPin(
+        harness="demo-harness",
+        version_key="demo",
+        package="demo-pkg",
+        definition_dir=definition,
+    )
+    report = format_report([_harness_result(pin, "1.0.0", "1.1.0")])
+    assert report.splitlines()[0].startswith("demo-harness: demo  ")
+    assert "update available" in report

@@ -23,12 +23,9 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path, PurePosixPath
 from typing import Any
 
-from .exceptions import ConfigurationError
-from .system_skills import (
-    agent_circus_state_dir,
-    expand_store_path,
-    resolve_system_skill_mounts,
-)
+from .exceptions import ConfigurationError, OciError
+from .oci.reference import parse_reference
+from .system_skills import agent_circus_state_dir, expand_store_path
 
 logger = logging.getLogger(__name__)
 
@@ -70,6 +67,7 @@ SUPPORTED_TOP_LEVEL_KEYS: frozenset[str] = frozenset(
         "daemons",
         "hooks",
         "uv",
+        "harnesses",
     }
 )
 
@@ -103,16 +101,15 @@ MSB_MOVED_KEYS: dict[str, str] = {
     "env": "[env]",
 }
 
-#: Repository of the agent sandbox image. The default tag appends a
-#: short Dockerfile hash, so a changed Dockerfile changes the tag.
-DEFAULT_IMAGE_REPOSITORY = "docker.io/library/msb-agents"
-#: Prefix of the derived tag part. ``26`` is the Node.js major version of
-#: the base image (``node:26-slim``).
-DEFAULT_IMAGE_TAG_PREFIX = "26"
-#: Fixed tag of agent-circus 2.0.0. Sandboxes created by that release use
-#: this tag; agent-circus treats it as an outdated agent image after a
-#: build with a derived tag.
-LEGACY_IMAGE_TAG = "docker.io/library/msb-agents:26"
+#: Default reference of the base image that harness layers are installed
+#: on and added to.
+DEFAULT_BASE_IMAGE = "ghcr.io/embedded-focus/agent-circus-base:1"
+
+#: Valid values of ``[image] pull``: when agent-circus checks the
+#: registry for a new base image.
+PULL_POLICIES = ("missing", "always", "never")
+#: Default of ``[image] pull``: pull only when no usable base is stored.
+DEFAULT_PULL_POLICY = "missing"
 DEFAULT_MEMORY = "4G"
 DEFAULT_INIT = "auto"
 """Default ``--init`` value: msb detects s6-overlay's ``/init``."""
@@ -162,7 +159,7 @@ ADDITIONAL_DIRS_GUEST_BASE = "/workspaces"
 DEFAULT_WORKTREE_MIRROR = True
 
 #: Suffix of the persistent docker volume name (see
-#: :func:`docker_volume_name_for_workspace`).
+#: :func:`docker_volume_name_for_sandbox`).
 DOCKER_VOLUME_SUFFIX = "-docker"
 
 #: vsock port the host SSH agent is exposed on (guest connects to CID 2).
@@ -222,87 +219,41 @@ ROUTER_STATUS_API = 1
 SHADOW_SOURCE_DIR_NAME = "shadow-masks"
 SHADOW_SOURCE_FILE_NAME = "empty"
 
-#: Read-write bind mounts of host agent harness config directories into the
-#: guest, mirroring agent-circus's ``DEFAULT_AGENT_CONFIG_MOUNTS``. Values
-#: are ``(directory below $HOME, guest path)``; the guest runs as root, so
-#: the guest paths live under ``/root``. The mount carries the harness's
-#: credentials file (``.credentials.json`` / ``auth.json``) so token
-#: refreshes persist to the host, and is applied at sandbox creation when
-#: the host directory exists (missing directories are skipped silently at
-#: creation; ``exec`` warns when it starts that harness). msb fixes mounts
-#: at creation, so changes require a re-create.
-AGENT_CONFIG_DIR_MOUNTS: dict[str, tuple[str, str]] = {
-    "claude-code": (".claude", "/root/.claude"),
-    "codex": (".codex", "/root/.codex"),
-}
 
-#: Maps the first word of an ``exec`` command to the harness whose config
-#: directory matters to it. ``exec`` warns when it starts one of these
-#: harnesses and the harness's host config directory is missing.
-HARNESS_COMMANDS: dict[str, str] = {
-    "claude": "claude-code",
-    "claude-agent-acp": "claude-code",
-    "codex": "codex",
-    "codex-acp": "codex",
-}
-
-#: Host agent harness config files copied into the guest (one-way) after
-#: every boot or start. Entries are ``(harness, path below $HOME, guest
-#: path)``. Missing host files are skipped silently; a failed copy warns.
-#: Unlike :data:`AGENT_CONFIG_DIR_MOUNTS` these copies do not round-trip:
-#: guest-side edits are lost on the next refresh.
-AGENT_CONFIG_FILE_COPIES: tuple[tuple[str, str, str], ...] = (
-    (
-        "claude-code",
-        ".claude.json",
-        "/root/.claude.json",
+#: Error for each 2.x ``[image]`` key that agent-circus 3.0 removed.
+#: The keys stay known only so the error can name the 3.0 replacement
+#: instead of "unknown key"; a set key always fails, whatever its value.
+_REMOVED_IMAGE_KEY_ERRORS: dict[str, str] = {
+    "tag": (
+        "image.tag was removed in agent-circus 3.0: up now pulls a base "
+        "image and adds the harnesses itself. Remove the key. See "
+        "MIGRATING.md."
     ),
-    ("pi", ".pi/agent/settings.json", "/root/.pi/agent/settings.json"),
-    ("pi", ".pi/agent/models.json", "/root/.pi/agent/models.json"),
-    (
-        "opencode",
-        ".config/opencode/opencode.json",
-        "/root/.config/opencode/opencode.json",
+    "dockerfile": (
+        "image.dockerfile was removed in agent-circus 3.0: agent-circus no "
+        "longer builds images. For extra system packages, use a provision "
+        "hook, a harness definition, or your own base image in image.base. "
+        "See MIGRATING.md."
     ),
-)
-
-#: Read-only bind mounts of host user skill directories into the guest.
-#: Entries are ``(directory below $HOME, guest path)``. Read-only keeps
-#: agents in the sandbox from changing skills that also run on the host;
-#: install user skills on the host, or project skills in the workspace.
-#: Missing host directories are skipped (debug log only). msb fixes
-#: mounts at creation, so a directory created later needs a re-create.
-#: opencode 2.2.7 reads both ``skill`` and ``skills`` below its config
-#: directory; it also reads ``~/.agents/skills`` and ``~/.claude/skills``.
-#: Host ``~/.agents/skills`` is deliberately not mounted: that guest path
-#: belongs to the read-only system skill store (see
-#: :mod:`agent_circus.system_skills`), so user skills must live in one of
-#: the directories below.
-AGENT_SKILL_DIR_MOUNTS: tuple[tuple[str, str], ...] = (
-    (".pi/agent/skills", "/root/.pi/agent/skills"),
-    (".config/opencode/skills", "/root/.config/opencode/skills"),
-    (".config/opencode/skill", "/root/.config/opencode/skill"),
-)
+    "platform": (
+        "image.platform was removed in agent-circus 3.0: the platform now "
+        "comes from the host CPU. Remove the key. See MIGRATING.md."
+    ),
+}
 
 
 @dataclass(frozen=True)
 class ImageConfig:
-    """Image build/import settings (``[image]``).
+    """Image settings (``[image]``).
 
-    :ivar tag: Full image reference to build and import. ``None`` (the
-        default, and no ``tag`` key in the config) means "derive the tag
-        from the Dockerfile": the tag then contains a short hash of the
-        Dockerfile, so a changed Dockerfile gets a new tag. A set tag is
-        used verbatim and never changed or removed.
-    :ivar dockerfile: Dockerfile path relative to the workspace; ``None``
-        selects the bundled template.
-    :ivar platform: Target platform (e.g. ``linux/amd64``); ``None`` lets
-        the host builder pick the native architecture.
+    :ivar base: Reference of the base image that harness layers are
+        installed on and added to.
+    :ivar pull: Pull policy of the base image: missing, always, or
+        never; up and build can override it with --pull.
     """
 
-    tag: str | None = None
-    dockerfile: str | None = None
-    platform: str | None = None
+    base: str = DEFAULT_BASE_IMAGE
+    pull: str = DEFAULT_PULL_POLICY
 
 
 @dataclass(frozen=True)
@@ -342,17 +293,14 @@ class SandboxConfig:
 def docker_enabled(config: AgentCircusConfig) -> bool:
     """Return whether the sandbox provides a usable docker storage backend.
 
-    Docker 29 needs a real filesystem under ``/var/lib/docker``. That is
-    the case when a dedicated docker disk is requested, or when the root
-    disk is a flat (non-overlayfs) root.
+    Docker 29 needs a real filesystem under ``/var/lib/docker``, which
+    only a dedicated docker disk provides. A flat root disk is not
+    possible any more: msb cannot boot loaded images with one.
 
     :param config: Resolved agent-circus configuration.
     :returns: ``True`` when dockerd can create containers in the sandbox.
     """
-    if config.sandbox.docker_disk is not None:
-        return True
-    root_disk = config.sandbox.root_disk
-    return root_disk is not None and root_disk.startswith("flat:")
+    return config.sandbox.docker_disk is not None
 
 
 @dataclass(frozen=True)
@@ -457,6 +405,35 @@ DAEMON_NAME_PATTERN = re.compile(r"^[a-z0-9][a-z0-9-]{0,39}$")
 
 #: Valid environment variable names (POSIX shell identifiers).
 _ENV_NAME_PATTERN = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+
+#: Built-in harnesses selected when ``[harnesses] enabled`` is not set.
+DEFAULT_HARNESSES: tuple[str, ...] = (
+    "claude-code",
+    "codex",
+    "mistral-vibe",
+    "opencode",
+    "pi",
+)
+
+#: Harness names: lower case, digits, and "-", at most 40 characters.
+HARNESS_NAME_PATTERN = re.compile(r"[a-z0-9][a-z0-9-]{0,39}")
+
+#: Keys of ``[harnesses]`` that are not harness names.
+RESERVED_HARNESS_NAMES: frozenset[str] = frozenset({"enabled", "installer"})
+
+#: Keys of a ``[versions]`` table.
+VERSION_KEY_PATTERN = re.compile(r"[a-z0-9][a-z0-9-]*")
+
+#: Version values: "2.1.337", "1.0.0-rc.1", "latest", ...
+VERSION_VALUE_PATTERN = re.compile(r"[0-9A-Za-z][0-9A-Za-z.+_-]*")
+
+DEFAULT_INSTALLER_MEMORY = "4G"
+DEFAULT_INSTALLER_CPUS = 2
+#: A plain size keeps the managed root disk and only makes it bigger.
+#: A ``flat:`` spec cannot boot images loaded with ``msb load`` (msb
+#: then wants a pre-materialized rootfs artifact that only ``msb pull``
+#: produces), and the installer does not run docker.
+DEFAULT_INSTALLER_ROOT_DISK = "16G"
 
 
 @dataclass(frozen=True)
@@ -620,6 +597,41 @@ class UVConfig:
 
 
 @dataclass(frozen=True)
+class HarnessInstallerConfig:
+    """Settings of the harness installer sandbox (``[harnesses.installer]``).
+
+    Nothing uses them before Phase 4.
+
+    :ivar memory: Memory of the installer sandbox, for example ``"4G"``.
+    :ivar cpus: Number of CPUs of the installer sandbox.
+    :ivar root_disk: Root disk of the installer sandbox, for example
+        ``"16G"``.
+    """
+
+    memory: str = DEFAULT_INSTALLER_MEMORY
+    cpus: int = DEFAULT_INSTALLER_CPUS
+    root_disk: str = DEFAULT_INSTALLER_ROOT_DISK
+
+
+@dataclass(frozen=True)
+class HarnessesConfig:
+    """Harness selection and version pins (``[harnesses]``).
+
+    :ivar enabled: Harness names to install, in the order given; the
+        selection sorts them later. An empty tuple selects no harness.
+    :ivar pins: Harness name -> version key -> version that replaces the
+        matching default of the definition's ``[versions]`` table. Pins
+        are checked against the definitions later, in
+        :func:`agent_circus.harness.select_harnesses`.
+    :ivar installer: Settings of the installer sandbox.
+    """
+
+    enabled: tuple[str, ...] = DEFAULT_HARNESSES
+    pins: dict[str, dict[str, str]] = field(default_factory=dict)
+    installer: HarnessInstallerConfig = field(default_factory=HarnessInstallerConfig)
+
+
+@dataclass(frozen=True)
 class AgentCircusConfig:
     """Resolved agent-circus configuration.
 
@@ -656,6 +668,7 @@ class AgentCircusConfig:
         is set in the configuration.
     :ivar git: Git settings; ``None`` when the ``[git]`` table is absent.
     :ivar uv: uv project environment settings (``[uv]``).
+    :ivar harnesses: Harness selection and version pins (``[harnesses]``).
     :ivar shadow: Workspace-relative paths hidden from agents in the
         sandbox (top-level ``shadow`` list). Each path must resolve to an
         existing regular file below a mounted share; the guest reads an
@@ -685,6 +698,7 @@ class AgentCircusConfig:
     git_worktree_mirror_explicit: bool = False
     git: GitConfig | None = None
     uv: UVConfig = field(default_factory=UVConfig)
+    harnesses: HarnessesConfig = field(default_factory=HarnessesConfig)
     shadow: tuple[str, ...] = ()
     ssh: SshConfig | None = None
     hosts: HostsConfig | None = None
@@ -1186,35 +1200,6 @@ def _reject_source_inside_shares(
             )
 
 
-def collect_sandbox_mounts(
-    config: AgentCircusConfig, workspace: Path, *, create: bool
-) -> list[tuple[str, str]]:
-    """Combine every share a sandbox gets into one mount list.
-
-    This is the authoritative list of what a sandbox exposes: the
-    configured workspace and directory shares (see
-    :func:`effective_mounts`), the agent harness config directories, the
-    user skill directories, and the system skill store. The launch path
-    sends it to ``msb run`` verbatim, and the shadow-mask validation
-    resolves masks against it, so a mask source inside *any* share is
-    rejected before a sandbox boots, not after.
-
-    :param config: Resolved agent-circus configuration.
-    :param workspace: Workspace directory (absolute host path).
-    :param create: Create the system skill store when missing (sandbox
-        creation); with ``False`` an absent store contributes no mount.
-    :returns: ``(host path, guest spec)`` pairs; a guest spec may carry
-        options such as ``:ro``.
-    :raises ConfigurationError: If the configured mounts collide.
-    """
-    return (
-        effective_mounts(config, workspace)
-        + resolve_agent_config_mounts()
-        + resolve_agent_skill_mounts()
-        + resolve_system_skill_mounts(config, create=create)
-    )
-
-
 def resolve_shadow_masks(
     config: AgentCircusConfig,
     workspace: Path,
@@ -1240,9 +1225,10 @@ def resolve_shadow_masks(
     :param workspace: Workspace directory (absolute host path).
     :param shares: Full mount list of the sandbox as ``(host path,
         guest spec)`` pairs. Callers pass
-        :func:`collect_sandbox_mounts` so the source-containment check
-        also sees the harness config and skill mounts the launch path
-        adds; ``None`` uses only the configured shares.
+        :func:`agent_circus.harness.collect_sandbox_mounts` so the
+        source-containment check also sees the harness config and skill
+        mounts the launch path adds; ``None`` uses only the configured
+        shares.
     :returns: ``(source file path, guest target path)`` pairs, one per
         covered guest path, in entry then share order.
     :raises ConfigurationError: If a shadow path does not resolve to an
@@ -1402,108 +1388,6 @@ def resolve_agent_workdir(config: AgentCircusConfig, workspace: Path) -> str:
     return DEFAULT_WORKDIR
 
 
-def resolve_agent_config_mounts(
-    environ: dict[str, str] | None = None,
-    *,
-    warn_missing: bool = True,
-) -> list[tuple[str, str]]:
-    """Return bind mounts for existing agent harness config directories.
-
-    Iterates :data:`AGENT_CONFIG_DIR_MOUNTS`, keeps every entry whose host
-    directory (``$HOME/<dir>``) exists, and logs each missing one at debug
-    level. Most users work with one harness only, so a missing folder of
-    another harness is not a problem; ``exec`` warns when it starts a
-    harness whose folder is missing. Guest paths assume the agent-circus
-    image's root user.
-
-    :param environ: Environment mapping for the ``$HOME`` lookup, defaults
-        to :data:`os.environ`.
-    :param warn_missing: Log missing directories at debug level; callers
-        that only need the mount list pass ``False``.
-    :returns: ``(host directory, guest path)`` pairs in declaration order.
-    """
-    env = os.environ if environ is None else environ
-    home = Path(env.get("HOME", str(Path.home())))
-    mounts: list[tuple[str, str]] = []
-    for harness, (below_home, guest) in AGENT_CONFIG_DIR_MOUNTS.items():
-        host_dir = home / below_home
-        if not host_dir.is_dir():
-            if warn_missing:
-                logger.debug(
-                    "Host config directory %s for %s not found; skipping its "
-                    "sandbox mount (the harness starts without host config and "
-                    "credentials). Log in inside the guest or create the "
-                    "directory, then re-create the sandbox: agent-circus rm -f "
-                    "&& agent-circus up.",
-                    host_dir,
-                    harness,
-                )
-            continue
-        mounts.append((str(host_dir), guest))
-    return mounts
-
-
-def missing_harness_config_dir(
-    command: list[str], environ: Mapping[str, str] | None = None
-) -> tuple[str, Path] | None:
-    """Check whether a command starts a harness with a missing config dir.
-
-    Looks at the base name of the command's first word, resolves the
-    harness through :data:`HARNESS_COMMANDS`, and checks the harness's
-    host config directory from :data:`AGENT_CONFIG_DIR_MOUNTS`.
-
-    :param command: The command argv that ``exec`` will run.
-    :param environ: Environment mapping for the ``$HOME`` lookup,
-        defaults to :data:`os.environ`.
-    :returns: ``(harness, host directory)`` when the command starts a
-        harness whose folder below ``$HOME`` does not exist, else
-        ``None``.
-    """
-    if not command:
-        return None
-    harness = HARNESS_COMMANDS.get(Path(command[0]).name)
-    if harness is None:
-        return None
-    env = os.environ if environ is None else environ
-    home = Path(env.get("HOME", str(Path.home())))
-    below_home, _guest = AGENT_CONFIG_DIR_MOUNTS[harness]
-    host_dir = home / below_home
-    if host_dir.is_dir():
-        return None
-    return harness, host_dir
-
-
-def resolve_agent_skill_mounts(
-    environ: dict[str, str] | None = None,
-) -> list[tuple[str, str]]:
-    """Return read-only bind mounts for existing user skill directories.
-
-    Iterates :data:`AGENT_SKILL_DIR_MOUNTS`, keeps every entry whose host
-    directory (``$HOME/<dir>``) exists, and appends ``:ro`` to the guest
-    path so agents in the sandbox cannot change skills that also run on
-    the host. A missing directory is normal and only logged at debug
-    level. Guest paths assume the agent-circus image's root user.
-
-    :param environ: Environment mapping for the ``$HOME`` lookup, defaults
-        to :data:`os.environ`.
-    :returns: ``(host directory, guest path)`` pairs in declaration order;
-        each guest path carries the ``:ro`` read-only option.
-    """
-    env = os.environ if environ is None else environ
-    home = Path(env.get("HOME", str(Path.home())))
-    mounts: list[tuple[str, str]] = []
-    for below_home, guest in AGENT_SKILL_DIR_MOUNTS:
-        host_dir = home / below_home
-        if not host_dir.is_dir():
-            logger.debug(
-                "Host skill directory %s not found; skipping its sandbox mount.",
-                host_dir,
-            )
-            continue
-        mounts.append((str(host_dir), f"{guest}:ro"))
-    return mounts
-
-
 def sandbox_name_for_workspace(
     workspace: Path, config: AgentCircusConfig | None = None
 ) -> str:
@@ -1531,21 +1415,6 @@ def docker_volume_name_for_sandbox(sandbox_name: str) -> str:
     :returns: ``<sandbox name>-docker``.
     """
     return f"{sandbox_name}{DOCKER_VOLUME_SUFFIX}"
-
-
-def docker_volume_name_for_workspace(
-    workspace: Path, config: AgentCircusConfig | None = None
-) -> str:
-    """Derive the persistent docker volume name for a workspace.
-
-    :param workspace: Workspace directory.
-    :param config: Resolved configuration; ``None`` ignores an explicit
-        ``[project] name`` (see :func:`sandbox_name_for_workspace`).
-    :returns: ``agents-<project name>-docker``.
-    :raises ConfigurationError: If no canonical project name can be
-        resolved.
-    """
-    return docker_volume_name_for_sandbox(sandbox_name_for_workspace(workspace, config))
 
 
 def _parse_project(raw: Any) -> ProjectConfig:
@@ -1576,23 +1445,29 @@ def _parse_image(raw: Any) -> ImageConfig:
 
     :param raw: Raw table value or ``None``.
     :returns: Parsed image config.
-    :raises ConfigurationError: If the table is malformed.
+    :raises ConfigurationError: If the table is malformed, or it sets a
+        2.x key that agent-circus 3.0 removed (see
+        :data:`_REMOVED_IMAGE_KEY_ERRORS`).
     """
     if raw is None:
         return ImageConfig()
     if not isinstance(raw, dict):
         raise ConfigurationError("image must be a table")
-    _reject_unknown_keys(raw, "image", ("tag", "dockerfile", "platform"))
-    tag = raw.get("tag")
-    if tag is not None and (not isinstance(tag, str) or not tag):
-        raise ConfigurationError("image.tag must be a non-empty string")
-    dockerfile = raw.get("dockerfile")
-    if dockerfile is not None and not isinstance(dockerfile, str):
-        raise ConfigurationError("image.dockerfile must be a string")
-    platform = raw.get("platform")
-    if platform is not None and not isinstance(platform, str):
-        raise ConfigurationError("image.platform must be a string")
-    return ImageConfig(tag=tag, dockerfile=dockerfile, platform=platform)
+    for key in raw:
+        if key in _REMOVED_IMAGE_KEY_ERRORS:
+            raise ConfigurationError(_REMOVED_IMAGE_KEY_ERRORS[key])
+    _reject_unknown_keys(raw, "image", ("base", "pull"))
+    base = raw.get("base", DEFAULT_BASE_IMAGE)
+    if not isinstance(base, str) or not base:
+        raise ConfigurationError("image.base must be a non-empty string")
+    try:
+        parse_reference(base)
+    except OciError as error:
+        raise ConfigurationError(f"image.base: {error}") from error
+    pull = raw.get("pull", DEFAULT_PULL_POLICY)
+    if pull not in PULL_POLICIES:
+        raise ConfigurationError("image.pull must be one of missing, always, never")
+    return ImageConfig(base=base, pull=pull)
 
 
 def _parse_sandbox(raw: Any) -> SandboxConfig:
@@ -1632,7 +1507,13 @@ def _parse_sandbox(raw: Any) -> SandboxConfig:
     root_disk = raw.get("root_disk")
     if root_disk is not None and (not isinstance(root_disk, str) or not root_disk):
         raise ConfigurationError(
-            'msb.sandbox.root_disk must be a non-empty string (e.g. "flat:32G")'
+            'msb.sandbox.root_disk must be a non-empty string (e.g. "16G")'
+        )
+    if isinstance(root_disk, str) and root_disk.startswith("flat:"):
+        raise ConfigurationError(
+            "msb.sandbox.root_disk: flat: root disks do not boot images that "
+            "agent-circus loads with msb load. Use docker_disk for docker, and "
+            'a plain size such as "16G" for more root space.'
         )
     docker_disk = raw.get("docker_disk")
     if docker_disk is not None and (
@@ -2378,6 +2259,121 @@ def _parse_hosts(raw: Any) -> HostsConfig | None:
     return HostsConfig(patterns=tuple(patterns), file=file)
 
 
+def _parse_harness_installer(raw: Any) -> HarnessInstallerConfig:
+    """Parse the ``[harnesses.installer]`` table.
+
+    :param raw: Raw table, or ``None`` when absent.
+    :returns: The parsed installer settings.
+    :raises ConfigurationError: When the table or one of its values has
+        a wrong type.
+    """
+    if raw is None:
+        return HarnessInstallerConfig()
+    if not isinstance(raw, dict):
+        raise ConfigurationError("harnesses.installer must be a table")
+    _reject_unknown_keys(raw, "harnesses.installer", ("memory", "cpus", "root_disk"))
+    memory = raw.get("memory", DEFAULT_INSTALLER_MEMORY)
+    if not isinstance(memory, str) or not memory:
+        raise ConfigurationError(
+            "harnesses.installer.memory must be a non-empty string"
+        )
+    cpus = raw.get("cpus", DEFAULT_INSTALLER_CPUS)
+    if isinstance(cpus, bool) or not isinstance(cpus, int) or cpus <= 0:
+        raise ConfigurationError("harnesses.installer.cpus must be a positive integer")
+    root_disk = raw.get("root_disk", DEFAULT_INSTALLER_ROOT_DISK)
+    if not isinstance(root_disk, str) or not root_disk:
+        raise ConfigurationError(
+            "harnesses.installer.root_disk must be a non-empty string"
+        )
+    if root_disk.startswith("flat:"):
+        raise ConfigurationError(
+            "harnesses.installer.root_disk: flat: root disks do not boot "
+            "images that agent-circus loads with msb load. Use docker_disk "
+            'for docker, and a plain size such as "16G" for more root space.'
+        )
+    return HarnessInstallerConfig(memory=memory, cpus=cpus, root_disk=root_disk)
+
+
+def _parse_harness_versions(raw: Any, name: str) -> dict[str, str]:
+    """Parse the ``[harnesses.<name>.versions]`` table.
+
+    :param raw: Raw table, or ``None`` when absent.
+    :param name: Harness name, used in error messages.
+    :returns: Version key -> version.
+    :raises ConfigurationError: When the table, a key, or a value has a
+        wrong type or format.
+    """
+    if raw is None:
+        return {}
+    if not isinstance(raw, dict):
+        raise ConfigurationError(f"harnesses.{name}.versions must be a table")
+    versions: dict[str, str] = {}
+    for key, value in raw.items():
+        if not isinstance(key, str) or not VERSION_KEY_PATTERN.fullmatch(key):
+            raise ConfigurationError(
+                f"harnesses.{name}.versions.{key} is not a valid version key"
+            )
+        if not isinstance(value, str) or not VERSION_VALUE_PATTERN.fullmatch(value):
+            raise ConfigurationError(
+                f"harnesses.{name}.versions.{key} must be a version such as "
+                '"1.2.3" or "latest"'
+            )
+        versions[key] = value
+    return versions
+
+
+def _parse_harnesses(raw: Any) -> HarnessesConfig:
+    """Parse the ``[harnesses]`` table.
+
+    Every key except ``enabled`` and ``installer`` is a harness name;
+    its table holds the version pins of that harness.
+
+    :param raw: Raw table, or ``None`` when absent.
+    :returns: The parsed harness selection.
+    :raises ConfigurationError: When the table, a name, or a pin has a
+        wrong type or format.
+    """
+    if raw is None:
+        return HarnessesConfig()
+    if not isinstance(raw, dict):
+        raise ConfigurationError("harnesses must be a table")
+    enabled_raw = raw.get("enabled", list(DEFAULT_HARNESSES))
+    if not isinstance(enabled_raw, list) or not all(
+        isinstance(name, str) for name in enabled_raw
+    ):
+        raise ConfigurationError("harnesses.enabled must be a list of harness names")
+    seen: set[str] = set()
+    enabled: list[str] = []
+    for name in enabled_raw:
+        if not HARNESS_NAME_PATTERN.fullmatch(name):
+            raise ConfigurationError(
+                f"harnesses.enabled lists {name!r}, which is not a valid harness name"
+            )
+        if name in RESERVED_HARNESS_NAMES:
+            raise ConfigurationError(
+                f"harnesses.enabled lists {name!r}, which is a reserved name"
+            )
+        if name in seen:
+            raise ConfigurationError(f"harnesses.enabled lists {name!r} twice")
+        seen.add(name)
+        enabled.append(name)
+    pins: dict[str, dict[str, str]] = {}
+    for key, value in raw.items():
+        if key in RESERVED_HARNESS_NAMES:
+            continue
+        if not HARNESS_NAME_PATTERN.fullmatch(key):
+            raise ConfigurationError(f"harnesses.{key} is not a valid harness name")
+        if not isinstance(value, dict):
+            raise ConfigurationError(f"harnesses.{key} must be a table")
+        _reject_unknown_keys(value, f"harnesses.{key}", ("versions",))
+        pins[key] = _parse_harness_versions(value.get("versions"), key)
+    return HarnessesConfig(
+        enabled=tuple(enabled),
+        pins=pins,
+        installer=_parse_harness_installer(raw.get("installer")),
+    )
+
+
 def _reject_unknown_keys(
     raw: dict[str, Any], label: str, known: frozenset[str] | tuple[str, ...]
 ) -> None:
@@ -2575,6 +2571,7 @@ def parse_config(config: dict[str, Any]) -> AgentCircusConfig:
         ),
         git=git,
         uv=_parse_uv(config.get("uv")),
+        harnesses=_parse_harnesses(config.get("harnesses")),
         shadow=parse_shadow_paths(config.get("shadow")),
         ssh=_parse_ssh(config.get("ssh")),
         hosts=_parse_hosts(config.get("hosts")),

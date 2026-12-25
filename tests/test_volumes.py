@@ -129,12 +129,10 @@ def test_volumes_unparsable_output_is_a_clean_error(tmp_path, fake_msb, monkeypa
     """A ConfigurationError from the parser exits cleanly (no traceback)."""
     from agent_circus.exceptions import ConfigurationError
 
-    fake_msb["stdout"] = ""
-
-    def parse(_stdout):
+    def broken_list_volumes(self):
         raise ConfigurationError("Unexpected msb volume list output shape")
 
-    monkeypatch.setattr("agent_circus.cli.parse_volume_list_output", parse)
+    monkeypatch.setattr(type(fake_msb["gateway"]), "list_volumes", broken_list_volumes)
     result = runner.invoke(app, ["volumes", "--workspace", str(tmp_path)])
     assert result.exit_code == 1
     assert "Error:" in result.output
@@ -143,14 +141,10 @@ def test_volumes_unparsable_output_is_a_clean_error(tmp_path, fake_msb, monkeypa
 def test_volumes_msb_command_error_exits_nonzero(tmp_path, fake_msb, monkeypatch):
     from agent_circus.exceptions import MsbCommandError
 
-    fake_msb["stdout"] = ""
-
-    def run(args, **kwargs):
+    def failing_list_volumes(self):
         raise MsbCommandError("msb volume list failed", returncode=1, stderr="boom")
 
-    monkeypatch.setattr(
-        "agent_circus.cli.MsbInvoker", lambda binary: type("I", (), {"run": run})
-    )
+    monkeypatch.setattr(type(fake_msb["gateway"]), "list_volumes", failing_list_volumes)
     result = runner.invoke(app, ["volumes", "--workspace", str(tmp_path)])
     assert result.exit_code == 1
     assert "Error:" in result.output

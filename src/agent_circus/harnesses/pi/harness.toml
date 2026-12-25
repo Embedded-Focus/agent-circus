@@ -1,0 +1,33 @@
+# Pi with the pi-acp ACP adapter.
+name = "pi"
+description = "Pi coding agent with the pi-acp ACP adapter"
+image_api = "1"
+
+[install]
+file = "install.sh"
+
+# Default versions. Keep them equal to the dependencies in package.json.
+[versions]
+pi = "1.11.0"
+pi-acp = "0.0.36"
+
+[commands]
+pi = "node_modules/.bin/pi"
+pi-acp = "node_modules/.bin/pi-acp"
+
+# Copied into the guest after each boot or start; guest edits are lost.
+[[config_copies]]
+host = "~/.pi/agent/settings.json"
+guest = "/root/.pi/agent/settings.json"
+
+[[config_copies]]
+host = "~/.pi/agent/models.json"
+guest = "/root/.pi/agent/models.json"
+
+# Read-only skill mounts; the system skill store is not affected.
+[[skill_mounts]]
+host = "~/.pi/agent/skills"
+guest = "/root/.pi/agent/skills"
+
+[check]
+command = ["pi", "--version"]

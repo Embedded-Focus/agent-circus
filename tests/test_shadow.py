@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import cast
 
 import pytest
+from conftest import CallsGateway
 
 from agent_circus.cli import _ensure_shadow_masks, _verify_shadow_masks
 from agent_circus.config import (
@@ -25,11 +26,38 @@ from agent_circus.config import (
 from agent_circus.drift import shadow_mask_problems
 from agent_circus.exceptions import ConfigurationError
 from agent_circus.msb import MsbInvoker
+from agent_circus.msb_sdk import ExecOutcome, MsbGateway
 from agent_circus.sandbox import (
     build_inspect_args,
     build_run_args,
     parse_inspect_mask_mounts,
 )
+
+
+class GatewayFromInvoker(CallsGateway):
+    """Gateway fake that serves the saved config from a scripted invoker.
+
+    The shadow check reads the saved config through the gateway and the
+    live config (running sandbox) through the invoker; this adapter
+    keeps both answers on the scripted invoker document.
+    """
+
+    def __init__(self, invoker: MsbInvoker) -> None:
+        super().__init__(invoker.run)
+
+    async def saved_config(self, name: str) -> str:
+        return self._run(["inspect", name, "--format", "json"]).stdout
+
+    async def exec(self, name, command, **kwargs):
+        return ExecOutcome(exit_code=0, stdout="", stderr="")
+
+    async def list_sandboxes(self, *, running_only: bool = False):
+        return []
+
+
+def _gateway(invoker: MsbInvoker) -> MsbGateway:
+    """Return the gateway fake for a scripted invoker."""
+    return cast(MsbGateway, GatewayFromInvoker(invoker))
 
 
 def shadow_config(**overrides) -> dict:
@@ -198,7 +226,8 @@ def test_resolve_shadow_masks_sees_harness_config_mounts(
 ) -> None:
     """The mask source must stay outside the automatic mounts too."""
     (tmp_path / ".env").write_text("SECRET=1", encoding="utf-8")
-    import agent_circus.config as config_module
+    import agent_circus.harness as harness_module
+    from agent_circus.harness import select_harnesses
 
     # XDG_STATE_HOME under ~/.codex: the launch path shares that
     # directory with the guest, so the source would be exposed.
@@ -206,24 +235,31 @@ def test_resolve_shadow_masks_sees_harness_config_mounts(
     state = home / ".codex" / "state"
     monkeypatch.setenv("XDG_STATE_HOME", str(state))
     monkeypatch.setattr(
-        config_module,
+        harness_module,
         "resolve_agent_config_mounts",
-        lambda **_kwargs: [(str(home / ".codex"), "/root/.codex")],
+        lambda *_args, **_kwargs: [(str(home / ".codex"), "/root/.codex")],
     )
     config = parse_config(shadow_config())
+    harnesses = select_harnesses(config.harnesses, tmp_path)
     with pytest.raises(ConfigurationError, match="inside the mounted share"):
         resolve_shadow_masks(
             config,
             tmp_path,
-            shares=config_module.collect_sandbox_mounts(config, tmp_path, create=False),
+            shares=harness_module.collect_sandbox_mounts(
+                config, tmp_path, harnesses, create=False
+            ),
         )
 
 
 def test_collect_sandbox_mounts_combines_all_shares(tmp_path: Path) -> None:
-    import agent_circus.config as config_module
+    import agent_circus.harness as harness_module
+    from agent_circus.harness import select_harnesses
 
     config = parse_config({"git": {"worktree_mirror": False}})
-    mounts = config_module.collect_sandbox_mounts(config, tmp_path, create=False)
+    harnesses = select_harnesses(config.harnesses, tmp_path)
+    mounts = harness_module.collect_sandbox_mounts(
+        config, tmp_path, harnesses, create=False
+    )
     assert (str(tmp_path), "/workspace") in mounts
     # The harness and skill resolvers contribute nothing in the test
     # environment; every entry must still be a (host, guest-spec) pair.
@@ -390,6 +426,7 @@ def test_verify_shadow_masks_rejects_active_only_output_for_stopped(
     with pytest.raises(ConfigurationError, match="cannot verify the shadow masks"):
         _verify_shadow_masks(
             invoker,
+            _gateway(invoker),
             parse_config(shadow_config()),
             "agents-x",
             tmp_path,
@@ -651,7 +688,12 @@ def test_ensure_shadow_masks_passes_when_mask_is_mounted(tmp_path: Path) -> None
         MsbInvoker, invoker_with_masks(SOURCE, "/workspace/.env", readonly=True)
     )
     _ensure_shadow_masks(
-        invoker, parse_config(shadow_config()), "agents-x", tmp_path, running=True
+        invoker,
+        _gateway(invoker),
+        parse_config(shadow_config()),
+        "agents-x",
+        tmp_path,
+        running=True,
     )
 
 
@@ -663,6 +705,7 @@ def test_ensure_shadow_masks_fails_when_mask_is_missing(tmp_path: Path) -> None:
     with pytest.raises(typer.Exit):
         _ensure_shadow_masks(
             invoker,
+            _gateway(invoker),
             parse_config(shadow_config()),
             "agents-x",
             tmp_path,
@@ -677,6 +720,7 @@ def test_verify_shadow_masks_raises_configuration_error(tmp_path: Path) -> None:
     with pytest.raises(ConfigurationError, match="does not shadow"):
         _verify_shadow_masks(
             invoker,
+            _gateway(invoker),
             parse_config(shadow_config()),
             "agents-x",
             tmp_path,
@@ -698,6 +742,7 @@ def test_verify_shadow_masks_reads_active_mounts_when_running(
     invoker = cast(MsbInvoker, FakeInspectInvoker(document))
     _verify_shadow_masks(
         invoker,
+        _gateway(invoker),
         parse_config(shadow_config()),
         "agents-x",
         tmp_path,
@@ -708,6 +753,7 @@ def test_verify_shadow_masks_reads_active_mounts_when_running(
     with pytest.raises(ConfigurationError, match="does not shadow"):
         _verify_shadow_masks(
             invoker,
+            _gateway(invoker),
             parse_config(shadow_config()),
             "agents-x",
             tmp_path,
@@ -726,6 +772,7 @@ def test_verify_shadow_masks_fails_when_inspect_is_unreadable_and_masking_reques
     with pytest.raises(ConfigurationError, match="cannot verify the shadow masks"):
         _verify_shadow_masks(
             cast(MsbInvoker, BrokenInvoker()),
+            _gateway(cast(MsbInvoker, BrokenInvoker())),
             parse_config(shadow_config()),
             "agents-x",
             tmp_path,
@@ -744,6 +791,7 @@ def test_verify_shadow_masks_skips_inspect_errors_without_shadow_config(
     with caplog.at_level(logging.DEBUG, logger="agent_circus.cli"):
         _verify_shadow_masks(
             cast(MsbInvoker, BrokenInvoker()),
+            _gateway(cast(MsbInvoker, BrokenInvoker())),
             parse_config({"git": {"worktree_mirror": False}}),
             "agents-x",
             tmp_path,
@@ -762,6 +810,7 @@ def test_verify_shadow_masks_warns_on_stale_mask(
     with caplog.at_level(logging.WARNING, logger="agent_circus.cli"):
         _verify_shadow_masks(
             invoker,
+            _gateway(invoker),
             parse_config({"git": {"worktree_mirror": False}}),
             "agents-x",
             tmp_path,

@@ -1,0 +1,32 @@
+# Mistral Vibe, which has ACP support built in.
+name = "mistral-vibe"
+description = "Mistral Vibe coding agent CLI"
+image_api = "1"
+
+[install]
+file = "install.sh"
+
+# Default versions. Keep them equal to the dependency in pyproject.toml.
+[versions]
+mistral-vibe = "3.2.9"
+
+[commands]
+vibe = ".venv/bin/vibe"
+vibe-acp = ".venv/bin/vibe-acp"
+
+# Read-write, so credential writes reach the host. The guest has no OS
+# keyring, so Vibe keeps credentials in ~/.vibe/.env; config.toml lives
+# in the same folder.
+[[config_mounts]]
+host = "~/.vibe"
+guest = "/root/.vibe"
+
+# Read-only skill mounts; the system skill store is not affected. Vibe
+# also reads ~/.agents/skills, which already carries the read-only
+# system skill store mount and must not be listed here.
+[[skill_mounts]]
+host = "~/.vibe/skills"
+guest = "/root/.vibe/skills"
+
+[check]
+command = ["vibe", "--version"]
