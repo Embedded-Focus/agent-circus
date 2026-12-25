@@ -8,7 +8,7 @@ file = "install.sh"
 
 # Default versions. Keep them equal to the dependencies in package.json.
 [versions]
-claude-code = "2.1.356"
+claude-code = "2.1.358"
 claude-agent-acp = "0.119.2"
 
 [commands]

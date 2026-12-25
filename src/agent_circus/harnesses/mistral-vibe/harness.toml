@@ -8,7 +8,7 @@ file = "install.sh"
 
 # Default versions. Keep them equal to the dependency in pyproject.toml.
 [versions]
-mistral-vibe = "3.2.8"
+mistral-vibe = "3.2.9"
 
 [commands]
 vibe = ".venv/bin/vibe"
