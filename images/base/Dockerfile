@@ -8,10 +8,10 @@
 # Per-arch digests if you prefer a single-platform pin:
 #   amd64: sha256:18f03e4b532a63baf09809fe8349c2171807f1818cb6c5230fb12aecd5beda65
 #   arm64: sha256:3591f3d5d65d087d01271d05ee93b6ee693c05a27b7cf80b4de363a1a9c13954
-FROM docker.io/library/node:26-slim@sha256:d1bc497dd8ceb2b022365a924f667bca16d1cfe64079911ede70f426a8346818
+FROM docker.io/library/node:26-slim@sha256:a74d637856659a6f5bb7e8e815a0c9c0be1901711ae0d0279c1e8a53e8d0c27e
 
 # uv, pinned to the 0.13.6 multi-arch image digest
-COPY --from=ghcr.io/astral-sh/uv:0.13.15@sha256:9e1afff0fa28872489c48436636abdb8b81f1a7cb4ad2052e73cb28b834f0027 \
+COPY --from=ghcr.io/astral-sh/uv:0.14.0@sha256:63f073253f2826c7776cfd6072c08003422c4ada0ed87c7edc734ad2358f2c7f \
     /uv /uvx /usr/local/bin/
 
 # Docker runtime (dockerd + docker CLI + docker-init/docker-proxy +
@@ -20,9 +20,9 @@ COPY --from=ghcr.io/astral-sh/uv:0.13.15@sha256:9e1afff0fa28872489c48436636abdb8
 # dockerd 27.x embeds containerd, so the containerd binary itself is not
 # needed (upstream excludes it from dind too). The dind helper script and the
 # alpine-oriented entrypoint are removed again right below.
-COPY --from=docker.io/library/docker:29.10.2-dind@sha256:ff6bd2b68a433ad63bb88db1db2087d0e6d1a5a913b3ca42dfe3cb3bd6475881 \
+COPY --from=docker.io/library/docker:29.10.2-dind@sha256:2e5afaf0dca61bfd7da2939d4d446772b9fdcd2f9da0d18a4613d4a454dfb30c \
     /usr/local/bin/ /usr/local/bin/
-COPY --from=docker.io/library/docker:29.10.2-dind@sha256:ff6bd2b68a433ad63bb88db1db2087d0e6d1a5a913b3ca42dfe3cb3bd6475881 \
+COPY --from=docker.io/library/docker:29.10.2-dind@sha256:2e5afaf0dca61bfd7da2939d4d446772b9fdcd2f9da0d18a4613d4a454dfb30c \
     /usr/local/libexec/docker/cli-plugins/ /usr/local/libexec/docker/cli-plugins/
 
 # Runtime dependencies for dockerd (mirrors the upstream dind image's dep
@@ -213,7 +213,7 @@ ENV S6_CMD_WAIT_FOR_SERVICES_MAXTIME=0
 # The npm download cache (/root/.npm) lives in a build cache mount, so it
 # never ends up in the image.
 RUN --mount=type=cache,target=/root/.npm \
-    npm install --global skills@1.11.0 \
+    npm install --global skills@1.12.2 \
     && skills --version >/dev/null
 
 # Empty mount point for the harness layers that agent-circus adds below
