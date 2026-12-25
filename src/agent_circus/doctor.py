@@ -53,6 +53,7 @@ from .config import (
 )
 from .daemons import build_status_script, parse_status_output
 from .drift import (
+    data_store_drift_problems,
     disk_drift_problems,
     host_cas_drift,
     missing_agent_config_mounts,
@@ -115,6 +116,7 @@ from .sandbox import (
     parse_inspect_bind_mounts,
     parse_inspect_disk_config,
     parse_inspect_mask_mounts,
+    parse_inspect_named_volumes,
     parse_inspect_ports_ordered,
     router_forward,
     sandbox_image,
@@ -1312,7 +1314,12 @@ async def _collect_sandbox_results(context: DoctorContext) -> list[DoctorResult]
         check_sandbox_state(name, sandbox),
         check_sandbox_image(name, sandbox, context.image_tag),
         check_sandbox_ports(context.config, context.published_ports),
-        check_sandbox_disks(context.config, name, context.saved_config),
+        check_sandbox_disks(
+            context.config,
+            name,
+            context.saved_config,
+            data_stores_complete=context.harnesses is not None,
+        ),
         check_sandbox_mounts(
             context.config,
             context.workspace,
@@ -1910,17 +1917,22 @@ def check_sandbox_disks(
     config: AgentCircusConfig,
     name: str,
     inspect_output: str | None,
+    *,
+    data_stores_complete: bool = True,
 ) -> DoctorResult:
     """Compare the sandbox's disks with the configured disk settings.
 
-    Uses the same comparison as the ``up``/``start`` drift warning
-    (:func:`disk_drift_problems`). Drift warns, because disks are fixed
-    at sandbox creation.
+    Uses the same comparisons as the ``up``/``start`` drift warning
+    (:func:`disk_drift_problems` and :func:`data_store_drift_problems`).
+    Drift warns, because disks are fixed at sandbox creation.
 
     :param config: Resolved agent-circus configuration.
-    :param name: Sandbox name (for the expected docker volume name).
+    :param name: Sandbox name (for the expected volume names).
     :param inspect_output: Raw ``msb inspect`` output, or ``None`` when
         the inspect failed.
+    :param data_stores_complete: Whether *config* includes every selected
+        harness data store. When the harness selection failed the
+        configuration is incomplete, so data store drift is skipped.
     :returns: The ``sandbox.disks`` result.
     """
     if inspect_output is None:
@@ -1929,6 +1941,7 @@ def check_sandbox_disks(
         )
     try:
         guest = parse_inspect_disk_config(inspect_output)
+        mounted = parse_inspect_named_volumes(inspect_output)
     except (MsbCommandError, ConfigurationError) as e:
         return DoctorResult(
             "sandbox.disks",
@@ -1937,6 +1950,8 @@ def check_sandbox_disks(
             detail=safe_error_detail(e),
         )
     problems = disk_drift_problems(config, name, guest)
+    if data_stores_complete:
+        problems.extend(data_store_drift_problems(config, name, mounted))
     if not problems:
         return DoctorResult(
             "sandbox.disks", DoctorStatus.PASS, "Disk settings match the configuration."
@@ -1947,8 +1962,8 @@ def check_sandbox_disks(
         "Disk settings of the sandbox differ from the configuration.",
         detail="\n".join(problems)
         + "\nDisks are fixed at sandbox creation; removing the sandbox "
-        "deletes a private docker data disk (a persistent docker volume "
-        "is kept).",
+        "deletes a private docker data disk. A persistent docker volume and "
+        "data stores are kept.",
         remedy="Remove and re-create it to apply: agent-circus rm -f && "
         "agent-circus up",
     )

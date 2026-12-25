@@ -18,8 +18,10 @@ import os
 from pathlib import Path
 
 from .config import (
+    DATA_VOLUME_INFIX,
     ROUTER_GUEST_PORT,
     AgentCircusConfig,
+    data_volume_name,
     docker_volume_name_for_sandbox,
     mask_guest_targets,
     shadow_source_file,
@@ -156,6 +158,45 @@ def disk_drift_problems(
             f"root disk is {guest.root_disk_size_mib} MiB, smaller than the "
             f"configured {requested_size_mib} MiB"
         )
+    return problems
+
+
+def data_store_drift_problems(
+    config: AgentCircusConfig, name: str, mounted: dict[str, str]
+) -> list[str]:
+    """Compare configured data stores with a sandbox's named volume mounts.
+
+    :param config: Resolved agent-circus configuration, with harness stores
+        merged into it.
+    :param name: Sandbox name (for the expected data store volume names).
+    :param mounted: Guest path to volume name mapping from
+        :func:`agent_circus.sandbox.parse_inspect_named_volumes`.
+    :returns: Human-readable problem descriptions; empty when the sandbox
+        matches the configuration.
+    """
+    problems: list[str] = []
+    configured = {
+        data_volume_name(name, store.name): store for store in config.data_stores
+    }
+    for store in config.data_stores:
+        volume = data_volume_name(name, store.name)
+        if mounted.get(store.mount_path) != volume:
+            problems.append(
+                f"data store {store.name} is not mounted at {store.mount_path}"
+            )
+    prefix = f"{name}{DATA_VOLUME_INFIX}"
+    reported: set[str] = set()
+    for volume in mounted.values():
+        if (
+            volume.startswith(prefix)
+            and volume not in configured
+            and volume not in reported
+        ):
+            reported.add(volume)
+            problems.append(
+                f"the sandbox still mounts the data store volume {volume}, "
+                "which is not configured"
+            )
     return problems
 
 

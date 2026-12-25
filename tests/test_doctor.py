@@ -16,6 +16,7 @@ from agent_circus.config import (
     ROUTER_GUEST_PORT,
     AgentCircusConfig,
     parse_config,
+    sandbox_name_for_workspace,
 )
 from agent_circus.doctor import (
     CHECK_ORDER,
@@ -1303,13 +1304,14 @@ def test_collect_results_skips_config_dependent_checks_on_bad_config(
 import json as _json
 
 
-def inspect_document(*, ports=(), binds=(), root_disk=None, owned=()):
+def inspect_document(*, ports=(), binds=(), root_disk=None, owned=(), named=()):
     """Build an ``msb inspect`` JSON document for tests.
 
     :param ports: ``(host_bind, host_port, guest_port, protocol)`` tuples.
     :param binds: ``(host, guest)`` bind mounts.
     :param root_disk: ``{"kind": ..., "size_mib": ...}`` or None.
     :param owned: ``(guest, capacity_mib)`` owned disk mounts.
+    :param named: ``(guest, name)`` named volume mounts.
     """
     mount_entries = [
         {"type": "Bind", "host": host, "guest": guest} for host, guest in binds
@@ -1321,6 +1323,9 @@ def inspect_document(*, ports=(), binds=(), root_disk=None, owned=()):
             "storage": {"kind": "disk", "capacity_mib": capacity},
         }
         for guest, capacity in owned
+    ]
+    mount_entries += [
+        {"type": "Named", "guest": guest, "name": name} for guest, name in named
     ]
     spec: dict = {"mounts": mount_entries}
     if root_disk is not None:
@@ -1697,6 +1702,118 @@ def test_sandbox_port_disk_and_mount_drift_warn_with_recreate_remedy(
     assert "rm -f" in field(by_id["sandbox.disks"], "remedy")
     assert by_id["sandbox.mounts"].status is WARN
     assert "worktree mirror" in field(by_id["sandbox.mounts"], "detail")
+
+
+DATA_STORE_CONFIG = (
+    '[[data_stores]]\nname = "home"\nmount_path = "/var/lib/hermes"\nsize = "10G"\n'
+)
+NO_DATA_STORES_CONFIG = "[git]\nworktree_mirror = false\n"
+
+
+def test_sandbox_disks_warns_on_missing_data_store(tmp_path, monkeypatch):
+    invoker = ScriptedMsb(
+        inspect_json=inspect_document(
+            binds=[(str(tmp_path), "/workspace")],
+            root_disk={"kind": "managed", "size_mib": 4096},
+        )
+    )
+    context = make_sandbox_context(
+        tmp_path, monkeypatch, invoker, config_text=DATA_STORE_CONFIG
+    )
+    results = collect_sandbox(context)
+    disks = {r.check_id: r for r in results}["sandbox.disks"]
+    assert disks.status is WARN
+    detail = field(disks, "detail")
+    assert "data store home is not mounted at /var/lib/hermes" in detail
+    assert "agent-circus rm -f && agent-circus up" in field(disks, "remedy")
+    assert "data stores are kept" in detail
+
+
+def test_sandbox_disks_warns_on_stale_data_store_volume(tmp_path, monkeypatch):
+    name = sandbox_name_for_workspace(tmp_path)
+    invoker = ScriptedMsb(
+        inspect_json=inspect_document(
+            binds=[(str(tmp_path), "/workspace")],
+            root_disk={"kind": "managed", "size_mib": 4096},
+            named=[("/var/lib/old", f"{name}.data.old")],
+        )
+    )
+    context = make_sandbox_context(
+        tmp_path,
+        monkeypatch,
+        invoker,
+        config_text=NO_DATA_STORES_CONFIG,
+    )
+    results = collect_sandbox(context)
+    disks = {r.check_id: r for r in results}["sandbox.disks"]
+    assert disks.status is WARN
+    detail = field(disks, "detail")
+    assert (
+        f"the sandbox still mounts the data store volume {name}.data.old, "
+        "which is not configured" in detail
+    )
+    assert "agent-circus rm -f && agent-circus up" in field(disks, "remedy")
+    assert "data stores are kept" in detail
+
+
+def test_sandbox_disks_warns_on_changed_data_store_mount_path(tmp_path, monkeypatch):
+    name = sandbox_name_for_workspace(tmp_path)
+    invoker = ScriptedMsb(
+        inspect_json=inspect_document(
+            binds=[(str(tmp_path), "/workspace")],
+            root_disk={"kind": "managed", "size_mib": 4096},
+            named=[("/var/lib/old", f"{name}.data.home")],
+        )
+    )
+    context = make_sandbox_context(
+        tmp_path, monkeypatch, invoker, config_text=DATA_STORE_CONFIG
+    )
+    results = collect_sandbox(context)
+    disks = {r.check_id: r for r in results}["sandbox.disks"]
+    assert disks.status is WARN
+    assert "data store home is not mounted at /var/lib/hermes" in field(disks, "detail")
+
+
+def test_sandbox_disks_passes_without_data_stores(tmp_path, monkeypatch):
+    invoker = ScriptedMsb(
+        inspect_json=inspect_document(
+            binds=[(str(tmp_path), "/workspace")],
+            root_disk={"kind": "managed", "size_mib": 4096},
+        )
+    )
+    context = make_sandbox_context(
+        tmp_path,
+        monkeypatch,
+        invoker,
+        config_text=NO_DATA_STORES_CONFIG,
+    )
+    results = collect_sandbox(context)
+    disks = {r.check_id: r for r in results}["sandbox.disks"]
+    assert disks.status is PASS
+
+
+def test_sandbox_disks_ignores_unconfigured_stores_when_harness_fails(
+    tmp_path, monkeypatch
+):
+    name = sandbox_name_for_workspace(tmp_path)
+    invoker = ScriptedMsb(
+        inspect_json=inspect_document(
+            binds=[(str(tmp_path), "/workspace")],
+            root_disk={"kind": "managed", "size_mib": 4096},
+            named=[
+                ("/var/lib/hermes", f"{name}.data.home"),
+                ("/var/lib/harness", f"{name}.data.harness-home"),
+            ],
+        )
+    )
+    config_text = DATA_STORE_CONFIG + '[harnesses]\nenabled = ["missing"]\n'
+    context = make_sandbox_context(
+        tmp_path, monkeypatch, invoker, config_text=config_text
+    )
+    results = collect_sandbox(context)
+    disks = {r.check_id: r for r in results}["sandbox.disks"]
+    assert disks.status is PASS
+    assert "not configured" not in (disks.detail or "")
 
 
 def test_sandbox_mounts_warn_on_missing_agent_config_mount(tmp_path, monkeypatch):

@@ -98,6 +98,7 @@ from .dashboard import DashboardCollector
 from .dashboard_http import DashboardApp
 from .doctor import skill_link_inputs
 from .drift import (
+    data_store_drift_problems,
     disk_drift_problems,
     host_cas_drift,
     missing_agent_config_mounts,
@@ -2976,6 +2977,7 @@ def _warn_on_disk_drift(
     """
     try:
         guest = parse_inspect_disk_config(saved_config)
+        mounted = parse_inspect_named_volumes(saved_config)
     except (MsbCommandError, ConfigurationError) as e:
         logger.debug("Disk drift check for %s failed: %s", name, e)
         return
@@ -2992,14 +2994,15 @@ def _warn_on_disk_drift(
             name,
         )
     problems = disk_drift_problems(config, name, guest)
+    problems.extend(data_store_drift_problems(config, name, mounted))
     if not problems:
         return
     logger.warning(
         "Disk settings of sandbox %s differ from the configuration. Disks are "
         "fixed at sandbox creation, so the change is not applied to this "
         "sandbox. Remove and re-create it to apply (this deletes a private "
-        "docker data disk; a persistent docker volume is kept): "
-        "agent-circus rm -f && agent-circus up (%s).",
+        "docker data disk; a persistent docker volume and data stores are "
+        "kept): agent-circus rm -f && agent-circus up (%s).",
         name,
         "; ".join(problems),
     )

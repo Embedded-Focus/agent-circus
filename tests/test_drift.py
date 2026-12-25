@@ -19,6 +19,7 @@ from harness_helpers import builtin_selection
 
 from agent_circus.config import ROUTER_GUEST_PORT, parse_config
 from agent_circus.drift import (
+    data_store_drift_problems,
     disk_drift_problems,
     host_cas_drift,
     missing_agent_config_mounts,
@@ -33,6 +34,7 @@ from agent_circus.sandbox import (
     build_inspect_args,
     parse_inspect_bind_mounts,
     parse_inspect_disk_config,
+    parse_inspect_named_volumes,
 )
 
 MATCHING_PORTS = frozenset({("127.0.0.1", 8000, 8000, "tcp")})
@@ -103,6 +105,59 @@ def test_disk_drift_problems_reports_persist_volume_mismatch():
     )
     problems = disk_drift_problems(config, "agents-x", guest)
     assert any("agents-x-docker-wrong" in p for p in problems)
+
+
+# --- Data stores ---------------------------------------------------------------
+
+
+def _data_store_config():
+    return parse_config(
+        {
+            "data_stores": [
+                {
+                    "name": "hermes-home",
+                    "mount_path": "/var/lib/hermes",
+                    "size": "10G",
+                }
+            ]
+        }
+    )
+
+
+def test_data_store_drift_problems_empty_when_matching():
+    mounted = {
+        "/var/lib/hermes": "agents-x.data.hermes-home",
+        "/var/lib/docker": "agents-x-docker",
+    }
+    assert data_store_drift_problems(_data_store_config(), "agents-x", mounted) == []
+
+
+def test_data_store_drift_problems_reports_missing_store():
+    assert data_store_drift_problems(_data_store_config(), "agents-x", {}) == [
+        "data store hermes-home is not mounted at /var/lib/hermes"
+    ]
+
+
+def test_data_store_drift_problems_reports_stale_volume():
+    mounted = {"/var/lib/old": "agents-x.data.old"}
+    assert data_store_drift_problems(parse_config({}), "agents-x", mounted) == [
+        (
+            "the sandbox still mounts the data store volume agents-x.data.old, "
+            "which is not configured"
+        )
+    ]
+
+
+def test_data_store_drift_problems_reports_changed_mount_path():
+    mounted = {"/var/lib/old": "agents-x.data.hermes-home"}
+    assert data_store_drift_problems(_data_store_config(), "agents-x", mounted) == [
+        "data store hermes-home is not mounted at /var/lib/hermes"
+    ]
+
+
+def test_data_store_drift_problems_empty_without_stores():
+    mounted = {"/var/lib/docker": "agents-x-docker"}
+    assert data_store_drift_problems(parse_config({}), "agents-x", mounted) == []
 
 
 # --- Worktree mirror mount -------------------------------------------------------
@@ -359,6 +414,68 @@ def test_disk_rule_agrees_across_both_callers():
     )
     doctor_result = check_sandbox_disks(config, "agents-x", matching)
     assert doctor_result.status.value == "pass"
+
+
+def test_data_store_rule_agrees_across_both_callers():
+    from agent_circus.cli import _warn_on_disk_drift
+    from agent_circus.doctor import check_sandbox_disks
+
+    config = _data_store_config()
+    matching = json.dumps(
+        {
+            "config": {
+                "spec": {
+                    "root_disk": {"kind": "managed", "size_mib": 4096},
+                    "mounts": [
+                        {
+                            "type": "Bind",
+                            "host": "/host/project",
+                            "guest": "/workspace",
+                        },
+                        {
+                            "type": "Named",
+                            "name": "agents-x.data.hermes-home",
+                            "guest": "/var/lib/hermes",
+                        },
+                    ],
+                }
+            }
+        }
+    )
+    mounted = parse_inspect_named_volumes(matching)
+    assert data_store_drift_problems(config, "agents-x", mounted) == []
+    assert (
+        captured_cli_warnings(lambda: _warn_on_disk_drift(config, "agents-x", matching))
+        == []
+    )
+    doctor_result = check_sandbox_disks(config, "agents-x", matching)
+    assert doctor_result.status.value == "pass"
+
+    drifted = matching.replace("/var/lib/hermes", "/var/lib/old")
+    mounted = parse_inspect_named_volumes(drifted)
+    assert data_store_drift_problems(config, "agents-x", mounted) == [
+        "data store hermes-home is not mounted at /var/lib/hermes"
+    ]
+    records = captured_cli_warnings(
+        lambda: _warn_on_disk_drift(config, "agents-x", drifted)
+    )
+    assert records
+    message = records[-1].getMessage()
+    assert "agent-circus rm -f && agent-circus up" in message
+    assert "data stores are kept" in message
+    doctor_result = check_sandbox_disks(config, "agents-x", drifted)
+    assert doctor_result.status.value == "warn"
+    assert "data store hermes-home is not mounted at /var/lib/hermes" in field_text(
+        doctor_result.detail
+    )
+    assert "agent-circus rm -f && agent-circus up" in field_text(doctor_result.remedy)
+    assert "data stores are kept" in field_text(doctor_result.detail)
+
+
+def field_text(value: str | None) -> str:
+    """Return a doctor result field text, asserting that it is present."""
+    assert value is not None
+    return value
 
 
 def test_host_cas_rule_agrees_across_both_callers():

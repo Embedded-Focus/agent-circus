@@ -1171,6 +1171,91 @@ def disk_inspect(tmp_path: Path) -> str:
     )
 
 
+def named_volumes_inspect(tmp_path: Path, mounted: list[tuple[str, str]]) -> str:
+    """Build an inspect payload with named volumes as ``(guest, name)`` pairs."""
+    mounts: list[dict] = [
+        {"type": "Bind", "host": str(tmp_path), "guest": "/workspace"}
+    ]
+    for guest, name in mounted:
+        mounts.append({"type": "Named", "guest": guest, "name": name})
+    return json.dumps(
+        {
+            "config": {
+                "spec": {
+                    "root_disk": {"kind": "managed", "size_mib": 4096},
+                    "mounts": mounts,
+                }
+            }
+        }
+    )
+
+
+def _enable_data_store(
+    tmp_path: Path, name: str = "hermes-home", mount_path: str = "/var/lib/hermes"
+) -> None:
+    config_dir = tmp_path / ".agent-circus"
+    config_dir.mkdir(exist_ok=True)
+    (config_dir / "config.toml").write_bytes(
+        f"[[data_stores]]\nname = {name!r}\n"
+        f'mount_path = {mount_path!r}\nsize = "10G"\n'.encode()
+    )
+
+
+def test_up_warns_on_missing_data_store(tmp_path, fake_msb):
+    existing_workspace_project(fake_msb, tmp_path, status="Running")
+    _enable_data_store(tmp_path)
+    fake_msb["list_output"] = json.dumps(
+        [{"name": sandbox_name_for_workspace(tmp_path), "status": "Running"}]
+    )
+    fake_msb["inspect_json"] = named_volumes_inspect(tmp_path, [])
+    result = runner.invoke(app, ["up", "--workspace", str(tmp_path)])
+    assert result.exit_code == 0
+    assert "data store hermes-home is not mounted at /var/lib/hermes" in result.output
+    assert "agent-circus rm -f && agent-circus up" in result.output
+    assert "data stores are kept" in result.output
+
+
+def test_up_warns_on_stale_data_store_volume(tmp_path, fake_msb):
+    existing_workspace_project(fake_msb, tmp_path, status="Running")
+    name = sandbox_name_for_workspace(tmp_path)
+    fake_msb["list_output"] = json.dumps([{"name": name, "status": "Running"}])
+    fake_msb["inspect_json"] = named_volumes_inspect(
+        tmp_path, [("/var/lib/old", f"{name}.data.old")]
+    )
+    result = runner.invoke(app, ["up", "--workspace", str(tmp_path)])
+    assert result.exit_code == 0
+    assert (
+        f"the sandbox still mounts the data store volume {name}.data.old, "
+        "which is not configured" in result.output
+    )
+    assert "agent-circus rm -f && agent-circus up" in result.output
+    assert "data stores are kept" in result.output
+
+
+def test_up_warns_on_changed_data_store_mount_path(tmp_path, fake_msb):
+    existing_workspace_project(fake_msb, tmp_path, status="Running")
+    name = sandbox_name_for_workspace(tmp_path)
+    _enable_data_store(tmp_path)
+    fake_msb["list_output"] = json.dumps([{"name": name, "status": "Running"}])
+    fake_msb["inspect_json"] = named_volumes_inspect(
+        tmp_path, [("/var/lib/old", f"{name}.data.hermes-home")]
+    )
+    result = runner.invoke(app, ["up", "--workspace", str(tmp_path)])
+    assert result.exit_code == 0
+    assert "data store hermes-home is not mounted at /var/lib/hermes" in result.output
+    assert "agent-circus rm -f && agent-circus up" in result.output
+
+
+def test_up_does_not_warn_without_data_stores(tmp_path, fake_msb):
+    existing_workspace_project(fake_msb, tmp_path, status="Running")
+    name = sandbox_name_for_workspace(tmp_path)
+    fake_msb["list_output"] = json.dumps([{"name": name, "status": "Running"}])
+    fake_msb["inspect_json"] = named_volumes_inspect(tmp_path, [])
+    result = runner.invoke(app, ["up", "--workspace", str(tmp_path)])
+    assert result.exit_code == 0
+    assert "differ" not in result.output
+
+
 def test_up_warns_on_disk_drift_for_existing_sandbox(tmp_path, fake_msb):
     existing_workspace_project(fake_msb, tmp_path, status="Running")
     name = sandbox_name_for_workspace(tmp_path)
