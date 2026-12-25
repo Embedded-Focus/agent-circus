@@ -507,6 +507,24 @@ def test_remove_with_data_prompt_names_stores_and_aborts_on_no(tmp_path, fake_ms
     assert _volume_remove_calls(fake_msb) == []
 
 
+def test_remove_without_data_prompt_does_not_mention_data_stores(tmp_path, fake_msb):
+    name = "agents-a"
+    fake_msb["stdout"] = list_output(name)
+    fake_msb["inspect_outputs"] = {
+        name: inspect_with_named_volumes(Path("/somewhere/a"), ["agents-a.data.home"])
+    }
+
+    result = runner.invoke(
+        app,
+        ["remove", "--workspace", str(tmp_path), "a"],
+        input="n\n",
+    )
+
+    assert result.exit_code == 0
+    assert "Aborted." in result.output
+    assert "data store" not in result.output.lower()
+
+
 def test_remove_failure_deletes_no_data_store(tmp_path, fake_msb):
     name = "agents-a"
     fake_msb["stdout"] = list_output(name)
@@ -676,6 +694,19 @@ def test_destroy_with_data_prompt_names_stores_and_aborts_on_no(tmp_path, fake_m
     assert volume in result.output
     assert not [call for call in fake_msb["calls"] if call[0] == "remove"]
     assert _volume_remove_calls(fake_msb) == []
+
+
+def test_destroy_without_data_prompt_does_not_mention_data_stores(tmp_path, fake_msb):
+    name = existing_workspace_project(fake_msb, tmp_path)
+    fake_msb["inspect_json"] = inspect_with_named_volumes(
+        tmp_path, [f"{name}.data.home"]
+    )
+
+    result = runner.invoke(app, ["destroy", "--workspace", str(tmp_path)], input="n\n")
+
+    assert result.exit_code == 0
+    assert "Aborted." in result.output
+    assert "data store" not in result.output.lower()
 
 
 def test_destroy_failure_deletes_no_data_store(tmp_path, fake_msb):

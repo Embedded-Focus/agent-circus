@@ -291,6 +291,25 @@ def test_with_harnesses_rejects_overlap_between_harness_data_stores():
     )
 
 
+def test_with_harnesses_rejects_overlap_between_first_and_third_data_stores():
+    config = dataclasses.replace(
+        AgentCircusConfig(),
+        data_stores=(make_store("first", "/data/a"),),
+    )
+    harnesses = selection(
+        data_stores={
+            "alpha": (make_store("middle", "/data/b"),),
+            "beta": (make_store("third", "/data/a/x"),),
+        }
+    )
+    with pytest.raises(HarnessError) as excinfo:
+        with_harnesses(config, harnesses)
+    assert str(excinfo.value) == (
+        "Data store 'first' (project) and data store 'third' (harness beta) "
+        "have overlapping mount paths: /data/a and /data/a/x"
+    )
+
+
 def test_with_harnesses_replaced_harness_data_store_cannot_cause_overlap():
     config = dataclasses.replace(
         AgentCircusConfig(),
