@@ -270,6 +270,7 @@ scripts can rely on it.
 | `msb.runtime` | That the microsandbox runtime answers a sandbox list through the SDK; an incomplete runtime (no libkrunfw next to the binary) fails with a remedy. |
 | `msb.storage` | That msb can read its sandbox storage. Known permission problems fail. |
 | `harness.definitions` | That every enabled harness definition loads and every pin is valid. |
+| `harness.settings` | That every required harness setting of the enabled harnesses has a value. The detail lists each setting as set or not set and never shows a value. |
 | `image.base` | That a usable base image is stored (right reference, platform, and image-api version). |
 | `image.composite` | That the composite image of the current configuration is in the msb image cache. A missing image warns. The summary shows the tag. |
 | `ports.forwarded` | That configured host ports are free. Ports held by this workspace's own running sandbox do not warn. |

@@ -26,6 +26,7 @@ from agent_circus.doctor import (
     check_config_parse,
     check_config_paths,
     check_harness_definitions,
+    check_harness_settings,
     check_host_git,
     check_host_kvm,
     check_host_platform,
@@ -54,6 +55,7 @@ from agent_circus.exceptions import (
     MsbPathConflictError,
     MsbPathNotFoundError,
 )
+from agent_circus.harness import select_harnesses
 from agent_circus.hostports import pick_free_port
 from agent_circus.msb import KvmProblem, MsbBinary, MsbCommandError
 from agent_circus.msb_sdk import ExecOutcome
@@ -398,6 +400,105 @@ def test_harness_definitions_skips_with_invalid_config():
     result = check_harness_definitions(None, None, None)
     assert result.status is SKIP
     assert result.summary == "Skipped: the configuration is invalid."
+
+
+@pytest.mark.parametrize(
+    ("config", "harnesses", "error"),
+    [
+        (None, None, None),
+        (AgentCircusConfig(), None, "harness error"),
+    ],
+)
+def test_check_harness_settings_skips_invalid_config_or_selection(
+    config, harnesses, error
+):
+    result = check_harness_settings(config, harnesses, error)
+    assert result.status is SKIP
+    assert result.summary == "Skipped: the harness selection is invalid."
+
+
+def test_check_harness_settings_passes_without_enabled_settings(tmp_path):
+    result = check_harness_settings(
+        AgentCircusConfig(), builtin_selection(tmp_path), None
+    )
+    assert result.status is PASS
+    assert result.summary == "No enabled harness has settings."
+    assert result.detail is None
+
+
+def test_check_harness_settings_passes_when_required_values_are_set(tmp_path):
+    write_definition(
+        tmp_path / ".agent-circus" / "harnesses",
+        "sample",
+        MINIMAL_HARNESS_TOML.format(name="sample")
+        + """[settings.model]
+description = "Model name"
+required = true
+
+[settings.public_url]
+description = "Public URL"
+default = "http://default"
+
+[settings.token]
+description = "Secret token"
+host_env = "SAMPLE_TOKEN"
+required = true
+""",
+    )
+    config = parse_config(
+        {
+            "harnesses": {
+                "enabled": ["sample"],
+                "sample": {"settings": {"model": "model-value"}},
+            }
+        }
+    )
+    selection = select_harnesses(config.harnesses, tmp_path)
+    result = check_harness_settings(
+        config, selection, None, environ={"SAMPLE_TOKEN": "host-secret"}
+    )
+    assert result.status is PASS
+    assert result.summary == "All required harness settings have a value."
+    assert result.detail == (
+        "sample.model: set\nsample.public_url: set\nsample.token: set"
+    )
+    assert "model-value" not in result.detail
+    assert "host-secret" not in result.detail
+    assert "http://default" not in result.detail
+
+
+def test_check_harness_settings_fails_when_required_value_is_missing(tmp_path):
+    write_definition(
+        tmp_path / ".agent-circus" / "harnesses",
+        "sample",
+        MINIMAL_HARNESS_TOML.format(name="sample")
+        + """[settings.model]
+description = "Model name"
+required = true
+
+[settings.public_url]
+description = "Public URL"
+
+[settings.token]
+description = "Secret token"
+host_env = "SAMPLE_TOKEN"
+required = true
+""",
+    )
+    config = parse_config({"harnesses": {"enabled": ["sample"]}})
+    selection = select_harnesses(config.harnesses, tmp_path)
+    result = check_harness_settings(config, selection, None, environ={})
+    assert result.status is FAIL
+    assert result.summary == "2 required harness setting(s) have no value."
+    assert result.detail == (
+        "sample.model: not set\nsample.public_url: not set\nsample.token: not set"
+    )
+
+
+def test_harness_settings_check_follows_definitions_in_check_order():
+    assert CHECK_ORDER.index("harness.settings") == (
+        CHECK_ORDER.index("harness.definitions") + 1
+    )
 
 
 def test_check_msb_binary_passes_with_verbose_path():

@@ -2622,9 +2622,25 @@ def harness_list(
         rows.append([status.name, source, enabled, versions, _layer_column(status)])
     typer.echo(_format_columns(rows))
     try:
-        select_harnesses(config.harnesses, workspace)
+        selection = select_harnesses(config.harnesses, workspace)
     except HarnessError as e:
         typer.echo(f"Warning: the harness selection is invalid: {e}")
+    else:
+        for selected in selection.harnesses:
+            if not selected.definition.settings:
+                continue
+            parts: list[str] = []
+            for setting in selected.definition.settings:
+                labels: list[str] = []
+                if setting.required:
+                    labels.append("required")
+                if setting.host_env is not None:
+                    labels.append(f"host variable {setting.host_env}")
+                if labels:
+                    parts.append(f"{setting.name} ({', '.join(labels)})")
+                else:
+                    parts.append(setting.name)
+            typer.echo(f"Settings of {selected.name}: {', '.join(parts)}")
     if base is None:
         typer.echo("No base image is stored yet. Run agent-circus harness install.")
 

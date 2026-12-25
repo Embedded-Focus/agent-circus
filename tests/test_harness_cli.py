@@ -390,6 +390,73 @@ def test_harness_list_shows_sources_and_layer_state(
     assert "user" in result.output
 
 
+def test_harness_list_prints_settings_line(tmp_path, monkeypatch):
+    from harness_helpers import MINIMAL_HARNESS_TOML, write_definition
+
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    config_dir = workspace / ".agent-circus"
+    config_dir.mkdir()
+    (config_dir / "config.toml").write_bytes(b'[harnesses]\nenabled = ["sample"]\n')
+    write_definition(
+        config_dir / "harnesses",
+        "sample",
+        MINIMAL_HARNESS_TOML.format(name="sample")
+        + """[settings.model]
+description = "Model name on the server"
+required = true
+
+[settings.public_url]
+description = "Address that browsers use"
+
+[settings.webapp_password]
+description = "Password of the web interface"
+host_env = "SAMPLE_WEBAPP_PASSWORD"
+required = true
+""",
+    )
+    environ = _environ(tmp_path)
+    for name, value in environ.items():
+        monkeypatch.setenv(name, value)
+
+    result = runner.invoke(app, ["harness", "list", "-w", str(workspace)])
+
+    assert result.exit_code == 0, result.output
+    assert (
+        "Settings of sample: model (required), public_url, "
+        "webapp_password (required, host variable SAMPLE_WEBAPP_PASSWORD)"
+        in result.output
+    )
+
+
+def test_harness_list_omits_settings_line_when_selection_invalid(tmp_path, monkeypatch):
+    from harness_helpers import MINIMAL_HARNESS_TOML, write_definition
+
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    config_dir = workspace / ".agent-circus"
+    config_dir.mkdir()
+    (config_dir / "config.toml").write_bytes(
+        b'[harnesses]\nenabled = ["sample"]\n[harnesses.sample.settings]\nnope = "x"\n'
+    )
+    write_definition(
+        config_dir / "harnesses",
+        "sample",
+        MINIMAL_HARNESS_TOML.format(name="sample")
+        + '[settings.model]\ndescription = "Model name"\n',
+    )
+    environ = _environ(tmp_path)
+    for name, value in environ.items():
+        monkeypatch.setenv(name, value)
+
+    result = runner.invoke(app, ["harness", "list", "-w", str(workspace)])
+
+    assert result.exit_code == 0, result.output
+    assert "Warning: the harness selection is invalid" in result.output
+    assert "not a setting of sample" in result.output
+    assert "Settings of" not in result.output
+
+
 def test_harness_list_shows_error_for_broken_definition_and_exits_zero(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

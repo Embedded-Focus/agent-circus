@@ -32,7 +32,7 @@ import platform as _platform
 import shutil
 import socket
 import subprocess
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
@@ -84,6 +84,7 @@ from .harness import (
     collect_sandbox_mounts,
     resolve_agent_config_mounts,
     resolve_agent_skill_mounts,
+    resolve_harness_settings,
     select_harnesses,
     with_harnesses,
 )
@@ -483,6 +484,59 @@ def check_harness_definitions(
     )
     return DoctorResult(
         "harness.definitions", DoctorStatus.PASS, f"Harnesses: {listed}."
+    )
+
+
+def check_harness_settings(
+    config: AgentCircusConfig | None,
+    harnesses: SelectedHarnesses | None,
+    harness_error: str | None,
+    environ: Mapping[str, str] | None = None,
+) -> DoctorResult:
+    """Report whether the selected harness settings have values.
+
+    The detail lists every setting of every enabled harness as ``set``
+    or ``not set``. It never shows a value, also not for a non-secret
+    setting, because a URL can contain a password.
+
+    :param config: The loaded configuration, or ``None`` when invalid.
+    :param harnesses: The selected harnesses, or ``None`` on failure.
+    :param harness_error: Sanitized harness selection error, if any.
+    :param environ: Host environment mapping for secret values,
+        defaults to :data:`os.environ`.
+    :returns: The ``harness.settings`` result.
+    """
+    if config is None or harnesses is None or harness_error is not None:
+        return skip_result(
+            "harness.settings", "Skipped: the harness selection is invalid."
+        )
+    if not any(selected.definition.settings for selected in harnesses.harnesses):
+        return DoctorResult(
+            "harness.settings",
+            DoctorStatus.PASS,
+            "No enabled harness has settings.",
+        )
+    values, missing = resolve_harness_settings(config.harnesses, harnesses, environ)
+    lines: list[str] = []
+    for selected in harnesses.harnesses:
+        resolved = values.get(selected.name, {})
+        for setting in selected.definition.settings:
+            state = "set" if setting.name in resolved else "not set"
+            lines.append(f"{selected.name}.{setting.name}: {state}")
+    detail = "\n".join(lines)
+    if missing:
+        count = sum(len(items) for items in missing.values())
+        return DoctorResult(
+            "harness.settings",
+            DoctorStatus.FAIL,
+            f"{count} required harness setting(s) have no value.",
+            detail=detail,
+        )
+    return DoctorResult(
+        "harness.settings",
+        DoctorStatus.PASS,
+        "All required harness settings have a value.",
+        detail=detail,
     )
 
 
@@ -1035,6 +1089,7 @@ CHECK_ORDER: tuple[str, ...] = (
     "host.kvm",
     "config.parse",
     "harness.definitions",
+    "harness.settings",
     "config.paths",
     "workspace.worktree",
     "workspace.worktrees",
@@ -1084,6 +1139,9 @@ async def collect_results(context: DoctorContext) -> tuple[DoctorResult, ...]:
         check_host_kvm(),
         check_config_parse(context.config, context.config_error),
         check_harness_definitions(
+            context.config, context.harnesses, context.harness_error
+        ),
+        check_harness_settings(
             context.config, context.harnesses, context.harness_error
         ),
     ]

@@ -5,6 +5,7 @@ from pathlib import Path
 from typing import Any, ClassVar, cast
 
 import pytest
+from harness_helpers import MINIMAL_HARNESS_TOML, write_definition
 from typer.testing import CliRunner
 
 import agent_circus.doctor as doctor_module
@@ -278,6 +279,79 @@ def test_doctor_json_warns_on_occupied_configured_port(doctor_env):
         assert str(host_port) in (forwarded["detail"] or "")
     finally:
         blocker.close()
+
+
+def test_doctor_harness_settings_never_shows_values(doctor_env, monkeypatch):
+    config_dir = doctor_env / ".agent-circus"
+    config_dir.mkdir(exist_ok=True)
+    (config_dir / "config.toml").write_text(
+        '[harnesses]\nenabled = ["sample"]\n'
+        '[harnesses.sample.settings]\nmodel = "configured-model-secret"\n'
+    )
+    write_definition(
+        config_dir / "harnesses",
+        "sample",
+        MINIMAL_HARNESS_TOML.format(name="sample")
+        + """[settings.model]
+description = "Model name"
+required = true
+
+[settings.token]
+description = "Secret token"
+host_env = "SAMPLE_TOKEN"
+required = true
+""",
+    )
+    monkeypatch.setenv("SAMPLE_TOKEN", "host-token-secret")
+
+    text_result = runner.invoke(app, ["doctor", "--workspace", str(doctor_env)])
+    assert text_result.exit_code == 0, text_result.output
+    assert "configured-model-secret" not in text_result.output
+    assert "host-token-secret" not in text_result.output
+    assert "sample.model: set" in text_result.output
+    assert "sample.token: set" in text_result.output
+
+    json_result = runner.invoke(
+        app, ["doctor", "--workspace", str(doctor_env), "--format", "json"]
+    )
+    assert json_result.exit_code == 0, json_result.output
+    assert "configured-model-secret" not in json_result.output
+    assert "host-token-secret" not in json_result.output
+    document = json.loads(json_result.output)
+    by_id = {r["id"]: r for r in document["results"]}
+    settings = by_id["harness.settings"]
+    assert settings["status"] == "pass"
+    assert settings["summary"] == "All required harness settings have a value."
+    assert "sample.model: set" in settings["detail"]
+    assert "sample.token: set" in settings["detail"]
+
+
+def test_doctor_unknown_setting_fails_harness_definitions(doctor_env):
+    config_dir = doctor_env / ".agent-circus"
+    config_dir.mkdir(exist_ok=True)
+    (config_dir / "config.toml").write_text(
+        '[harnesses]\nenabled = ["sample"]\n[harnesses.sample.settings]\nnope = "x"\n'
+    )
+    write_definition(
+        config_dir / "harnesses",
+        "sample",
+        MINIMAL_HARNESS_TOML.format(name="sample")
+        + '[settings.model]\ndescription = "Model name"\n',
+    )
+
+    result = runner.invoke(
+        app, ["doctor", "--workspace", str(doctor_env), "--format", "json"]
+    )
+
+    assert result.exit_code == 1
+    document = json.loads(result.output)
+    by_id = {r["id"]: r for r in document["results"]}
+    assert by_id["harness.definitions"]["status"] == "fail"
+    assert by_id["harness.settings"]["status"] == "skip"
+    assert (
+        by_id["harness.settings"]["summary"]
+        == "Skipped: the harness selection is invalid."
+    )
 
 
 def test_doctor_json_with_running_sandbox(doctor_env):
