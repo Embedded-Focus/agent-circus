@@ -20,10 +20,10 @@ agent-circus init
 
 agent-circus applies its own `[msb]` table, plus the top-level tables
 `[project]`, `[image]`, `[agent]`, `[tracing]`, `[skills]`,
-`[[daemons]]`, `[hooks]`, `[env]`, `logging`, `env_passthrough`,
-`additional_dirs`, `git`, `ssh`, `hosts`, `port_forwards`, and
-`shadow`. Known 1.x keys log a warning; any other unknown key stops the
-command with an error.
+`[[daemons]]`, `[[data_stores]]`, `[hooks]`, `[env]`, `logging`,
+`env_passthrough`, `additional_dirs`, `git`, `ssh`, `hosts`,
+`port_forwards`, and `shadow`. Known 1.x keys log a warning; any other
+unknown key stops the command with an error.
 
 agent-circus logs to stderr. Set the level and an optional log file either on
 the command line or in the config; the command line wins.
@@ -161,6 +161,11 @@ command = ["opencode", "serve", "--hostname", "0.0.0.0", "--port", "4096"]
 # workdir = "/workspace"                # default: [agent] workdir
 # env = { KEY = "value" }               # extra variables
 # env_passthrough = ["OPENAI_API_KEY"]  # host variables for this daemon
+
+[[data_stores]]                     # persistent named disk volume; see "Data Stores"
+name = "hermes-home"                   # lowercase letters, digits and "-"
+mount_path = "/var/lib/hermes"         # normalized absolute guest path
+size = "10G"                           # at least 1G
 
 [hooks]                             # project setup scripts; see "Hooks"
 provision = "apt-get update && apt-get install -y ripgrep"  # once per
@@ -655,3 +660,58 @@ Rules and limits:
 Host storage lives under the msb storage root (`~/.microsandbox` by
 default). A flat root or a docker disk adds its size there per sandbox.
 A persistent docker volume stays there until you delete it.
+
+## Data Stores
+
+A data store is a named disk volume that belongs to one project and is mounted at a guest path. The data stays when you remove the sandbox and create it again. Declare each store in the configuration:
+
+``` toml
+[[data_stores]]
+name = "hermes-home"
+mount_path = "/var/lib/hermes"
+size = "10G"
+```
+
+All three keys are required. agent-circus names the volume `agents-<project>.data.<store>`.
+
+The rules for the fields:
+
+- `name` must match `[a-z0-9][a-z0-9-]*` and have at most 40 characters. Names must be unique in the project.
+- `mount_path` must be an absolute, normalized guest path. It can contain only letters, digits, `/`, `_`, and `-`. msb refuses other characters in disk volume paths.
+- `mount_path` must not overlap another store, a mount, a harness mount, `/workspace`, or `/var/lib/docker`.
+- The exact paths `/bin`, `/boot`, `/etc`, `/home`, `/lib`, `/lib64`, `/opt`, `/root`, `/sbin`, `/srv`, `/tmp`, `/var`, `/var/lib`, and `/var/log` are reserved. The paths `/dev`, `/proc`, `/run`, `/sys`, `/usr`, `/opt/harnesses`, `/workspace`, `/workspaces`, `/var/lib/docker`, and `/var/lib/agent-circus` are reserved together with every path below them.
+- `size` must be at least `1G`. Use a size string such as `"10G"` or `"2G"`.
+
+Limits:
+
+- An existing volume keeps its size. msb cannot change it. If the configuration asks for another size, `up` warns and uses the existing size.
+- The host cannot see the files in the store. The data lives in the msb volume. To read the files on the host, copy them from the guest with `agent-circus exec` and `tar`, or use `[msb.mounts]` when a folder must be visible on the host.
+- One running sandbox can use a store at a time. msb refuses to attach the volume to a second sandbox. `up` reports that the store is in use.
+- Mounts are fixed at sandbox creation. After you add, remove, or change a store, remove and re-create the sandbox (`agent-circus rm -f && agent-circus up`). `up` and `agent-circus doctor` warn about the difference. `rm` and `destroy` keep the data stores unless you give `--data`.
+
+To back up a store, stop the programs that write to it. Then write a tar archive below `/workspace`. That directory is the host workspace, so the archive appears on the host:
+
+``` shell
+agent-circus exec -- tar -czf /workspace/hermes-home-backup.tar.gz -C /var/lib/hermes .
+```
+
+To move the store to a larger volume, make the backup first. Remove the sandbox with `agent-circus rm -f` so the old store stays. Change the `[[data_stores]]` entry to a new store name and a larger size at the same `mount_path`. Then run `agent-circus up` and restore the archive:
+
+``` shell
+agent-circus exec -- tar -xzf /workspace/hermes-home-backup.tar.gz -C /var/lib/hermes
+```
+
+Make sure that the data is complete, then delete the old volume:
+
+``` shell
+agent-circus msb volume rm agents-<project>.data.hermes-home
+```
+
+`rm` and `destroy` keep the data store volumes and print their names. Add `--data` to delete them:
+
+``` shell
+agent-circus destroy --data
+agent-circus rm -f --data
+```
+
+`--data` cannot be undone. `--volumes` keeps its meaning and deletes only the persistent docker volume.

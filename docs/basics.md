@@ -222,6 +222,11 @@ as a conflict instead of being adopted. The commands are:
 | `agent-circus destroy` | Remove this workspace's project with a confirmation prompt. |
 | `agent-circus doctor` | Check the workspace, configuration, and project health. Read-only. |
 
+`rm` and `destroy` keep the persistent docker volume unless you pass
+`--volumes`. They keep data store volumes unless you pass `--data`.
+`--data` deletes the data stores of the project and cannot be undone.
+See [Data Stores](configuration.md#data-stores).
+
 `up` never replaces an existing sandbox. Guest state survives every `up`.
 Your workspace files come from the host and stay on the host, so `rm` and
 `destroy` do not touch them. After it composes a new image, agent-circus

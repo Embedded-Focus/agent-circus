@@ -115,6 +115,7 @@ The loader accepts these top-level keys:
 | `check` | no | Table with `command`, a command list that the installer runs after the install. A failure stops the install. |
 | `hooks` | no | Table with `startup`; a table form (`script` or `file`) like the project hooks. It runs as `harness-<name>` before the project hooks. The `file` form must name a file in the definition folder. |
 | `daemons` | no | Array of tables like the project `[[daemons]]`. When the harness is enabled, agent-circus registers these daemons with the project daemons. See [Daemons in a Harness](#daemons-in-a-harness). |
+| `data_stores` | no | Array of tables like the project `[[data_stores]]`. When the harness is enabled, its stores join the project stores. See [Data Stores](configuration.md#data-stores) and [Data Stores in a Harness](#data-stores-in-a-harness). |
 
 The loader rejects unknown keys, so a typing error does not go
 unnoticed.
@@ -153,6 +154,38 @@ The clash rules:
 - A daemon `env_passthrough` entry must be a pattern or a glob. A
   literal variable name fails the definition load. Use `re:^NAME$` or a
   glob such as `NAME_*`.
+
+### Data Stores in a Harness
+
+A harness definition can declare data stores in `[[data_stores]]`. The entries use the same three required keys and rules as the project entries (see [Data Stores](configuration.md#data-stores)). This example definition declares one store:
+
+``` toml
+# .agent-circus/harnesses/myagent/harness.toml
+name = "myagent"
+description = "MyAgent CLI with persistent state"
+image_api = "1"
+
+[install]
+file = "install.sh"
+
+[[data_stores]]
+name = "myagent-home"
+mount_path = "/var/lib/myagent"
+size = "10G"
+```
+
+The clash rules:
+
+- Two enabled harnesses must not declare a data store with the same name.
+- Store mount paths must not overlap. A mount path is equal, above, or below another path.
+- A project data store with the same name replaces the complete harness store. Add an entry with all three keys to change the size or mount path:
+
+``` toml
+[[data_stores]]
+name = "myagent-home"
+mount_path = "/var/lib/myagent"
+size = "20G"
+```
 
 ### install.sh
 

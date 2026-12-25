@@ -70,6 +70,26 @@ fails at load with an error that names the replacement:
 - `agent-circus image pull` and `agent-circus image prune
   [--dry-run] [--legacy]`.
 
+### Data Stores
+
+Data stores are back in 3.0 as named disk volumes. 1.x `[[data_stores]]` entries persisted host folders under `~/.local/state/agent-circus/<project>/data/`. 3.0 stores data in an msb named disk volume and requires a `name`, a `mount_path`, and a `size` in each entry:
+
+``` toml
+[[data_stores]]
+name = "hermes-home"
+mount_path = "/var/lib/hermes"
+size = "10G"
+```
+
+The stores differ from 1.x in these ways:
+
+- The host cannot see the files directly. The data lives in the msb volume. Use `agent-circus exec` and `tar` to make a backup on the host.
+- The size cannot change after the first boot. To use a larger store, create a new store and restore a backup into it.
+- One running sandbox can use a store at a time.
+- Harness definitions can declare stores too. A project store with the same name replaces the harness store.
+
+agent-circus does not import the old 1.x host folders. Copy the old data into a new store with `agent-circus exec` if you need it. See [Data Stores](docs/configuration.md#data-stores).
+
 ### Get a New Agent Version
 
 Pin the version in the configuration:
@@ -340,8 +360,11 @@ for them and ignores them.
 - `[claude_mem]`: installed Claude-Mem in the image. Install it in the
   sandbox (for example in a `provision` hook).
 - `[[data_stores]]`: persisted per-project directories under
-  `~/.local/state/agent-circus/<project>/data/`. 2.x keeps all state in
-  the sandbox and its disks; use the workspace mount at `/workspace`.
+  `~/.local/state/agent-circus/<project>/data/`. 2.x kept all state in
+  the sandbox and its disks. 3.0 brings data stores back as named disk
+  volumes with a new format (see
+  [From 2.x to 3.0](#from-2x-to-30)). agent-circus does not import the
+  old host folders.
 - `[host_credentials]`: mounted an agent's host authentication file
   read-write. 2.x bind-mounts the host config directories of Claude
   Code and Codex into the sandbox directly (see
