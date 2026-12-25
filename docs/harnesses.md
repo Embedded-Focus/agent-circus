@@ -61,7 +61,9 @@ codex-acp = "latest"             # or let the install resolve it
 Every other key under `[harnesses]` is a harness name with a
 `versions` table. A pin names a version key of the definition and
 replaces its default. `latest` is allowed: `install.sh` then resolves
-the newest version from npm and records what it installed.
+the newest version from npm and records what it installed. A harness
+table can also hold a `settings` table; see
+[Harness Settings](#harness-settings).
 
 ### Get a New Version of an Agent
 
@@ -107,6 +109,7 @@ The loader accepts these top-level keys:
 | `image_api` | yes | Minimum base-image contract version the harness needs, for example `"1"`. The install fails when the base image is older. |
 | `install` | yes | Table with `file`, the install script name (usually `install.sh`). |
 | `versions` | no | Version key -> default version. Each key becomes the environment variable `HARNESS_VERSION_<KEY>` (upper case, `-` becomes `_`). |
+| `settings` | no | Table of setting definitions keyed by setting name. When the harness is enabled, the user sets their values in the project or user configuration. See [Harness Settings](#harness-settings). |
 | `commands` | no | Command link name -> path below the install folder. The installer links each one into `/usr/local/bin` and removes the link after the layer is built. |
 | `env` | no | Extra variables for `exec`, hooks, and daemons of this harness. The project `[env]` wins over them. |
 | `config_mounts` | no | Array of `host`/`guest` pairs; host folders mounted into the guest read-write at sandbox creation. `~` in `host` means the home directory. |
@@ -193,6 +196,87 @@ name = "myagent-home"
 mount_path = "/var/lib/myagent"
 size = "20G"
 ```
+
+### Harness Settings
+
+A harness can declare values that the user must set, such as a model
+name or a server address. The harness declares each setting in the
+`[settings]` table of `harness.toml`. This example definition declares
+three settings:
+
+``` toml
+# .agent-circus/harnesses/hermes/harness.toml
+name = "hermes"
+description = "Hermes agent"
+image_api = "1"
+
+[install]
+file = "install.sh"
+
+[settings.model]
+description = "Model name on the server"
+required = true
+
+[settings.public_url]
+description = "Address that browsers use, for example with Tailscale"
+
+[settings.webapp_password]
+description = "Password of the web interface"
+host_env = "HERMES_WEBAPP_PASSWORD"
+required = true
+```
+
+Each setting has these keys:
+
+| Key | Required | Meaning |
+| --- | --- | --- |
+| `description` | yes | One line of text for error messages and `harness list`. |
+| `default` | no | Value when the user sets none. |
+| `required` | no | `true` stops a sandbox start when the value is missing. Also allowed with `host_env`. |
+| `host_env` | no | Marks a secret. The value comes from this host variable only. |
+
+Setting names use lowercase letters, digits, and `_`. `default` cannot
+be combined with `host_env` or with `required = true`.
+
+The user sets the values in `.agent-circus/config.toml` or in the user
+configuration. The two files merge key by key, and the project value
+wins:
+
+``` toml
+[harnesses.hermes.settings]
+model = "my-model"
+public_url = "https://box.example.ts.net:8443"
+```
+
+Do not put a value for a setting with `host_env` in a configuration
+file. agent-circus stops the command and names the host variable. Set
+the host variable in every shell that starts the sandbox, including
+`up`, `start`, and an `exec` that must start the sandbox.
+
+The startup hook `harness-<name>` gets the values in two groups of
+variables:
+
+- `HARNESS_SETTING_<NAME>` for each setting that has a value. The name
+  is the setting name in upper case. A setting without a value gives
+  no variable.
+- `HARNESS_DAEMON_URL_<NAME>` for each exposed daemon that the harness
+  declares. The name is the daemon name in upper case, with `-`
+  replaced by `_`. The value is the proxy URL that `agent-circus urls`
+  shows. A daemon without a port or with `expose = false` gives no
+  variable, and a project entry with the same name decides the port and
+  `expose`.
+
+Only the startup hook of the harness gets these variables. Project
+hooks, daemons, `exec`, and the install do not get them.
+
+Changes apply at the next boot. After you change a value, run
+`agent-circus stop` and `agent-circus up`. A running gateway needs a
+restart in any case. agent-circus does not detect a change in a running
+sandbox.
+
+A startup hook must not write a secret to its output. The sandbox keeps
+the hook log in `/var/log/agent-circus/harness-<name>.log`, so a printed
+secret stays in the sandbox.
 
 ### install.sh
 

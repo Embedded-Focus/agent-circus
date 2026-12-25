@@ -102,6 +102,10 @@ base = "ghcr.io/embedded-focus/agent-circus-base:1"  # the published base
 # codex = "0.176.0"                     # pin a version key of the harness
                                         # definition; "latest" is allowed
 
+[harnesses.codex.settings]
+# model = "my-model"                    # values for settings the harness
+                                        # declares; see "Harness Settings"
+
 [harnesses.installer]
 # memory = "4G"                         # memory of the installer sandbox
 # cpus = 2                              # CPUs of the installer sandbox
@@ -205,6 +209,24 @@ patterns = []                          # globs or re:-prefixed regexes
 All fields are optional. The values above are the defaults. The
 `[[daemons]]` and `[hooks]` entries are examples; there are no
 daemons and no hooks by default.
+
+## Harness Settings
+
+Set values for settings that a harness declares in
+`[harnesses.<name>.settings]`. `<name>` is the harness name:
+
+``` toml
+[harnesses.hermes.settings]
+model = "my-model"
+public_url = "https://box.example.ts.net:8443"
+```
+
+A setting with `host_env` in the harness definition is a secret. Do not
+set it in a configuration file; set the host variable that the harness
+names instead, in every shell that starts the sandbox. A change needs
+`agent-circus stop` and `agent-circus up`. See
+[Harness Settings](harnesses.md#harness-settings) in Harnesses for the
+declaration format, the hook variables, and the startup hook log rule.
 
 ## Environment Variables
 
