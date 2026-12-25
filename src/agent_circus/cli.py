@@ -5573,6 +5573,23 @@ def destroy(
     _finish_docker_volume(invoker, existing, volume, delete=volumes)
 
 
+#: Exit code of ``exec`` when the guest has no such command, as in a shell.
+EXIT_COMMAND_NOT_FOUND = 127
+
+
+def _is_missing_command_error(error: MsbCommandError) -> bool:
+    """Return whether msb could not find the guest command.
+
+    The gateway keeps only the text of an SDK error, so the check reads
+    that text. A missing working directory can give the same text.
+
+    :param error: Error of a guest command.
+    :returns: ``True`` when the guest reported a missing file while it
+        started the command.
+    """
+    return 'spawn "' in error.stderr and "No such file or directory" in error.stderr
+
+
 @app.command(name="exec")
 def exec_(
     ctx: typer.Context,
@@ -5832,6 +5849,18 @@ def exec_(
     except FileNotFoundError as e:
         typer.echo(f"Error: msb binary not found: {e}", err=True)
         raise typer.Exit(code=1) from e
+    except MsbCommandError as e:
+        if _is_missing_command_error(e):
+            returncode = EXIT_COMMAND_NOT_FOUND
+            typer.echo(
+                f"Error: cannot start {cmd[0]!r} in the sandbox: no such file. "
+                "Check the command name and the working directory, or use the "
+                "full path of the command.",
+                err=True,
+            )
+        else:
+            typer.echo(f"Error: {e}", err=True)
+        raise typer.Exit(code=returncode) from e
     finally:
         if trace_session is not None:
             try:
