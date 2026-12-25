@@ -45,7 +45,6 @@ from .config import (
     collect_sandbox_mounts,
     docker_enabled,
     docker_volume_name_for_sandbox,
-    docker_volume_name_for_workspace,
     effective_mounts,
     ensure_shadow_source_file,
     exposed_routes,
@@ -59,6 +58,7 @@ from .config import (
     resolve_mounts,
     resolve_proxy_port,
     resolve_shadow_masks,
+    sandbox_name_for_workspace,
 )
 from .daemons import (
     EXIT_SVSCAN_NOT_READY,
@@ -2808,8 +2808,24 @@ def _ensure_git_wrapper(
         )
 
 
+def _folder_docker_volume_name(workspace: Path) -> str | None:
+    """Return the docker volume name that 2.0.0 to 2.1.0 used.
+
+    Those releases ignored ``[project] name`` for the volume and always
+    used the folder name.
+
+    :param workspace: Workspace directory.
+    :returns: The volume name, or ``None`` when the folder name cannot
+        become a project name; those releases then created no sandbox.
+    """
+    try:
+        return docker_volume_name_for_sandbox(sandbox_name_for_workspace(workspace))
+    except ConfigurationError:
+        return None
+
+
 def _check_docker_volume(
-    invoker: MsbInvoker, config: AgentCircusConfig, volume: str
+    invoker: MsbInvoker, config: AgentCircusConfig, volume: str, workspace: Path
 ) -> None:
     """Check that an existing persistent docker volume fits the config.
 
@@ -2817,11 +2833,15 @@ def _check_docker_volume(
     with ``msb.sandbox.docker_disk``. When msb itself cannot be queried
     the check is skipped at debug level: ``msb run`` still validates the
     volume when it attaches it. When the volume does not exist yet,
-    ``--mount-named`` creates it with the configured size.
+    ``--mount-named`` creates it with the configured size. In that case,
+    a volume with the name that older releases used gives a warning. It
+    is never renamed or deleted here, because it can belong to another
+    project with the same folder name.
 
     :param invoker: Invoker bound to the resolved msb binary.
     :param config: Resolved agent-circus configuration.
     :param volume: Name of the persistent docker volume.
+    :param workspace: Workspace directory.
     :raises typer.Exit: If the volume exists with another kind or size.
     """
     try:
@@ -2837,6 +2857,18 @@ def _check_docker_volume(
         return
     entry = next((v for v in volumes if v.name == volume), None)
     if entry is None:
+        old_volume = _folder_docker_volume_name(workspace)
+        if old_volume != volume and any(v.name == old_volume for v in volumes):
+            logger.warning(
+                "The docker volume %s can contain older docker data of this "
+                "project. Earlier versions named the volume after the workspace "
+                "folder. agent-circus now uses %s and does not change the old "
+                "volume. If no other project uses it, delete it with: "
+                "agent-circus msb volume rm %s",
+                old_volume,
+                volume,
+                old_volume,
+            )
         logger.info(
             "Creating persistent docker volume %s (%s).",
             volume,
@@ -3655,13 +3687,13 @@ def _ensure_sandbox_running(
         if shadow_masks:
             ensure_shadow_source_file()
         docker_volume = (
-            docker_volume_name_for_workspace(workspace)
+            docker_volume_name_for_sandbox(name)
             if config.sandbox.docker_disk_persist
             else None
         )
         uv_environment = uv_project_environment(config)
         if docker_volume is not None:
-            _check_docker_volume(invoker, config, docker_volume)
+            _check_docker_volume(invoker, config, docker_volume, workspace)
         _fail_on_occupied_ports(config)
         try:
             invoker.run(
