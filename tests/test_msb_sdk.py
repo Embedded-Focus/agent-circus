@@ -2427,6 +2427,57 @@ class TestBoot:
         assert spec["owned"] == "disk"
         assert spec["size_mib"] == 10240
 
+    def test_boot_maps_data_volumes_as_named_disks(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        gateway, sdk = self._gateway(monkeypatch)
+
+        run_async(
+            gateway.boot(
+                "agents-demo",
+                image="localhost/ac:1",
+                mounts=[("/home/u/project", "/workspace", False)],
+                data_volumes=[
+                    ("agents-demo.data.hermes-home", "/var/lib/hermes", 10240),
+                    ("agents-demo.data.cache", "/var/cache/app", 2048),
+                ],
+            )
+        )
+
+        ((_name, kwargs),) = sdk.boot_calls
+        volumes = kwargs["volumes"]
+        assert set(volumes) == {
+            "/workspace",
+            "/var/lib/hermes",
+            "/var/cache/app",
+        }
+        home = volumes["/var/lib/hermes"]._to_dict()
+        assert home["named"] == "agents-demo.data.hermes-home"
+        assert home["named_kind"] == "disk"
+        assert home["size_mib"] == 10240
+        assert home["named_mode"] == "ensure-exists"
+        cache = volumes["/var/cache/app"]._to_dict()
+        assert cache["named"] == "agents-demo.data.cache"
+        assert cache["named_kind"] == "disk"
+        assert cache["size_mib"] == 2048
+        assert cache["named_mode"] == "ensure-exists"
+
+    def test_boot_rejects_data_volume_at_existing_mount(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        gateway, sdk = self._gateway(monkeypatch)
+
+        with pytest.raises(ConfigurationError, match="already mounted"):
+            run_async(
+                gateway.boot(
+                    "agents-demo",
+                    image="localhost/ac:1",
+                    mounts=[("/home/u/project", "/data", False)],
+                    data_volumes=[("agents-demo.data.x", "/data", 1024)],
+                )
+            )
+        assert sdk.boot_calls == []
+
     def test_boot_rejects_a_docker_volume_without_a_size(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:

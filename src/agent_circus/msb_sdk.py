@@ -586,6 +586,7 @@ def _volumes_from_specs(
     mounts: Sequence[tuple[str, str, bool]],
     docker_disk_mib: int | None,
     docker_volume: str | None,
+    data_volumes: Sequence[tuple[str, str, int]] = (),
 ) -> dict[str, Any]:
     """Build the SDK ``volumes`` mapping from agent-circus mount specs.
 
@@ -596,10 +597,13 @@ def _volumes_from_specs(
         ``None`` when the sandbox runs without dockerd storage.
     :param docker_volume: Name of the persistent msb volume for the
         docker data root; requires *docker_disk_mib*.
+    :param data_volumes: ``(volume name, guest path, size in MiB)``
+        tuples for the data stores.
     :returns: Guest target to ``MountConfig`` mapping for
         ``Sandbox.create(volumes=...)``.
     :raises ConfigurationError: If *docker_volume* is set without
-        *docker_disk_mib*.
+        *docker_disk_mib*, or a data volume uses a guest path that is
+        already mounted.
     """
     volumes: dict[str, Any] = {}
     for host, guest, readonly in mounts:
@@ -623,6 +627,18 @@ def _volumes_from_specs(
             volumes[_docker_guest_path()] = _sdk().Volume.owned(
                 kind=_sdk().VolumeKind.DISK, size_mib=docker_disk_mib
             )
+    for volume, guest, size_mib in data_volumes:
+        if guest in volumes:
+            raise ConfigurationError(
+                f"data volume {volume!r} cannot use guest path {guest!r}: "
+                "the guest path is already mounted"
+            )
+        volumes[guest] = _sdk().Volume.named(
+            volume,
+            mode=_sdk().NamedVolumeMode.ENSURE_EXISTS,
+            kind=_sdk().VolumeKind.DISK,
+            size_mib=size_mib,
+        )
     return volumes
 
 
@@ -862,6 +878,7 @@ class MsbGateway(Protocol):
         mounts: Sequence[tuple[str, str, bool]] = (),
         docker_disk_mib: int | None = None,
         docker_volume: str | None = None,
+        data_volumes: Sequence[tuple[str, str, int]] = (),
         network_mode: str | None = None,
         ports: Sequence[tuple[str, int, int, str]] = (),
         env: Mapping[str, str] | None = None,
@@ -1132,6 +1149,7 @@ class MsbSdkGateway:
         mounts: Sequence[tuple[str, str, bool]] = (),
         docker_disk_mib: int | None = None,
         docker_volume: str | None = None,
+        data_volumes: Sequence[tuple[str, str, int]] = (),
         network_mode: str | None = None,
         ports: Sequence[tuple[str, int, int, str]] = (),
         env: Mapping[str, str] | None = None,
@@ -1162,6 +1180,8 @@ class MsbSdkGateway:
             ``None`` for no docker storage.
         :param docker_volume: Persistent msb volume name for the docker
             data root; requires *docker_disk_mib*.
+        :param data_volumes: ``(volume name, guest path, size in MiB)``
+            tuples for the data stores.
         :param network_mode: Comma-separated network profiles (e.g.
             ``"public,private"``); ``None`` or empty keeps the msb
             default.
@@ -1191,7 +1211,9 @@ class MsbSdkGateway:
         """
         if root_disk_kind is not None and root_disk_size_mib is None:
             raise ConfigurationError(f"Root disk kind {root_disk_kind!r} needs a size")
-        volumes = _volumes_from_specs(mounts, docker_disk_mib, docker_volume)
+        volumes = _volumes_from_specs(
+            mounts, docker_disk_mib, docker_volume, data_volumes
+        )
         network = _network_from_mode(network_mode)
         port_bindings = _ports_from_forwards(ports)
         patches = _trust_host_cas_patches() if trust_host_cas else None

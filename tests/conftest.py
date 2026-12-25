@@ -224,6 +224,7 @@ def fake_msb(monkeypatch):
 
     class FakeInvoker:
         def __init__(self, binary: Path) -> None:
+            self.binary = binary
             calls["binary"] = binary
 
         def run(self, args, **kwargs):

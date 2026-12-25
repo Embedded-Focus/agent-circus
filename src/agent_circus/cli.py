@@ -44,6 +44,7 @@ from .composite_index import (
 )
 from .config import (
     ADDITIONAL_DIRS_GUEST_BASE,
+    DATA_VOLUME_INFIX,
     DEFAULT_PORT_HOST,
     DEFAULT_PROXY_PORT,
     DEFAULT_WORKDIR,
@@ -60,11 +61,13 @@ from .config import (
     DaemonConfig,
     HookConfig,
     PortForward,
+    data_volume_name,
     docker_enabled,
     docker_volume_name_for_sandbox,
     effective_mounts,
     ensure_shadow_source_file,
     exposed_routes,
+    guest_paths_overlap,
     load_config,
     load_hook_script,
     proxy_url,
@@ -866,6 +869,7 @@ def _boot_settings_sdk(
     port_forwards: tuple[PortForward, ...] | list[PortForward],
     docker_volume: str | None,
     uv_environment: str | None,
+    data_volumes: Sequence[tuple[str, str, int]] = (),
 ) -> dict[str, Any]:
     """Map the boot settings to the gateway's ``boot()`` arguments.
 
@@ -884,6 +888,8 @@ def _boot_settings_sdk(
     :param port_forwards: Port forwards to publish.
     :param docker_volume: Persistent docker volume name, or ``None``.
     :param uv_environment: ``UV_PROJECT_ENVIRONMENT`` value, or ``None``.
+    :param data_volumes: ``(volume name, guest path, size in MiB)``
+        tuples for the data stores.
     :returns: Keyword arguments for :meth:`MsbGateway.boot`.
     :raises ConfigurationError: If a setting cannot be parsed.
     """
@@ -941,6 +947,7 @@ def _boot_settings_sdk(
         "mounts": mounts,
         "docker_disk_mib": docker_disk_mib,
         "docker_volume": docker_volume,
+        "data_volumes": list(data_volumes),
         "network_mode": config.network.mode,
         "ports": [
             (f.host, f.host_port, f.guest_port, f.protocol) for f in port_forwards
@@ -967,6 +974,7 @@ async def _boot_via_sdk(
     port_forwards: tuple[PortForward, ...] | list[PortForward],
     docker_volume: str | None,
     uv_environment: str | None,
+    data_volumes: Sequence[tuple[str, str, int]] = (),
 ) -> None:
     """Create and boot the sandbox through the SDK gateway.
 
@@ -982,11 +990,13 @@ async def _boot_via_sdk(
     :param port_forwards: Port forwards to publish.
     :param docker_volume: Persistent docker volume name, or ``None``.
     :param uv_environment: ``UV_PROJECT_ENVIRONMENT`` value, or ``None``.
+    :param data_volumes: ``(volume name, guest path, size in MiB)``
+        tuples for the data stores.
     :raises ConfigurationError: If a setting cannot be mapped.
     :raises AgentCircusError: If the boot fails. A boot that failed
-        because the docker volume is attached to another running
-        sandbox leaves no half-created sandbox behind: the failed
-        sandbox is removed best effort before the error re-raises.
+        because a disk volume is attached to another running sandbox
+        leaves no half-created sandbox behind: the failed sandbox is
+        removed best effort before the error re-raises.
     """
     gateway = create_gateway(config.binary)
     try:
@@ -1002,13 +1012,14 @@ async def _boot_via_sdk(
                 port_forwards=port_forwards,
                 docker_volume=docker_volume,
                 uv_environment=uv_environment,
+                data_volumes=data_volumes,
             ),
         )
     except MsbCommandError as e:
-        if docker_volume is not None and "already attached" in str(e):
+        if "already attached" in str(e):
             logger.debug(
-                "Removing the half-created sandbox %s after the docker "
-                "volume refused to attach",
+                "Removing the half-created sandbox %s after a disk volume "
+                "refused to attach",
                 name,
             )
             try:
@@ -4176,6 +4187,99 @@ def _check_docker_volume(
     )
 
 
+def _resolve_data_volumes(
+    gateway: MsbGateway,
+    config: AgentCircusConfig,
+    name: str,
+    guest_paths: Sequence[str],
+) -> list[tuple[str, str, int]]:
+    """Resolve the configured data stores to named disk volumes.
+
+    :param gateway: The SDK gateway.
+    :param config: Resolved agent-circus configuration.
+    :param name: Internal sandbox name (``agents-<project>``).
+    :param guest_paths: Guest mount paths of the sandbox without mount
+        options.
+    :returns: ``(volume name, guest path, size in MiB)`` tuples.
+    :raises typer.Exit: If a store overlaps a mount, an existing volume
+        is not a disk, or a configured size cannot be parsed.
+    """
+    if not config.data_stores:
+        return []
+    for store in config.data_stores:
+        for guest in guest_paths:
+            if guest_paths_overlap(store.mount_path, guest):
+                typer.echo(
+                    f"Error: data store {store.name!r}: mount path "
+                    f"{store.mount_path} overlaps the mount {guest}",
+                    err=True,
+                )
+                raise typer.Exit(code=1)
+    try:
+        volumes = run_async(gateway.list_volumes())
+    except (MsbCommandError, ConfigurationError) as e:
+        logger.debug(
+            "Could not list msb volumes to check data stores; msb validates "
+            "the volumes at run time (%s)",
+            e,
+        )
+        configured: list[tuple[str, str, int]] = []
+        for store in config.data_stores:
+            size_mib = parse_size_mib(store.size)
+            if size_mib is None:
+                raise ConfigurationError(
+                    f"Cannot parse data store {store.name!r} size {store.size!r}"
+                )
+            configured.append(
+                (data_volume_name(name, store.name), store.mount_path, size_mib)
+            )
+        return configured
+    by_name = {volume.name: volume for volume in volumes}
+    resolved: list[tuple[str, str, int]] = []
+    for store in config.data_stores:
+        volume = data_volume_name(name, store.name)
+        configured_mib = parse_size_mib(store.size)
+        if configured_mib is None:
+            raise ConfigurationError(
+                f"Cannot parse data store {store.name!r} size {store.size!r}"
+            )
+        entry = by_name.get(volume)
+        if entry is None:
+            logger.info(
+                "Creating data store %s (%s) as volume %s.",
+                store.name,
+                store.size,
+                volume,
+            )
+            resolved.append((volume, store.mount_path, configured_mib))
+            continue
+        if entry.kind is not None and entry.kind != "disk":
+            typer.echo(
+                f"Error: data store volume {volume} is a {entry.kind} volume, "
+                "not a disk volume.",
+                err=True,
+            )
+            raise typer.Exit(code=1)
+        size_mib = configured_mib
+        if (
+            entry.capacity_bytes is not None
+            and entry.capacity_bytes != configured_mib * 1024 * 1024
+        ):
+            existing = format_capacity(entry.capacity_bytes)
+            logger.warning(
+                "Data store %s has %s, but the configuration says %s. The "
+                "size of an existing store cannot change, so agent-circus "
+                "uses %s.",
+                store.name,
+                existing,
+                store.size,
+                existing,
+            )
+            size_mib = entry.capacity_bytes // (1024 * 1024)
+        resolved.append((volume, store.mount_path, size_mib))
+    return resolved
+
+
 def _sandbox_creation_env(env: Mapping[str, str]) -> dict[str, str]:
     """Return the env values that can be persisted at sandbox creation.
 
@@ -4956,6 +5060,12 @@ def _ensure_sandbox_running(
             _check_docker_volume(
                 create_gateway(config.binary), config, docker_volume, workspace
             )
+        guest_paths = [
+            guest.split(":", 1)[0] for _host, guest in [*sandbox_mounts, *shadow_masks]
+        ]
+        data_volumes = _resolve_data_volumes(
+            create_gateway(config.binary), config, name, guest_paths
+        )
         _fail_on_occupied_ports(config)
 
         async def boot_and_provision() -> None:
@@ -4972,19 +5082,45 @@ def _ensure_sandbox_running(
                     port_forwards=boot_port_forwards(config),
                     docker_volume=docker_volume,
                     uv_environment=uv_environment,
+                    data_volumes=data_volumes,
                 )
             except ConfigurationError as e:
                 typer.echo(f"Error: {e}", err=True)
                 raise typer.Exit(code=1) from e
             except MsbCommandError as e:
-                if docker_volume is not None and "already attached" in str(e):
-                    typer.echo(
-                        f"Error: docker volume {docker_volume} is in use by another "
-                        "running sandbox. A disk volume can only be attached to one "
-                        "sandbox at a time. Stop the other sandbox and try again.",
-                        err=True,
+                if "already attached" in str(e):
+                    matched_volume = next(
+                        (
+                            volume
+                            for volume, _guest, _size in data_volumes
+                            if volume in str(e)
+                        ),
+                        None,
                     )
-                    raise typer.Exit(code=1) from e
+                    if matched_volume is not None:
+                        prefix = f"{name}{DATA_VOLUME_INFIX}"
+                        store = (
+                            matched_volume.removeprefix(prefix)
+                            if matched_volume.startswith(prefix)
+                            else matched_volume
+                        )
+                        typer.echo(
+                            f"Error: data store {store} is in use by another "
+                            "running sandbox. A disk volume can only be attached "
+                            "to one sandbox at a time. Stop the other sandbox and "
+                            "try again.",
+                            err=True,
+                        )
+                        raise typer.Exit(code=1) from e
+                    if docker_volume is not None:
+                        typer.echo(
+                            f"Error: docker volume {docker_volume} is in use by "
+                            "another running sandbox. A disk volume can only be "
+                            "attached to one sandbox at a time. Stop the other "
+                            "sandbox and try again.",
+                            err=True,
+                        )
+                        raise typer.Exit(code=1) from e
                 _exit_on_boot_error(e)
             await _provision_after_boot(
                 invoker, gateway, config, name, workspace, harnesses

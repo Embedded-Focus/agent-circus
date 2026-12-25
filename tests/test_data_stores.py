@@ -2,17 +2,27 @@
 
 import logging
 import re
+from pathlib import Path
 
 import pytest
+import typer
+from fake_gateway import FakeGateway, sandbox_entry, saved_config_spec
+from typer.testing import CliRunner
 
+import agent_circus.cli as cli_module
+from agent_circus.cli import _boot_settings_sdk, _resolve_data_volumes, app
 from agent_circus.config import (
     AgentCircusConfig,
     DataStoreConfig,
     data_volume_name,
     guest_paths_overlap,
     parse_config,
+    sandbox_name_for_workspace,
 )
-from agent_circus.exceptions import ConfigurationError
+from agent_circus.exceptions import ConfigurationError, MsbCommandError
+from agent_circus.sandbox import VolumeInfo
+
+runner = CliRunner()
 
 
 def valid_store(**overrides):
@@ -296,3 +306,299 @@ def test_parse_config_accepts_data_stores_top_level_key(caplog):
         config = parse_config({"data_stores": [valid_store()]})
     assert isinstance(config, AgentCircusConfig)
     assert not [r for r in caplog.records if "data_stores" in r.getMessage()]
+
+
+def _write_data_store_config(workspace: Path, text: str) -> None:
+    """Write a project configuration under ``.agent-circus``."""
+    config_dir = workspace / ".agent-circus"
+    config_dir.mkdir(exist_ok=True)
+    (config_dir / "config.toml").write_text(text)
+
+
+TWO_DATA_STORES_CONFIG = (
+    "[git]\n"
+    "worktree_mirror = false\n"
+    "[[data_stores]]\n"
+    'name = "hermes-home"\n'
+    'mount_path = "/var/lib/hermes"\n'
+    'size = "10G"\n'
+    "[[data_stores]]\n"
+    'name = "cache"\n'
+    'mount_path = "/var/cache/app"\n'
+    'size = "2G"\n'
+)
+
+
+def test_resolve_data_volumes_returns_empty_without_calling_msb(monkeypatch):
+    gateway = FakeGateway()
+    called = False
+
+    async def list_volumes():
+        nonlocal called
+        called = True
+        raise AssertionError("list_volumes must not be called without stores")
+
+    monkeypatch.setattr(gateway, "list_volumes", list_volumes)
+    config = parse_config({})
+    assert _resolve_data_volumes(gateway, config, "agents-foo", []) == []
+    assert not called
+
+
+def test_resolve_data_volumes_rejects_overlap_with_existing_mount(capsys):
+    gateway = FakeGateway()
+    config = parse_config({"data_stores": [valid_store(mount_path="/data")]})
+    with pytest.raises(typer.Exit) as excinfo:
+        _resolve_data_volumes(gateway, config, "agents-foo", ["/data/x"])
+    assert excinfo.value.exit_code == 1
+    err = capsys.readouterr().err
+    assert (
+        "Error: data store 'hermes-home': mount path /data overlaps the mount /data/x"
+        in err
+    )
+
+
+def test_resolve_data_volumes_uses_configured_sizes_when_list_fails(
+    monkeypatch, caplog
+):
+    gateway = FakeGateway()
+
+    async def list_volumes():
+        raise MsbCommandError("msb volume list failed", returncode=1)
+
+    monkeypatch.setattr(gateway, "list_volumes", list_volumes)
+    config = parse_config({"data_stores": [valid_store()]})
+    with caplog.at_level(logging.DEBUG, logger="agent_circus.cli"):
+        result = _resolve_data_volumes(gateway, config, "agents-foo", [])
+    assert result == [("agents-foo.data.hermes-home", "/var/lib/hermes", 10240)]
+    assert any(
+        "Could not list msb volumes" in record.getMessage()
+        for record in caplog.records
+        if record.levelno == logging.DEBUG
+    )
+
+
+def test_resolve_data_volumes_logs_creation_for_missing_volume(caplog):
+    gateway = FakeGateway()
+    config = parse_config({"data_stores": [valid_store()]})
+    with caplog.at_level(logging.INFO, logger="agent_circus.cli"):
+        result = _resolve_data_volumes(gateway, config, "agents-foo", [])
+    assert result == [("agents-foo.data.hermes-home", "/var/lib/hermes", 10240)]
+    assert (
+        "Creating data store hermes-home (10G) as volume agents-foo.data.hermes-home."
+    ) in [record.getMessage() for record in caplog.records]
+
+
+def test_resolve_data_volumes_rejects_non_disk_volume(capsys):
+    gateway = FakeGateway()
+    volume = "agents-foo.data.hermes-home"
+    gateway.volumes = [VolumeInfo(name=volume, kind="dir")]
+    config = parse_config({"data_stores": [valid_store()]})
+    with pytest.raises(typer.Exit) as excinfo:
+        _resolve_data_volumes(gateway, config, "agents-foo", [])
+    assert excinfo.value.exit_code == 1
+    err = capsys.readouterr().err
+    assert volume in err
+    assert "delete" not in err.lower()
+    assert "volume rm" not in err
+
+
+def test_resolve_data_volumes_warns_and_uses_existing_size(caplog):
+    gateway = FakeGateway()
+    volume = "agents-foo.data.hermes-home"
+    gateway.volumes = [
+        VolumeInfo(name=volume, kind="disk", capacity_bytes=5 * 1024 * 1024 * 1024)
+    ]
+    config = parse_config({"data_stores": [valid_store(size="10G")]})
+    with caplog.at_level(logging.WARNING, logger="agent_circus.cli"):
+        result = _resolve_data_volumes(gateway, config, "agents-foo", [])
+    assert result == [(volume, "/var/lib/hermes", 5120)]
+    warning = (
+        "Data store hermes-home has 5G, but the configuration says 10G. "
+        "The size of an existing store cannot change, so agent-circus uses 5G."
+    )
+    assert warning in [record.getMessage() for record in caplog.records]
+
+
+def test_boot_settings_sdk_passes_data_volumes(tmp_path):
+    config = parse_config({})
+    data_volumes = [("agents-foo.data.x", "/var/lib/x", 1024)]
+    settings = _boot_settings_sdk(
+        config,
+        tmp_path,
+        None,
+        image="img:1",
+        sandbox_mounts=[(str(tmp_path), "/workspace")],
+        shadow_masks=[],
+        port_forwards=(),
+        docker_volume=None,
+        uv_environment=None,
+        data_volumes=data_volumes,
+    )
+    assert settings["data_volumes"] == data_volumes
+
+
+def test_up_passes_data_stores_to_boot(tmp_path, fake_msb, monkeypatch):
+    gateway = FakeGateway()
+    monkeypatch.setattr(cli_module, "create_gateway", lambda b: gateway)
+    _write_data_store_config(tmp_path, TWO_DATA_STORES_CONFIG)
+    name = sandbox_name_for_workspace(tmp_path)
+
+    result = runner.invoke(app, ["up", "--workspace", str(tmp_path)])
+
+    assert result.exit_code == 0
+    assert len(gateway.boot_calls) == 1
+    assert gateway.boot_calls[0]["data_volumes"] == [
+        (f"{name}.data.hermes-home", "/var/lib/hermes", 10240),
+        (f"{name}.data.cache", "/var/cache/app", 2048),
+    ]
+
+
+@pytest.mark.parametrize("status", ["Running", "Stopped"])
+def test_up_existing_sandbox_does_not_read_volume_list_for_stores(
+    tmp_path, fake_msb, monkeypatch, status
+):
+    gateway = FakeGateway()
+    name = sandbox_name_for_workspace(tmp_path)
+    gateway.sandboxes = [sandbox_entry(name, status)]
+    gateway.saved_config_results[name] = saved_config_spec(
+        workspace=str(tmp_path), ports=[]
+    )
+    list_calls: list[str] = []
+
+    async def list_volumes():
+        list_calls.append("list")
+        return []
+
+    monkeypatch.setattr(gateway, "list_volumes", list_volumes)
+    monkeypatch.setattr(cli_module, "create_gateway", lambda b: gateway)
+    _write_data_store_config(tmp_path, TWO_DATA_STORES_CONFIG)
+
+    result = runner.invoke(app, ["up", "--workspace", str(tmp_path)])
+
+    assert result.exit_code == 0
+    assert list_calls == []
+    assert gateway.boot_calls == []
+
+
+def test_up_rejects_data_store_that_overlaps_mount(tmp_path, fake_msb, monkeypatch):
+    gateway = FakeGateway()
+    monkeypatch.setattr(cli_module, "create_gateway", lambda b: gateway)
+    share = tmp_path / "share"
+    share.mkdir()
+    _write_data_store_config(
+        tmp_path,
+        "[msb.mounts]\n"
+        '"." = "/workspace"\n'
+        f'"{share}" = "/mnt/share"\n'
+        "[git]\nworktree_mirror = false\n"
+        "[[data_stores]]\n"
+        'name = "hermes-home"\n'
+        'mount_path = "/mnt/share/sub"\n'
+        'size = "10G"\n',
+    )
+
+    result = runner.invoke(app, ["up", "--workspace", str(tmp_path)])
+
+    assert result.exit_code == 1
+    assert (
+        "data store 'hermes-home': mount path /mnt/share/sub "
+        "overlaps the mount /mnt/share" in result.output
+    )
+    assert gateway.boot_calls == []
+
+
+def test_up_boots_with_existing_data_store_size(tmp_path, fake_msb, monkeypatch):
+    gateway = FakeGateway()
+    name = sandbox_name_for_workspace(tmp_path)
+    volume = f"{name}.data.hermes-home"
+    gateway.volumes = [
+        VolumeInfo(name=volume, kind="disk", capacity_bytes=5 * 1024 * 1024 * 1024)
+    ]
+    monkeypatch.setattr(cli_module, "create_gateway", lambda b: gateway)
+    _write_data_store_config(
+        tmp_path,
+        "[git]\nworktree_mirror = false\n"
+        "[[data_stores]]\n"
+        'name = "hermes-home"\n'
+        'mount_path = "/var/lib/hermes"\n'
+        'size = "10G"\n',
+    )
+
+    result = runner.invoke(app, ["up", "--workspace", str(tmp_path)])
+
+    assert result.exit_code == 0
+    assert gateway.boot_calls[0]["data_volumes"] == [(volume, "/var/lib/hermes", 5120)]
+
+
+def _failing_boot_gateway(monkeypatch, error_message: str) -> FakeGateway:
+    gateway = FakeGateway()
+
+    async def failing_boot(name: str, **kwargs: object) -> None:
+        gateway.boot_calls.append({"name": name, **kwargs})
+        raise MsbCommandError(error_message, returncode=1)
+
+    monkeypatch.setattr(gateway, "boot", failing_boot)
+    monkeypatch.setattr(cli_module, "create_gateway", lambda b: gateway)
+    return gateway
+
+
+def test_up_names_data_store_when_its_volume_is_already_attached(
+    tmp_path, fake_msb, monkeypatch
+):
+    name = sandbox_name_for_workspace(tmp_path)
+    volume = f"{name}.data.hermes-home"
+    gateway = _failing_boot_gateway(
+        monkeypatch,
+        f'error: invalid config: volume "{volume}" is already attached',
+    )
+    _write_data_store_config(
+        tmp_path,
+        "[git]\nworktree_mirror = false\n"
+        "[[data_stores]]\n"
+        'name = "hermes-home"\n'
+        'mount_path = "/var/lib/hermes"\n'
+        'size = "10G"\n',
+    )
+
+    result = runner.invoke(app, ["up", "--workspace", str(tmp_path)])
+
+    assert result.exit_code == 1
+    assert (
+        "Error: data store hermes-home is in use by another running sandbox. "
+        "A disk volume can only be attached to one sandbox at a time. "
+        "Stop the other sandbox and try again." in result.output
+    )
+    assert gateway.boot_calls[0]["docker_volume"] is None
+    assert gateway.remove_calls == [name]
+
+
+def test_up_names_docker_volume_when_store_volume_is_not_in_error(
+    tmp_path, fake_msb, monkeypatch
+):
+    name = sandbox_name_for_workspace(tmp_path)
+    gateway = _failing_boot_gateway(
+        monkeypatch,
+        f'error: invalid config: volume "{name}-docker" is already attached',
+    )
+    _write_data_store_config(
+        tmp_path,
+        "[msb.sandbox]\n"
+        'docker_disk = "10G"\n'
+        "docker_disk_persist = true\n"
+        "[git]\n"
+        "worktree_mirror = false\n"
+        "[[data_stores]]\n"
+        'name = "hermes-home"\n'
+        'mount_path = "/var/lib/hermes"\n'
+        'size = "10G"\n',
+    )
+
+    result = runner.invoke(app, ["up", "--workspace", str(tmp_path)])
+
+    assert result.exit_code == 1
+    assert (
+        f"Error: docker volume {name}-docker is in use by another running "
+        "sandbox. A disk volume can only be attached to one sandbox at a "
+        "time. Stop the other sandbox and try again." in result.output
+    )
+    assert gateway.remove_calls == [name]
