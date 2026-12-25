@@ -853,6 +853,34 @@ def parse_inspect_disk_config(output: str) -> GuestDiskConfig:
     return result
 
 
+def parse_inspect_named_volumes(output: str) -> dict[str, str]:
+    """Extract named volume mounts from ``msb inspect --format json`` output.
+
+    Reads the saved ``config`` document first and falls back to
+    ``active_config`` when it is absent (see :func:`_load_inspect_config`).
+    Only entries whose ``type`` is ``"Named"`` with non-empty string
+    ``name`` and ``guest`` fields are returned.
+
+    :param output: Raw stdout of the inspect command.
+    :returns: Guest path to volume name mapping.
+    :raises ConfigurationError: If the output is not valid JSON or does
+        not have the expected top-level shape.
+    """
+    config = _load_inspect_config(output)
+    volumes: dict[str, str] = {}
+    for entry in _walk_dicts(config):
+        if entry.get("type") != "Named":
+            continue
+        name = entry.get("name")
+        guest = entry.get("guest")
+        if not isinstance(name, str) or not name:
+            continue
+        if not isinstance(guest, str) or not guest:
+            continue
+        volumes[guest] = name
+    return volumes
+
+
 @dataclass(frozen=True)
 class SandboxInfo:
     """A single entry of ``msb list`` output.

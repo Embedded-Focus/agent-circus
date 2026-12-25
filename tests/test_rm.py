@@ -104,6 +104,7 @@ def test_remove_defaults_to_workspace_project(tmp_path, fake_msb):
         ["list", "--format", "json"],
         ["inspect", name, "--format", "json"],
         ["volume", "list", "--format", "json"],
+        ["inspect", name, "--format", "json"],
         ["remove", "--force", name],
     ]
     project = name.removeprefix("agents-")
@@ -361,3 +362,390 @@ def test_remove_with_force_skips_the_running_check(tmp_path, fake_msb):
     assert result.exit_code == 0
     assert ["remove", "--force", name] in fake_msb["calls"]
     assert ["list", "--running", "--format", "json"] not in fake_msb["calls"]
+
+
+def inspect_with_named_volumes(tmp_path: Path, volumes: list[str]) -> str:
+    """Build an inspect payload with the workspace bind and named volumes."""
+    payload = json.loads(inspect_output(tmp_path))
+    mounts = payload["config"]["spec"]["mounts"]
+    for index, volume in enumerate(volumes):
+        mounts.append({"type": "Named", "name": volume, "guest": f"/data/store{index}"})
+    return json.dumps(payload)
+
+
+def _volume_remove_calls(behavior: dict) -> list[list[str]]:
+    """Return every recorded ``msb volume remove`` invocation."""
+    return [
+        call for call in behavior.get("calls", []) if call[:2] == ["volume", "remove"]
+    ]
+
+
+@pytest.mark.parametrize("volumes", [False, True])
+@pytest.mark.parametrize("force", [False, True])
+def test_remove_without_data_keeps_data_stores(tmp_path, fake_msb, volumes, force):
+    name = "agents-a"
+    data_volumes = ["agents-a.data.home", "agents-a.data.cache"]
+    fake_msb["stdout"] = list_output(name)
+    fake_msb["inspect_outputs"] = {
+        name: inspect_with_named_volumes(Path("/somewhere/a"), data_volumes)
+    }
+    fake_msb["volume_list"] = json.dumps(
+        [{"name": "agents-a-docker", "kind": "disk", "capacity_bytes": 5368709120}]
+    )
+    args = ["remove"]
+    if force:
+        args.append("-f")
+    if volumes:
+        args.append("--volumes")
+    args += ["--workspace", str(tmp_path), "a"]
+
+    result = runner.invoke(app, args, input=None if force else "y\n")
+
+    assert result.exit_code == 0
+    removed = [call[2] for call in _volume_remove_calls(fake_msb)]
+    for volume in data_volumes:
+        assert volume not in removed
+        assert (
+            f"Kept data store volume {volume}. Delete it with: "
+            f"agent-circus msb volume rm {volume}" in result.output
+        )
+    if volumes:
+        assert "agents-a-docker" in removed
+    else:
+        assert "agents-a-docker" not in removed
+
+
+def test_remove_with_data_deletes_saved_stores_and_keeps_docker_volume(
+    tmp_path, fake_msb
+):
+    name = "agents-a"
+    fake_msb["stdout"] = list_output(name)
+    fake_msb["inspect_outputs"] = {
+        name: inspect_with_named_volumes(Path("/somewhere/a"), ["agents-a.data.home"])
+    }
+    fake_msb["volume_list"] = json.dumps(
+        [{"name": "agents-a-docker", "kind": "disk", "capacity_bytes": 5368709120}]
+    )
+
+    result = runner.invoke(
+        app, ["remove", "-f", "--data", "--workspace", str(tmp_path), "a"]
+    )
+
+    assert result.exit_code == 0
+    removed = [call[2] for call in _volume_remove_calls(fake_msb)]
+    assert "agents-a.data.home" in removed
+    assert "agents-a-docker" not in removed
+    assert "✓ Deleted data store volume agents-a.data.home" in result.output
+    assert "Kept docker volume agents-a-docker" in result.output
+
+
+def test_remove_with_data_keeps_volumes_of_similar_project(tmp_path, fake_msb):
+    fake_msb["stdout"] = list_output("agents-foo", "agents-foo-data")
+    fake_msb["inspect_outputs"] = {
+        "agents-foo": inspect_with_named_volumes(
+            Path("/somewhere/foo"), ["agents-foo.data.home"]
+        ),
+        "agents-foo-data": inspect_with_named_volumes(
+            Path("/somewhere/foo-data"), ["agents-foo-data.data.home"]
+        ),
+    }
+
+    result = runner.invoke(
+        app, ["remove", "-f", "--data", "--workspace", str(tmp_path), "foo"]
+    )
+
+    assert result.exit_code == 0
+    removed = [call[2] for call in _volume_remove_calls(fake_msb)]
+    assert "agents-foo.data.home" in removed
+    assert "agents-foo-data.data.home" not in removed
+    assert ["remove", "--force", "agents-foo"] in fake_msb["calls"]
+    assert ["remove", "--force", "agents-foo-data"] not in fake_msb["calls"]
+
+
+def test_remove_with_data_keeps_unprefixed_named_volume(tmp_path, fake_msb):
+    name = "agents-foo"
+    fake_msb["stdout"] = list_output(name)
+    fake_msb["inspect_outputs"] = {
+        name: inspect_with_named_volumes(
+            Path("/somewhere/foo"),
+            [
+                "agents-foo.data.home",
+                "agents-foo-data.data.home",
+                "shared-cache",
+            ],
+        )
+    }
+
+    result = runner.invoke(
+        app, ["remove", "-f", "--data", "--workspace", str(tmp_path), "foo"]
+    )
+
+    assert result.exit_code == 0
+    removed = [call[2] for call in _volume_remove_calls(fake_msb)]
+    assert removed == ["agents-foo.data.home"]
+
+
+def test_remove_with_data_prompt_names_stores_and_aborts_on_no(tmp_path, fake_msb):
+    name = "agents-a"
+    data_volumes = ["agents-a.data.alpha", "agents-a.data.beta"]
+    fake_msb["stdout"] = list_output(name)
+    fake_msb["inspect_outputs"] = {
+        name: inspect_with_named_volumes(Path("/somewhere/a"), data_volumes)
+    }
+
+    result = runner.invoke(
+        app,
+        ["remove", "--data", "--workspace", str(tmp_path), "a"],
+        input="n\n",
+    )
+
+    assert result.exit_code == 0
+    assert "Aborted." in result.output
+    for volume in data_volumes:
+        assert volume in result.output
+    assert not [call for call in fake_msb["calls"] if call[0] == "remove"]
+    assert _volume_remove_calls(fake_msb) == []
+
+
+def test_remove_failure_deletes_no_data_store(tmp_path, fake_msb):
+    name = "agents-a"
+    fake_msb["stdout"] = list_output(name)
+    fake_msb["inspect_outputs"] = {
+        name: inspect_with_named_volumes(Path("/somewhere/a"), ["agents-a.data.home"])
+    }
+    fake_msb["fail_for"] = [name]
+    fake_msb["stderr"] = "error: sandbox agents-a is running"
+
+    result = runner.invoke(
+        app, ["remove", "-f", "--data", "--workspace", str(tmp_path), "a"]
+    )
+
+    assert result.exit_code == 1
+    assert "Error:" in result.output
+    assert _volume_remove_calls(fake_msb) == []
+
+
+def test_remove_data_delete_failure_tries_others_and_exits_one(tmp_path, fake_msb):
+    name = "agents-a"
+    fake_msb["stdout"] = list_output(name)
+    fake_msb["inspect_outputs"] = {
+        name: inspect_with_named_volumes(
+            Path("/somewhere/a"), ["agents-a.data.alpha", "agents-a.data.beta"]
+        )
+    }
+    fake_msb["fail_for"] = ["agents-a.data.alpha"]
+    fake_msb["stderr"] = "permission denied"
+
+    result = runner.invoke(
+        app, ["remove", "-f", "--data", "--workspace", str(tmp_path), "a"]
+    )
+
+    assert result.exit_code == 1
+    removed = [call[2] for call in _volume_remove_calls(fake_msb)]
+    assert "agents-a.data.alpha" in removed
+    assert "agents-a.data.beta" in removed
+    assert (
+        "Error: could not delete data store volume agents-a.data.alpha: "
+        "msb failed: permission denied" in result.output
+    )
+    assert "✓ Deleted data store volume agents-a.data.beta" in result.output
+
+
+@pytest.mark.parametrize(("data", "expected_code"), [(True, 1), (False, 0)])
+def test_remove_unreadable_saved_config_keeps_stores(
+    tmp_path, fake_msb, monkeypatch, data, expected_code
+):
+    name = "agents-a"
+    fake_msb["stdout"] = list_output(name)
+    fake_msb["inspect_outputs"] = {name: inspect_output(Path("/somewhere/a"))}
+    gateway = fake_msb["gateway"]
+    original_saved_config = gateway.saved_config
+    calls = 0
+
+    async def flaky_saved_config(sandbox_name: str) -> str:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return await original_saved_config(sandbox_name)
+        raise MsbCommandError("msb inspect failed", returncode=1)
+
+    monkeypatch.setattr(gateway, "saved_config", flaky_saved_config)
+    args = ["remove", "-f"]
+    if data:
+        args.append("--data")
+    args += ["--workspace", str(tmp_path), "a"]
+
+    result = runner.invoke(app, args)
+
+    assert result.exit_code == expected_code
+    assert gateway.remove_calls == [(name, {"force": True})]
+    assert _volume_remove_calls(fake_msb) == []
+    assert (
+        "Warning: could not read which data stores a used. No data store was "
+        "deleted. List all volumes with: agent-circus volumes" in result.output
+    )
+
+
+def test_remove_with_data_handles_stores_of_each_project(tmp_path, fake_msb):
+    fake_msb["stdout"] = list_output("agents-alpha", "agents-beta")
+    fake_msb["inspect_outputs"] = {
+        "agents-alpha": inspect_with_named_volumes(
+            Path("/somewhere/alpha"), ["agents-alpha.data.a"]
+        ),
+        "agents-beta": inspect_with_named_volumes(
+            Path("/elsewhere/beta"), ["agents-beta.data.b"]
+        ),
+    }
+
+    result = runner.invoke(
+        app,
+        ["remove", "-f", "--data", "--workspace", str(tmp_path), "alpha", "beta"],
+    )
+
+    assert result.exit_code == 0
+    removed = [call[2] for call in _volume_remove_calls(fake_msb)]
+    assert "agents-alpha.data.a" in removed
+    assert "agents-beta.data.b" in removed
+
+
+@pytest.mark.parametrize("volumes", [False, True])
+@pytest.mark.parametrize("force", [False, True])
+def test_destroy_without_data_keeps_data_stores(tmp_path, fake_msb, volumes, force):
+    name = existing_workspace_project(fake_msb, tmp_path)
+    data_volumes = [f"{name}.data.home", f"{name}.data.cache"]
+    fake_msb["inspect_json"] = inspect_with_named_volumes(tmp_path, data_volumes)
+    fake_msb["volume_list"] = json.dumps(
+        [{"name": f"{name}-docker", "kind": "disk", "capacity_bytes": 5368709120}]
+    )
+    args = ["destroy"]
+    if force:
+        args.append("-f")
+    if volumes:
+        args.append("--volumes")
+    args += ["--workspace", str(tmp_path)]
+
+    result = runner.invoke(app, args, input=None if force else "y\n")
+
+    assert result.exit_code == 0
+    removed = [call[2] for call in _volume_remove_calls(fake_msb)]
+    for volume in data_volumes:
+        assert volume not in removed
+        assert (
+            f"Kept data store volume {volume}. Delete it with: "
+            f"agent-circus msb volume rm {volume}" in result.output
+        )
+    if volumes:
+        assert f"{name}-docker" in removed
+    else:
+        assert f"{name}-docker" not in removed
+
+
+def test_destroy_with_data_deletes_saved_stores_and_keeps_docker_volume(
+    tmp_path, fake_msb
+):
+    name = existing_workspace_project(fake_msb, tmp_path)
+    volume = f"{name}.data.home"
+    fake_msb["inspect_json"] = inspect_with_named_volumes(tmp_path, [volume])
+    fake_msb["volume_list"] = json.dumps(
+        [{"name": f"{name}-docker", "kind": "disk", "capacity_bytes": 5368709120}]
+    )
+
+    result = runner.invoke(
+        app, ["destroy", "-f", "--data", "--workspace", str(tmp_path)]
+    )
+
+    assert result.exit_code == 0
+    removed = [call[2] for call in _volume_remove_calls(fake_msb)]
+    assert volume in removed
+    assert f"{name}-docker" not in removed
+    assert f"✓ Deleted data store volume {volume}" in result.output
+    assert f"Kept docker volume {name}-docker" in result.output
+
+
+def test_destroy_with_data_prompt_names_stores_and_aborts_on_no(tmp_path, fake_msb):
+    name = existing_workspace_project(fake_msb, tmp_path)
+    volume = f"{name}.data.home"
+    fake_msb["inspect_json"] = inspect_with_named_volumes(tmp_path, [volume])
+
+    result = runner.invoke(
+        app, ["destroy", "--data", "--workspace", str(tmp_path)], input="n\n"
+    )
+
+    assert result.exit_code == 0
+    assert "Aborted." in result.output
+    assert volume in result.output
+    assert not [call for call in fake_msb["calls"] if call[0] == "remove"]
+    assert _volume_remove_calls(fake_msb) == []
+
+
+def test_destroy_failure_deletes_no_data_store(tmp_path, fake_msb):
+    name = existing_workspace_project(fake_msb, tmp_path)
+    volume = f"{name}.data.home"
+    fake_msb["inspect_json"] = inspect_with_named_volumes(tmp_path, [volume])
+    fake_msb["fail_for"] = [name]
+    fake_msb["stderr"] = f"error: sandbox {name} cannot be removed"
+
+    result = runner.invoke(
+        app, ["destroy", "-f", "--data", "--workspace", str(tmp_path)]
+    )
+
+    assert result.exit_code == 1
+    assert "Error:" in result.output
+    assert _volume_remove_calls(fake_msb) == []
+
+
+def test_destroy_data_delete_failure_tries_others_and_exits_one(tmp_path, fake_msb):
+    name = existing_workspace_project(fake_msb, tmp_path)
+    first = f"{name}.data.alpha"
+    second = f"{name}.data.beta"
+    fake_msb["inspect_json"] = inspect_with_named_volumes(tmp_path, [first, second])
+    fake_msb["fail_for"] = [first]
+    fake_msb["stderr"] = "permission denied"
+
+    result = runner.invoke(
+        app, ["destroy", "-f", "--data", "--workspace", str(tmp_path)]
+    )
+
+    assert result.exit_code == 1
+    removed = [call[2] for call in _volume_remove_calls(fake_msb)]
+    assert first in removed
+    assert second in removed
+    assert (
+        f"Error: could not delete data store volume {first}: "
+        "msb failed: permission denied" in result.output
+    )
+
+
+@pytest.mark.parametrize(("data", "expected_code"), [(True, 1), (False, 0)])
+def test_destroy_unreadable_saved_config_keeps_stores(
+    tmp_path, fake_msb, monkeypatch, data, expected_code
+):
+    name = existing_workspace_project(fake_msb, tmp_path)
+    gateway = fake_msb["gateway"]
+    original_saved_config = gateway.saved_config
+    calls = 0
+
+    async def flaky_saved_config(sandbox_name: str) -> str:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return await original_saved_config(sandbox_name)
+        raise MsbCommandError("msb inspect failed", returncode=1)
+
+    monkeypatch.setattr(gateway, "saved_config", flaky_saved_config)
+    args = ["destroy", "-f"]
+    if data:
+        args.append("--data")
+    args += ["--workspace", str(tmp_path)]
+
+    result = runner.invoke(app, args)
+
+    assert result.exit_code == expected_code
+    assert gateway.remove_calls == [(name, {"force": True})]
+    assert _volume_remove_calls(fake_msb) == []
+    project = name.removeprefix("agents-")
+    assert (
+        f"Warning: could not read which data stores {project} used. No data "
+        "store was deleted. List all volumes with: agent-circus volumes"
+        in result.output
+    )

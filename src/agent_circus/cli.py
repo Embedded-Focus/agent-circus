@@ -260,6 +260,7 @@ from .sandbox import (
     parse_inspect_bind_mounts,
     parse_inspect_disk_config,
     parse_inspect_mask_mounts,
+    parse_inspect_named_volumes,
     parse_inspect_ports,
     parse_inspect_ports_ordered,
     parse_root_disk_spec,
@@ -1188,6 +1189,73 @@ def _docker_volumes(gateway: MsbGateway) -> dict[str, VolumeInfo] | None:
     return {volume.name: volume for volume in volumes}
 
 
+def _sandbox_data_volumes(gateway: MsbGateway, sandbox_name: str) -> list[str] | None:
+    """Return the data store volumes saved in a sandbox configuration.
+
+    Only named volumes in the sandbox's saved configuration whose names
+    start with the sandbox data store prefix count. A missing or
+    unreadable configuration returns ``None`` so callers keep the data.
+
+    :param gateway: The SDK gateway.
+    :param sandbox_name: Internal sandbox name (``agents-<project>``).
+    :returns: Sorted volume names, or ``None`` when the saved
+        configuration cannot be read.
+    """
+    try:
+        saved = run_async(gateway.saved_config(sandbox_name))
+        named = parse_inspect_named_volumes(saved)
+    except (MsbCommandError, ConfigurationError) as e:
+        logger.debug("Could not read the data store volumes of %s: %s", sandbox_name, e)
+        return None
+    prefix = f"{sandbox_name}{DATA_VOLUME_INFIX}"
+    return sorted({name for name in named.values() if name.startswith(prefix)})
+
+
+def _finish_data_volumes(
+    invoker: MsbInvoker,
+    volumes: list[str] | None,
+    project_name: str,
+    *,
+    delete: bool,
+) -> bool:
+    """Report or delete the data store volumes of a removed sandbox.
+
+    :param invoker: Invoker bound to the resolved msb binary.
+    :param volumes: Result of :func:`_sandbox_data_volumes` taken before
+        removal, or ``None`` when it could not be read.
+    :param project_name: Public project name for the warning.
+    :param delete: Delete the volumes instead of keeping them.
+    :returns: ``True`` when the command can exit successfully; ``False``
+        when a requested deletion failed or the volumes were unreadable.
+    """
+    if volumes is None:
+        typer.echo(
+            f"Warning: could not read which data stores {project_name} used. "
+            "No data store was deleted. List all volumes with: agent-circus volumes",
+            err=True,
+        )
+        return not delete
+    ok = True
+    for volume in volumes:
+        if not delete:
+            typer.echo(
+                f"Kept data store volume {volume}. Delete it with: "
+                f"agent-circus msb volume rm {volume}"
+            )
+            continue
+        try:
+            invoker.run(build_volume_remove_args(volume))
+        except AgentCircusError as e:
+            typer.echo(
+                f"Error: could not delete data store volume {volume}: {e}",
+                err=True,
+            )
+            ok = False
+            continue
+        typer.echo(f"✓ Deleted data store volume {volume}")
+    return ok
+
+
 def _finish_docker_volume(
     invoker: MsbInvoker,
     volumes: dict[str, VolumeInfo] | None,
@@ -1264,6 +1332,13 @@ def remove(
             help="Also delete the persistent docker volume (all docker images and data in it).",
         ),
     ] = False,
+    data: Annotated[
+        bool,
+        typer.Option(
+            "--data",
+            help="Also delete the data stores of the project. This cannot be undone.",
+        ),
+    ] = False,
 ) -> None:
     """Remove agent-circus projects and their guest state.
 
@@ -1274,7 +1349,8 @@ def remove(
     workspace's project is removed and its recorded workspace must
     match. Without --force, a confirmation prompt is shown and a
     running project is not stopped. A persistent docker volume is kept
-    unless --volumes is given.
+    unless --volumes is given. Data store volumes are kept unless
+    --data is given.
     """
     _config, invoker = _resolve_invoker(workspace)
     try:
@@ -1296,14 +1372,37 @@ def remove(
         typer.echo(f"Error: {e}", err=True)
         raise typer.Exit(code=1) from e
     existing = _docker_volumes(create_gateway(_config.binary))
+    data_volumes_by_sandbox = {
+        target.identity.sandbox_name: _sandbox_data_volumes(
+            create_gateway(_config.binary), target.identity.sandbox_name
+        )
+        for target in targets
+    }
 
     if not force:
         _fail_on_running_targets(invoker, targets)
         described = ", ".join(_describe_project_target(target) for target in targets)
-        if volumes:
+        data_names = [
+            volume
+            for target in targets
+            for volume in (data_volumes_by_sandbox[target.identity.sandbox_name] or [])
+        ]
+        if volumes and not data:
             typer.echo(
                 f"This will remove project(s): {described}, "
                 "and delete their persistent docker volumes."
+            )
+        elif data:
+            typer.echo(
+                f"This will remove project(s): {described}"
+                + (", and delete their persistent docker volumes" if volumes else "")
+                + ", and delete "
+                + (
+                    "these data store volumes: " + ", ".join(data_names)
+                    if data_names
+                    else "their data store volumes"
+                )
+                + "."
             )
         else:
             typer.echo(f"This will remove project(s): {described}.")
@@ -1311,6 +1410,7 @@ def remove(
             typer.echo("Aborted.")
             raise typer.Exit(code=0)
 
+    failed = False
     for target in targets:
         sandbox_name = target.identity.sandbox_name
         try:
@@ -1325,6 +1425,15 @@ def remove(
             docker_volume_name_for_sandbox(sandbox_name),
             delete=volumes,
         )
+        if not _finish_data_volumes(
+            invoker,
+            data_volumes_by_sandbox[sandbox_name],
+            target.identity.project_name,
+            delete=data,
+        ):
+            failed = True
+    if failed:
+        raise typer.Exit(code=1)
 
 
 def _fail_on_running_targets(invoker: MsbInvoker, targets: list[ProjectTarget]) -> None:
@@ -5698,6 +5807,13 @@ def destroy(
             help="Also delete the persistent docker volume (all docker images and data in it).",
         ),
     ] = False,
+    data: Annotated[
+        bool,
+        typer.Option(
+            "--data",
+            help="Also delete the data stores of the project. This cannot be undone.",
+        ),
+    ] = False,
 ) -> None:
     """Remove the workspace project including all guest state.
 
@@ -5705,7 +5821,8 @@ def destroy(
     guest-only state (image layers, caches). Workspace files mounted
     from the host are not affected. The project's recorded workspace
     must match this workspace. A persistent docker volume is kept
-    unless --volumes is given.
+    unless --volumes is given. Data store volumes are kept unless
+    --data is given.
     """
     _fail_on_linked_worktree(workspace)
     config, invoker = _resolve_invoker(workspace)
@@ -5720,6 +5837,7 @@ def destroy(
     name = target.identity.sandbox_name
     volume = docker_volume_name_for_sandbox(name)
     existing = _docker_volumes(gateway)
+    data_volumes = _sandbox_data_volumes(gateway, name)
     missing = find_missing_worktrees(workspace)
     if missing:
         typer.echo(
@@ -5732,12 +5850,22 @@ def destroy(
     if not force:
         project = target.identity.project_name
         if volumes and existing is not None and volume in existing:
-            typer.echo(
+            prompt = (
                 f"This will remove project {project} and all its guest state, "
                 f"and delete docker volume {volume} with all docker images in it."
             )
         else:
-            typer.echo(f"This will remove project {project} and all its guest state.")
+            prompt = f"This will remove project {project} and all its guest state."
+        if data:
+            if data_volumes:
+                prompt += (
+                    " This will also delete these data store volumes: "
+                    + ", ".join(data_volumes)
+                    + "."
+                )
+            else:
+                prompt += " This will also delete the data stores of the project."
+        typer.echo(prompt)
         if not typer.confirm("Are you sure you want to continue?"):
             typer.echo("Aborted.")
             raise typer.Exit(code=0)
@@ -5748,6 +5876,10 @@ def destroy(
         raise typer.Exit(code=1) from e
     typer.echo(f"✓ Destroyed project {target.identity.project_name}")
     _finish_docker_volume(invoker, existing, volume, delete=volumes)
+    if not _finish_data_volumes(
+        invoker, data_volumes, target.identity.project_name, delete=data
+    ):
+        raise typer.Exit(code=1)
 
 
 #: Exit code of ``exec`` when the guest has no such command, as in a shell.

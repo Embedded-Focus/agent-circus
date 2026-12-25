@@ -1,5 +1,6 @@
 """Tests for project data stores."""
 
+import json
 import logging
 import re
 from pathlib import Path
@@ -10,7 +11,12 @@ from fake_gateway import FakeGateway, sandbox_entry, saved_config_spec
 from typer.testing import CliRunner
 
 import agent_circus.cli as cli_module
-from agent_circus.cli import _boot_settings_sdk, _resolve_data_volumes, app
+from agent_circus.cli import (
+    _boot_settings_sdk,
+    _resolve_data_volumes,
+    _sandbox_data_volumes,
+    app,
+)
 from agent_circus.config import (
     AgentCircusConfig,
     DataStoreConfig,
@@ -20,7 +26,7 @@ from agent_circus.config import (
     sandbox_name_for_workspace,
 )
 from agent_circus.exceptions import ConfigurationError, MsbCommandError
-from agent_circus.sandbox import VolumeInfo
+from agent_circus.sandbox import VolumeInfo, parse_inspect_named_volumes
 
 runner = CliRunner()
 
@@ -602,3 +608,80 @@ def test_up_names_docker_volume_when_store_volume_is_not_in_error(
         "time. Stop the other sandbox and try again." in result.output
     )
     assert gateway.remove_calls == [name]
+
+
+def test_parse_inspect_named_volumes_returns_named_mounts():
+    output = json.dumps(
+        {
+            "config": {
+                "spec": {
+                    "mounts": [
+                        {"type": "Bind", "host": "/host", "guest": "/workspace"},
+                        {
+                            "type": "Named",
+                            "name": "agents-foo-docker",
+                            "guest": "/var/lib/docker",
+                        },
+                        {
+                            "type": "Named",
+                            "name": "agents-foo.data.hermes-home",
+                            "guest": "/var/lib/hermes",
+                        },
+                        {"type": "Owned", "storage": {"kind": "disk"}},
+                        {"type": "Named", "guest": "/missing-name"},
+                        {"type": "Named", "name": "missing-guest"},
+                    ]
+                }
+            }
+        }
+    )
+    assert parse_inspect_named_volumes(output) == {
+        "/var/lib/docker": "agents-foo-docker",
+        "/var/lib/hermes": "agents-foo.data.hermes-home",
+    }
+
+
+def test_parse_inspect_named_volumes_rejects_invalid_output():
+    with pytest.raises(ConfigurationError):
+        parse_inspect_named_volumes("not json")
+
+
+def test_sandbox_data_volumes_returns_sorted_prefixed_volumes():
+    gateway = FakeGateway()
+    gateway.saved_config_results["agents-foo"] = {
+        "spec": {
+            "mounts": [
+                {"type": "Named", "name": "agents-foo.data.b", "guest": "/data/b"},
+                {"type": "Named", "name": "agents-foo-docker", "guest": "/docker"},
+                {"type": "Named", "name": "agents-foo.data.a", "guest": "/data/a"},
+                {
+                    "type": "Named",
+                    "name": "agents-foo-data.data.x",
+                    "guest": "/data/x",
+                },
+                {"type": "Named", "name": "shared-cache", "guest": "/data/shared"},
+            ]
+        }
+    }
+    assert _sandbox_data_volumes(gateway, "agents-foo") == [
+        "agents-foo.data.a",
+        "agents-foo.data.b",
+    ]
+
+
+def test_sandbox_data_volumes_returns_none_when_saved_config_fails():
+    gateway = FakeGateway()
+    gateway.saved_config_errors["agents-foo"] = MsbCommandError(
+        "msb inspect failed", returncode=1
+    )
+    assert _sandbox_data_volumes(gateway, "agents-foo") is None
+
+
+def test_sandbox_data_volumes_returns_none_for_invalid_saved_config(monkeypatch):
+    gateway = FakeGateway()
+
+    async def invalid_saved_config(name: str) -> str:
+        return "not json"
+
+    monkeypatch.setattr(gateway, "saved_config", invalid_saved_config)
+    assert _sandbox_data_volumes(gateway, "agents-foo") is None
