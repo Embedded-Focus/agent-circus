@@ -642,10 +642,10 @@ Rules and limits:
   the size that the error names, or delete the volume.
 - Only one running sandbox can use a disk volume at a time. msb refuses
   a second one, and `up` reports that the volume is in use.
-- Up to version 3.0.0rc2, agent-circus ignored `[project] name` here and
-  named the volume after the workspace folder. If `up` finds only such an
-  old volume, it prints a warning and creates a new, empty volume. It does
-  not change the old one.
+- Versions before 2.1.2, and the 3.0.0 pre-releases up to rc2, ignored
+  `[project] name` here and named the volume after the workspace folder.
+  If `up` finds only such an old volume, it prints a warning and creates
+  a new, empty volume. It does not change the old one.
 - An existing sandbox keeps the disk it was created with. After you turn
   the setting on or off, `up` warns until you re-create the sandbox. The
   images on the old private disk are lost when you re-create it.

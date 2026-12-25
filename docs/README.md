@@ -61,13 +61,13 @@ below links to the section that explains it.
 
 ### Agents and Editors
 
-- Pi, OpenCode, Claude Code, and Codex are [installed from
+- Pi, OpenCode, Claude Code, Codex, and Mistral Vibe are [installed from
   definitions](agents.md#running-agents); you select them and pin their
   [versions](harnesses.md#selection-and-version-pins).
 - agent-circus [brings your host login and harness
   configuration](agents.md#running-agents) into the sandbox. It mounts the
-  directories of Claude Code and Codex, and it copies the files of Pi and
-  OpenCode.
+  directories of Claude Code, Codex, and Mistral Vibe, and it copies the
+  files of Pi and OpenCode.
 - Editors connect to the agents through the [Agent Client
   Protocol](agents.md#setting-up-editors-to-work-with-acp) (ACP), and the sandbox
   boundary stays in place. The README shows the setup for Emacs.

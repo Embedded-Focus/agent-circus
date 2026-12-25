@@ -22,7 +22,7 @@ and composes both into the image of each sandbox. This section moves a
 - **No Podman or Docker on the host.** agent-circus talks to the
   registry and to msb itself. You can uninstall them.
 - **The first `up` takes about a minute.** It pulls the base image and
-  installs the four harnesses. Later boots reuse the cached layers and
+  installs the five harnesses. Later boots reuse the cached layers and
   take about 2 seconds, as before.
 - **Version updates are yours to make.** 2.x shipped the agent versions
   inside the image. 3.0 installs them from definitions, so you pin a
@@ -90,7 +90,7 @@ A new agent-circus release also brings new default versions.
 
 ### Doctor Check IDs
 
-Scripts that read `agent-circus doctor --json` must follow these
+Scripts that read `agent-circus doctor --format json` must follow these
 renames:
 
 | 2.x check | 3.0 check |
@@ -118,8 +118,15 @@ agent-circus rm -f && agent-circus up
 ```
 
 The workspace files stay on the host. Do this once no work is running
-in the sandbox. After the last 2.x sandbox is gone, remove the old 2.x
-images:
+in the sandbox.
+
+If the project sets `[project] name` and `docker_disk_persist = true`,
+and an agent-circus version before 2.1.2 created the sandbox, the new
+sandbox starts with an empty docker volume. `up` prints a warning that
+names the old volume. See
+[Docker and Disks](docs/configuration.md#docker-and-disks).
+
+After the last 2.x sandbox is gone, remove the old 2.x images:
 
 ``` shell
 agent-circus image prune --legacy

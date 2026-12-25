@@ -47,18 +47,19 @@ machine, and composes both into the image of the sandbox. No container
 engine runs on your host.
 
 agent-circus 3 builds on Microsandbox. Version 1 ran the agents in
-Docker or Podman containers. To move a project from version 1, read
+Docker or Podman containers. To move a project from version 1 or 2, read
 [Migrating](MIGRATING.md). Version 1 stays on the
 [`v1` branch](https://github.com/Embedded-Focus/agent-circus/tree/v1)
 and gets security updates only. Version 2 stays on the
-[`v2` branch](https://github.com/Embedded-Focus/agent-circus/tree/v2).
+[`v2` branch](https://github.com/Embedded-Focus/agent-circus/tree/v2)
+and gets fixes only.
 
 ## Features
 
 - Each project runs in its own sandbox, a small virtual machine with its
   own Linux kernel.
-- Pi, OpenCode, Claude Code, and Codex are installed on demand, with
-  your login and configuration from the host.
+- Pi, OpenCode, Claude Code, Codex, and Mistral Vibe are installed on
+  demand, with your login and configuration from the host.
 - Safe defaults work without a configuration file. One short TOML file
   adds what your project needs.
 - Editors connect to the agents through the Agent Client Protocol (ACP).
