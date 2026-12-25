@@ -1305,7 +1305,7 @@ async def _collect_sandbox_results(context: DoctorContext) -> list[DoctorResult]
     # The shadow check judges a running sandbox by its live mounts
     # (the one binary inspect read) and a stopped one by its saved
     # config; see :func:`_mask_document`.
-    mask_doc, _mask_active = _mask_document(context, running)
+    mask_doc, mask_active = _mask_document(context, running)
     return [
         check_sandbox_exists(name, sandbox, discoverable=True),
         check_sandbox_state(name, sandbox),
@@ -1323,7 +1323,7 @@ async def _collect_sandbox_results(context: DoctorContext) -> list[DoctorResult]
             context.workspace,
             mask_doc,
             context.harnesses,
-            running=running,
+            active=mask_active,
         ),
         await check_sandbox_host_cas(gateway, context.config, name, running=running),
         await check_sandbox_exec(gateway, name, running=running),
@@ -1344,16 +1344,18 @@ async def _collect_sandbox_results(context: DoctorContext) -> list[DoctorResult]
 def _mask_document(context: DoctorContext, running: bool) -> tuple[str | None, bool]:
     """Return the inspect document the shadow check reads, and its state.
 
-    A running sandbox is judged by its live ``active_config`` mounts,
-    which only the binary inspect document carries (gap G1); a stopped
-    one by its saved config from the gateway. ``None`` means the
-    document was not fetched or the read failed.
+    A running sandbox with configured masks is judged by its live
+    ``active_config`` mounts, which only the binary inspect document
+    carries (gap G1). If that read failed, the document is ``None``: the
+    saved config could show a mask that the running sandbox lacks. In
+    all other cases the saved config from the gateway is enough.
 
     :param context: Shared inputs for this run.
     :param running: Whether the workspace sandbox is running.
     :returns: The document and whether it carries the live mounts.
     """
-    if running and context.active_config is not None:
+    assert context.config is not None
+    if running and context.config.shadow:
         return context.active_config, True
     return context.saved_config, False
 
@@ -2015,7 +2017,7 @@ def check_sandbox_shadow(
     inspect_output: str | None,
     harnesses: SelectedHarnesses | None,
     *,
-    running: bool,
+    active: bool,
 ) -> DoctorResult:
     """Compare the sandbox's shadow masks with the shadow configuration.
 
@@ -2034,7 +2036,8 @@ def check_sandbox_shadow(
     :param harnesses: The selected harnesses, whose mounts join the
         share list the masks are validated against; ``None`` skips the
         harness mount comparisons.
-    :param running: Whether the sandbox is running.
+    :param active: Whether *inspect_output* carries the live
+        ``active_config`` mounts; ``False`` reads the saved ``config``.
     :returns: The ``sandbox.shadow`` result.
     """
     if inspect_output is None:
@@ -2059,7 +2062,7 @@ def check_sandbox_shadow(
             detail=str(e),
         )
     try:
-        mounts = parse_inspect_mask_mounts(inspect_output, active=running)
+        mounts = parse_inspect_mask_mounts(inspect_output, active=active)
     except (MsbCommandError, ConfigurationError) as e:
         # An unreadable or state-mismatched inspect document is a
         # verification gap, not a finding: the launch path applies the

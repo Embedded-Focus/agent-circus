@@ -1382,7 +1382,15 @@ class ScriptedGateway:
         return parse_sandbox_list_output(result.stdout)
 
     async def saved_config(self, name: str) -> str:
-        return self._invoker.run(["inspect", name]).stdout
+        # Like the real gateway, never deliver the live settings.
+        output = self._invoker.run(["inspect", name]).stdout
+        try:
+            document = _json.loads(output)
+        except ValueError:
+            return output
+        if isinstance(document, dict):
+            document.pop("active_config", None)
+        return _json.dumps(document)
 
     async def exec(self, name, command, *, check=True, timeout=None, **kwargs):
         self.exec_calls.append(list(command))
@@ -2051,3 +2059,46 @@ def test_shadow_check_does_not_create_system_skill_store(
     by_id = {r.check_id: r for r in results}
     assert by_id["sandbox.shadow"].status is PASS
     assert not store.exists()
+
+
+def test_shadow_check_passes_for_running_sandbox_without_entries(tmp_path, monkeypatch):
+    """The saved config is enough when no shadow entry is configured."""
+    context = make_sandbox_context(
+        tmp_path,
+        monkeypatch,
+        ScriptedMsb(inspect_json=RUNNING_INSPECT),
+        config_text=MIRROR_OFF_CONFIG,
+    )
+    by_id = {r.check_id: r for r in collect_sandbox(context)}
+    assert by_id["sandbox.shadow"].status is PASS
+    assert by_id["sandbox.shadow"].summary == "No shadow entries are configured."
+
+
+def test_shadow_check_skips_when_live_mounts_are_unreadable(
+    tmp_path, monkeypatch, tmp_path_factory
+):
+    """The saved config must not stand in for the live mounts.
+
+    It could show a mask that the running sandbox does not have.
+    """
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path_factory.mktemp("state")))
+    (tmp_path / "secret.env").write_text("TOKEN=x")
+    context = make_sandbox_context(
+        tmp_path,
+        monkeypatch,
+        ScriptedMsb(inspect_json=RUNNING_INSPECT),
+        config_text='shadow = ["secret.env"]\n' + MIRROR_OFF_CONFIG,
+    )
+
+    class BrokenInvoker:
+        """Fail the binary inspect read of the live mounts."""
+
+        def __init__(self, _binary) -> None:
+            pass
+
+        def run(self, args, **kwargs):
+            raise AgentCircusError("inspect failed")
+
+    monkeypatch.setattr(doctor_module, "MsbInvoker", BrokenInvoker)
+    by_id = {r.check_id: r for r in collect_sandbox(context)}
+    assert by_id["sandbox.shadow"].status is SKIP
