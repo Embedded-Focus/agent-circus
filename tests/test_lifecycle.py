@@ -2261,6 +2261,63 @@ def test_up_boots_with_persistent_docker_volume(tmp_path, fake_msb):
     assert boots[0]["docker_disk_mib"] == 10240
 
 
+def _enable_persistent_docker_with_project_name(workspace: Path) -> None:
+    """Write a config with a persistent docker volume and a project name."""
+    _enable_persistent_docker(workspace)
+    config_file = workspace / ".agent-circus" / "config.toml"
+    config_file.write_text(
+        '[project]\nname = "my-project"\n' + config_file.read_text(encoding="utf-8"),
+        encoding="utf-8",
+    )
+
+
+def test_up_names_docker_volume_after_explicit_project_name(tmp_path, fake_msb):
+    """``rm --volumes`` looks for this name, so the folder must not matter."""
+    _enable_persistent_docker_with_project_name(tmp_path)
+    result = runner.invoke(app, ["up", "--workspace", str(tmp_path)])
+    assert result.exit_code == 0
+    boots = fake_msb["gateway"].boot_calls
+    assert [boot["docker_volume"] for boot in boots] == ["agents-my-project-docker"]
+
+
+def test_up_accepts_project_name_when_folder_name_is_unusable(tmp_path, fake_msb):
+    workspace = tmp_path / "___"
+    workspace.mkdir()
+    _enable_persistent_docker_with_project_name(workspace)
+    result = runner.invoke(app, ["up", "--workspace", str(workspace)])
+    assert result.exit_code == 0
+    boots = fake_msb["gateway"].boot_calls
+    assert [boot["docker_volume"] for boot in boots] == ["agents-my-project-docker"]
+
+
+def test_up_warns_about_docker_volume_named_after_folder(tmp_path, fake_msb):
+    old = sandbox_name_for_workspace(tmp_path) + "-docker"
+    _enable_persistent_docker_with_project_name(tmp_path)
+    fake_msb["volume_list"] = json.dumps(
+        [{"name": old, "kind": "disk", "capacity_bytes": 10737418240}]
+    )
+    result = runner.invoke(app, ["up", "--workspace", str(tmp_path)])
+    assert result.exit_code == 0
+    assert f"agent-circus msb volume rm {old}" in " ".join(result.output.split())
+    assert "agents-my-project-docker" in result.output
+    assert not [c for c in fake_msb["calls"] if c[:2] == ["volume", "remove"]]
+
+
+def test_up_does_not_warn_about_old_volume_when_new_one_exists(tmp_path, fake_msb):
+    """The warning is for the first boot after the update only."""
+    old = sandbox_name_for_workspace(tmp_path) + "-docker"
+    _enable_persistent_docker_with_project_name(tmp_path)
+    fake_msb["volume_list"] = json.dumps(
+        [
+            {"name": name, "kind": "disk", "capacity_bytes": 10737418240}
+            for name in (old, "agents-my-project-docker")
+        ]
+    )
+    result = runner.invoke(app, ["up", "--workspace", str(tmp_path)])
+    assert result.exit_code == 0
+    assert old not in result.output
+
+
 def test_up_reuses_matching_docker_volume(tmp_path, fake_msb):
     name = sandbox_name_for_workspace(tmp_path)
     vol = name + "-docker"

@@ -159,7 +159,7 @@ ADDITIONAL_DIRS_GUEST_BASE = "/workspaces"
 DEFAULT_WORKTREE_MIRROR = True
 
 #: Suffix of the persistent docker volume name (see
-#: :func:`docker_volume_name_for_workspace`).
+#: :func:`docker_volume_name_for_sandbox`).
 DOCKER_VOLUME_SUFFIX = "-docker"
 
 #: vsock port the host SSH agent is exposed on (guest connects to CID 2).
@@ -1415,21 +1415,6 @@ def docker_volume_name_for_sandbox(sandbox_name: str) -> str:
     :returns: ``<sandbox name>-docker``.
     """
     return f"{sandbox_name}{DOCKER_VOLUME_SUFFIX}"
-
-
-def docker_volume_name_for_workspace(
-    workspace: Path, config: AgentCircusConfig | None = None
-) -> str:
-    """Derive the persistent docker volume name for a workspace.
-
-    :param workspace: Workspace directory.
-    :param config: Resolved configuration; ``None`` ignores an explicit
-        ``[project] name`` (see :func:`sandbox_name_for_workspace`).
-    :returns: ``agents-<project name>-docker``.
-    :raises ConfigurationError: If no canonical project name can be
-        resolved.
-    """
-    return docker_volume_name_for_sandbox(sandbox_name_for_workspace(workspace, config))
 
 
 def _parse_project(raw: Any) -> ProjectConfig:
