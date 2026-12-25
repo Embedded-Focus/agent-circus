@@ -449,6 +449,56 @@ def exec_argv(monkeypatch, tmp_path):
     return recorded
 
 
+def test_daemon_env_does_not_get_harness_setting_values(tmp_path, up_msb):
+    config_dir = tmp_path / CONFIG_DIR_NAME
+    config_dir.mkdir()
+    (config_dir / CONFIG_FILE_NAME).write_bytes(
+        b'[harnesses]\nenabled = ["sample"]\n'
+        b'[harnesses.sample.settings]\nmodel = "configured-model"\n'
+        b'[[daemons]]\nname = "web"\n'
+        b'command = ["python", "-m", "http.server", "4096"]\nport = 4096\n'
+    )
+    write_definition(
+        config_dir / "harnesses",
+        "sample",
+        MINIMAL_HARNESS_TOML.format(name="sample")
+        + '[settings.model]\ndescription = "Model name"\n',
+    )
+    result = runner.invoke(app, ["up", "--workspace", str(tmp_path)])
+    assert result.exit_code == 0
+    env = next(
+        found
+        for found in up_msb.gateway.exec_envs
+        if found and any(k.startswith("CIRCUS_DAEMON_ENV_") for k in found)
+    )
+    encoded = next(
+        value for key, value in env.items() if key.startswith("CIRCUS_DAEMON_ENV_")
+    )
+    content = base64.b64decode(encoded).decode()
+    assert "HARNESS_SETTING_MODEL" not in content
+    assert "configured-model" not in content
+
+
+def test_exec_env_does_not_get_harness_setting_values(tmp_path, exec_argv):
+    config_dir = tmp_path / CONFIG_DIR_NAME
+    config_dir.mkdir()
+    (config_dir / CONFIG_FILE_NAME).write_bytes(
+        b'[harnesses]\nenabled = ["sample"]\n'
+        b'[harnesses.sample.settings]\nmodel = "configured-model"\n'
+    )
+    write_definition(
+        config_dir / "harnesses",
+        "sample",
+        MINIMAL_HARNESS_TOML.format(name="sample")
+        + '[settings.model]\ndescription = "Model name"\n',
+    )
+    result = runner.invoke(app, ["exec", "--workspace", str(tmp_path), "--", "true"])
+    assert result.exit_code == 0
+    _command, env = exec_argv["last"] or ([], {})
+    assert "HARNESS_SETTING_MODEL" not in env
+    assert "configured-model" not in env
+
+
 def test_exec_env_contains_claude_node_options(tmp_path, exec_argv):
     result = runner.invoke(app, ["exec", "--workspace", str(tmp_path), "--", "true"])
     assert result.exit_code == 0

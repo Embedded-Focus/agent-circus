@@ -2641,6 +2641,8 @@ async def _provision_reused_sandbox(
     existing: SandboxInfo,
     sync_daemons: bool,
     quiet: bool,
+    setting_values: Mapping[str, dict[str, str]] | None = None,
+    missing_settings: Mapping[str, list[SettingDefinition]] | None = None,
 ) -> None:
     """Refresh a running sandbox on ``up`` (the reuse path).
 
@@ -2660,6 +2662,10 @@ async def _provision_reused_sandbox(
     :param existing: The listed entry of the running sandbox.
     :param sync_daemons: Install the router and daemons after the hooks.
     :param quiet: Capture hook output instead of showing it.
+    :param setting_values: Resolved harness setting values by harness
+        name.
+    :param missing_settings: Missing required harness settings by harness
+        name.
     """
     guest_exec = _guest_exec(name, invoker, gateway)
     pass_through = _guest_exec_pass_through(name, invoker, gateway)
@@ -2705,6 +2711,8 @@ async def _provision_reused_sandbox(
         harnesses,
         run_provision=sync_daemons,
         quiet=quiet,
+        setting_values=setting_values,
+        missing_settings=missing_settings,
     ):
         _exit_on_hook_failure()
     if sync_daemons:
@@ -2796,6 +2804,8 @@ async def _provision_shared_tail(
     harnesses: SelectedHarnesses,
     *,
     quiet: bool,
+    setting_values: Mapping[str, dict[str, str]] | None = None,
+    missing_settings: Mapping[str, list[SettingDefinition]] | None = None,
 ) -> None:
     """Run the dockerd check, the hooks, the router, and the daemons.
 
@@ -2808,6 +2818,10 @@ async def _provision_shared_tail(
     :param workspace: Workspace directory.
     :param harnesses: The selected harnesses.
     :param quiet: Capture hook output instead of showing it.
+    :param setting_values: Resolved harness setting values by harness
+        name.
+    :param missing_settings: Missing required harness settings by harness
+        name.
     """
     guest_exec = _guest_exec(name, invoker, gateway)
     pass_through = _guest_exec_pass_through(name, invoker, gateway)
@@ -2821,6 +2835,8 @@ async def _provision_shared_tail(
         harnesses,
         run_provision=True,
         quiet=quiet,
+        setting_values=setting_values,
+        missing_settings=missing_settings,
     ):
         _exit_on_hook_failure()
     await _ensure_router(guest_exec, config, name)
@@ -4760,6 +4776,7 @@ async def _run_hook(
     force: bool,
     quiet: bool,
     strict: bool = False,
+    literal_env: Mapping[str, str] | None = None,
 ) -> bool:
     """Run one hook in the sandbox.
 
@@ -4776,6 +4793,9 @@ async def _run_hook(
     :param quiet: Capture the output instead of showing it (ACP mode).
     :param strict: Treat every failure as fatal, even for an optional
         hook (interactive ``hook run`` mode).
+    :param literal_env: Extra literal environment values for this hook;
+        they are not expanded by the guest shell and they win over user
+        values.
     :returns: ``True`` when the command may continue (success, or failure
         of an optional hook); always ``False`` on failure in strict mode.
     """
@@ -4789,6 +4809,8 @@ async def _run_hook(
     try:
         merged, shell_keys = merged_env(config, hook.env_passthrough, hook.env)
         runner_env = build_run_env(content, key, hook.timeout)
+        if literal_env:
+            runner_env.update(literal_env)
         env = {**merged, **runner_env}
         # The runner's own variables are literal and win over user values.
         shell_env = {k: merged[k] for k in shell_keys if k not in runner_env}
@@ -4804,18 +4826,18 @@ async def _run_hook(
     # The env wrapper (guest shell words) is shared by both backends:
     # the gateway takes the wrapped command, build_exec_args rebuilds
     # the same argv from it.
-    command, literal_env = exec_command_with_env(
+    command, exec_env = exec_command_with_env(
         build_hook_run_args(hook.name, force), env=env, shell_env=shell_env
     )
     try:
         if quiet:
             result = await guest_exec(
-                command, env=literal_env or None, workdir=workdir, check=False
+                command, env=exec_env or None, workdir=workdir, check=False
             )
             rc = result.exit_code
         else:
             rc = await guest_exec_pass_through(
-                command, env=literal_env or None, workdir=workdir
+                command, env=exec_env or None, workdir=workdir
             )
     except MsbCommandError as e:
         return fail(str(e))
@@ -4841,6 +4863,8 @@ async def _ensure_hooks(
     *,
     run_provision: bool,
     quiet: bool,
+    setting_values: Mapping[str, dict[str, str]] | None = None,
+    missing_settings: Mapping[str, list[SettingDefinition]] | None = None,
 ) -> bool:
     """Run the due harness and project hooks in the sandbox.
 
@@ -4859,19 +4883,38 @@ async def _ensure_hooks(
     :param harnesses: The selected harnesses.
     :param run_provision: Run a due ``provision`` hook (else warn only).
     :param quiet: Capture hook output instead of showing it (ACP mode).
+    :param setting_values: Resolved harness setting values by harness
+        name.
+    :param missing_settings: Missing required harness settings by harness
+        name.
     :returns: ``False`` if a required hook failed, else ``True``.
     """
+    values_by_harness = setting_values or {}
+    missing_by_harness = missing_settings or {}
     for selected in harnesses.harnesses:
         definition_hook = selected.definition.startup_hook
         if definition_hook is None:
             continue
         hook = replace(definition_hook, name=f"harness-{selected.name}")
+        missing_for_harness = missing_by_harness.get(selected.name, [])
+        if missing_for_harness:
+            logger.warning(
+                "Skipping the %s hook, because required harness settings are "
+                "missing: %s.",
+                hook.name,
+                ", ".join(setting.name for setting in missing_for_harness),
+            )
+            continue
         try:
             content = load_hook_script(hook, selected.definition.path)
         except ConfigurationError as e:
             if not _hook_failed(hook, str(e)):
                 return False
             continue
+        literal_env = {
+            f"HARNESS_SETTING_{key.upper()}": value
+            for key, value in values_by_harness.get(selected.name, {}).items()
+        }
         if not await _run_hook(
             guest_exec,
             guest_exec_pass_through,
@@ -4882,6 +4925,7 @@ async def _ensure_hooks(
             content,
             force=False,
             quiet=quiet,
+            literal_env=literal_env,
         ):
             return False
     hooks = [h for h in (config.hooks.provision, config.hooks.startup) if h is not None]
@@ -5095,7 +5139,7 @@ def _ensure_sandbox_running(
     sandboxes = _list_sandboxes(gateway, running_only=False)
     existing = {s.name: s for s in sandboxes}.get(name)
     is_running = existing is not None and (existing.status or "").lower() == "running"
-    _values, missing = resolve_harness_settings(config.harnesses, harnesses)
+    values, missing = resolve_harness_settings(config.harnesses, harnesses)
     if missing:
         lines = _missing_settings_lines(missing)
         if is_running:
@@ -5126,6 +5170,8 @@ def _ensure_sandbox_running(
                 existing=existing,
                 sync_daemons=sync_daemons,
                 quiet=quiet,
+                setting_values=values,
+                missing_settings=missing,
             )
         )
         return
@@ -5161,6 +5207,8 @@ def _ensure_sandbox_running(
                 workspace,
                 harnesses,
                 quiet=quiet,
+                setting_values=values,
+                missing_settings=missing,
             )
 
         run_async(start_and_provision())
@@ -5282,6 +5330,8 @@ def _ensure_sandbox_running(
                 workspace,
                 harnesses,
                 quiet=quiet,
+                setting_values=values,
+                missing_settings=missing,
             )
 
         run_async(boot_and_provision())
@@ -5744,15 +5794,15 @@ def start(
         workspace,
         running=name in running,
     )
+    values, missing = resolve_harness_settings(config.harnesses, harnesses)
+    if name not in running and missing:
+        typer.echo(
+            "Error: the sandbox cannot start, because these harness "
+            "settings are missing:\n" + "\n".join(_missing_settings_lines(missing)),
+            err=True,
+        )
+        raise typer.Exit(code=1)
     if name not in running:
-        _values, missing = resolve_harness_settings(config.harnesses, harnesses)
-        if missing:
-            typer.echo(
-                "Error: the sandbox cannot start, because these harness "
-                "settings are missing:\n" + "\n".join(_missing_settings_lines(missing)),
-                err=True,
-            )
-            raise typer.Exit(code=1)
         _fail_on_missing_kvm_access()
         _fail_on_occupied_ports(config)
         _warn_on_occupied_router_port(invoker, name)
@@ -5819,6 +5869,8 @@ def start(
             harnesses,
             run_provision=True,
             quiet=False,
+            setting_values=values,
+            missing_settings=missing,
         ):
             _exit_on_hook_failure()
         await _ensure_router(guest_exec, config, name)

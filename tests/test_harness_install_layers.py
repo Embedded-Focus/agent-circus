@@ -136,6 +136,39 @@ def test_install_layers_installs_missing_layers(builtins, base, tmp_path: Path) 
     assert any("installed in" in line for line in progress)
 
 
+def test_changed_setting_value_does_not_change_layer_key_or_install_env(
+    builtins, base, tmp_path: Path
+) -> None:
+    from agent_circus.config import parse_config
+    from agent_circus.harness_installer import build_install_script
+    from agent_circus.layers import compute_layer_key
+
+    blob_cache, stored = base
+    cache = LayerCache(tmp_path / "layers")
+    selected = builtins.get("pi")
+    assert selected is not None
+    key = compute_layer_key(
+        selected.definition.path, "pi", selected.versions, 1, "amd64"
+    )
+    _cache_layer(cache, "pi", key, selected.versions)
+    invoker = FakeInvoker([])
+    for value in ("one", "two"):
+        config = parse_config({"harnesses": {"pi": {"settings": {"model": value}}}})
+        records = install_layers(
+            cast(MsbInvoker, invoker),
+            config,
+            [selected],
+            stored,
+            cache,
+            blob_cache,
+            environ={"XDG_STATE_HOME": str(tmp_path / "state")},
+        )
+        assert records["pi"].key == key
+    assert invoker.calls == []
+    script = build_install_script(selected, key, "amd64")
+    assert "HARNESS_SETTING_" not in script
+
+
 def test_install_layers_refresh_reinstalls_cached(
     builtins, base, tmp_path: Path
 ) -> None:
