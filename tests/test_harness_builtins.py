@@ -40,6 +40,14 @@ BUILTIN_PACKAGES: dict[str, dict[str, str]] = {
 UV_HARNESS = "mistral-vibe"
 UV_PACKAGE = "mistral-vibe"
 
+BUILTIN_NAMES = sorted(
+    entry.name
+    for entry in BUILTIN_HARNESS_DIR.iterdir()
+    if entry.is_dir() and (entry / "harness.toml").is_file()
+)
+
+OPT_IN_HARNESSES: frozenset[str] = frozenset()
+
 NPM_HARNESSES = sorted(set(DEFAULT_HARNESSES) - {UV_HARNESS})
 
 
@@ -47,16 +55,12 @@ def _load(name: str):
     return load_harness_definition(BUILTIN_HARNESS_DIR / name, HarnessSource.BUILT_IN)
 
 
-def test_builtin_harness_names_match_default_selection() -> None:
-    folders = {
-        entry.name
-        for entry in BUILTIN_HARNESS_DIR.iterdir()
-        if entry.is_dir() and not entry.name.startswith(".")
-    }
-    assert folders == set(DEFAULT_HARNESSES)
+def test_builtin_harness_names_cover_defaults_and_opt_ins() -> None:
+    assert set(BUILTIN_NAMES) == set(DEFAULT_HARNESSES) | OPT_IN_HARNESSES
+    assert set(DEFAULT_HARNESSES).isdisjoint(OPT_IN_HARNESSES)
 
 
-@pytest.mark.parametrize("name", sorted(DEFAULT_HARNESSES))
+@pytest.mark.parametrize("name", BUILTIN_NAMES)
 def test_builtin_definitions_load(name: str) -> None:
     definition = _load(name)
     assert definition.name == name
@@ -136,13 +140,13 @@ def test_builtin_commands_live_in_the_venv() -> None:
         )
 
 
-@pytest.mark.parametrize("name", sorted(DEFAULT_HARNESSES))
+@pytest.mark.parametrize("name", BUILTIN_NAMES)
 def test_builtin_install_scripts_pass_sh_syntax_check(name: str) -> None:
     script = BUILTIN_HARNESS_DIR / name / "install.sh"
     subprocess.run(["sh", "-n", str(script)], check=True)
 
 
-@pytest.mark.parametrize("name", sorted(DEFAULT_HARNESSES))
+@pytest.mark.parametrize("name", BUILTIN_NAMES)
 def test_builtin_install_scripts_use_every_version_variable(name: str) -> None:
     definition = _load(name)
     script = (BUILTIN_HARNESS_DIR / name / "install.sh").read_text()

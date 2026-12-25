@@ -10,7 +10,11 @@ from pathlib import Path
 import pytest
 from harness_helpers import MINIMAL_HARNESS_TOML, builtin_selection, write_definition
 
-from agent_circus.harness import HarnessSource, load_harness_definition
+from agent_circus.harness import (
+    BUILTIN_HARNESS_DIR,
+    HarnessSource,
+    load_harness_definition,
+)
 from agent_circus.harness_installer import (
     GUEST_INPUT_DIR,
     GUEST_PREFIX_ROOT,
@@ -25,12 +29,25 @@ def builtins(tmp_path: Path):
     return builtin_selection(tmp_path)
 
 
-@pytest.mark.parametrize(
-    "name", ["claude-code", "codex", "mistral-vibe", "opencode", "pi"]
+BUILTIN_NAMES = sorted(
+    entry.name
+    for entry in BUILTIN_HARNESS_DIR.iterdir()
+    if entry.is_dir() and (entry / "harness.toml").is_file()
 )
+
+
+@pytest.mark.parametrize("name", BUILTIN_NAMES)
 def test_install_script_passes_sh_syntax_check(builtins, name: str) -> None:
     selected = builtins.get(name)
-    assert selected is not None
+    if selected is None:
+        definition = load_harness_definition(
+            BUILTIN_HARNESS_DIR / name, HarnessSource.BUILT_IN
+        )
+        from agent_circus.harness import SelectedHarness
+
+        selected = SelectedHarness(
+            definition=definition, versions=dict(definition.versions)
+        )
     script = build_install_script(selected, "a" * 64, "amd64")
     subprocess.run(["sh", "-n", "-c", script], check=True)
 
