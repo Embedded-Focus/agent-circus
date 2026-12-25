@@ -7,7 +7,7 @@ from pathlib import Path
 import pytest
 from harness_helpers import MINIMAL_HARNESS_TOML, write_definition
 
-from agent_circus.config import ROUTER_GUEST_PORT, DaemonConfig
+from agent_circus.config import ROUTER_GUEST_PORT, DaemonConfig, DataStoreConfig
 from agent_circus.exceptions import ConfigurationError, HarnessError
 from agent_circus.harness import (
     HARNESS_FILE_NAME,
@@ -118,6 +118,67 @@ env_passthrough = ["re:^SAMPLE_.*$"]
             env_passthrough=("re:^SAMPLE_.*$",),
         ),
     )
+
+
+def test_load_harness_definition_reads_data_stores(tmp_path: Path) -> None:
+    toml = (
+        MINIMAL_HARNESS_TOML.format(name="sample")
+        + """\
+[[data_stores]]
+name = "hermes-home"
+mount_path = "/var/lib/hermes"
+size = "10G"
+
+[[data_stores]]
+name = "cache"
+mount_path = "/var/cache/app"
+size = "2G"
+"""
+    )
+    folder = write_definition(tmp_path, "sample", toml)
+    definition = load_harness_definition(folder, HarnessSource.PROJECT)
+    assert definition.data_stores == (
+        DataStoreConfig(name="hermes-home", mount_path="/var/lib/hermes", size="10G"),
+        DataStoreConfig(name="cache", mount_path="/var/cache/app", size="2G"),
+    )
+
+
+@pytest.mark.parametrize(
+    ("stores_toml", "match"),
+    [
+        (
+            '[[data_stores]]\nname = "home"\nmount_path = "/var/lib/home"\n',
+            'data_stores[0].size is required, for example "10G"',
+        ),
+        (
+            (
+                '[[data_stores]]\nname = "home"\nmount_path = "/var/lib/home"\n'
+                'size = "10G"\n'
+                '[[data_stores]]\nname = "home"\nmount_path = "/var/lib/two"\n'
+                'size = "10G"\n'
+            ),
+            "data_stores[1].name 'home' is used more than once",
+        ),
+        (
+            (
+                '[[data_stores]]\nname = "home"\nmount_path = "/workspace"\n'
+                'size = "10G"\n'
+            ),
+            "data_stores[0].mount_path '/workspace' is reserved",
+        ),
+    ],
+)
+def test_load_harness_definition_reports_data_store_errors_with_file(
+    tmp_path: Path, stores_toml: str, match: str
+) -> None:
+    folder = write_definition(
+        tmp_path, "sample", MINIMAL_HARNESS_TOML.format(name="sample") + stores_toml
+    )
+    with pytest.raises(HarnessError) as excinfo:
+        load_harness_definition(folder, HarnessSource.PROJECT)
+    message = str(excinfo.value)
+    assert str(folder / HARNESS_FILE_NAME) in message
+    assert match in message
 
 
 @pytest.mark.parametrize("entry", ["SAMPLE_*", "SAMPLE_?", "SAMPLE_[AB]"])

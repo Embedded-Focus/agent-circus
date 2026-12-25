@@ -287,6 +287,51 @@ def test_select_harnesses_lists_daemons_in_name_and_file_order(
     ]
 
 
+def test_select_harnesses_lists_data_stores_in_name_and_file_order(
+    tmp_path: Path, builtin_dir: Path
+) -> None:
+    for name in ("zeta", "alpha"):
+        write_definition(
+            builtin_dir,
+            name,
+            MINIMAL_HARNESS_TOML.format(name=name)
+            + f'[[data_stores]]\nname = "{name}-one"\n'
+            + f'mount_path = "/var/lib/{name}-one"\nsize = "10G"\n'
+            + f'[[data_stores]]\nname = "{name}-two"\n'
+            + f'mount_path = "/var/lib/{name}-two"\nsize = "2G"\n',
+        )
+    selection = select_harnesses(
+        HarnessesConfig(enabled=("zeta", "alpha")), tmp_path / "ws"
+    )
+    assert [
+        (harness_name, store.name) for harness_name, store in selection.data_stores()
+    ] == [
+        ("alpha", "alpha-one"),
+        ("alpha", "alpha-two"),
+        ("zeta", "zeta-one"),
+        ("zeta", "zeta-two"),
+    ]
+
+
+def test_select_harnesses_rejects_data_store_name_clash(
+    tmp_path: Path, builtin_dir: Path
+) -> None:
+    for name in ("alpha", "beta"):
+        write_definition(
+            builtin_dir,
+            name,
+            MINIMAL_HARNESS_TOML.format(name=name)
+            + '[[data_stores]]\nname = "shared"\n'
+            + f'mount_path = "/var/lib/{name}"\nsize = "10G"\n',
+        )
+    config = HarnessesConfig(enabled=("alpha", "beta"))
+    with pytest.raises(
+        HarnessError,
+        match=r"Harnesses alpha and beta both define the data store 'shared'",
+    ):
+        select_harnesses(config, tmp_path / "ws")
+
+
 def test_select_harnesses_rejects_daemon_name_clash(
     tmp_path: Path, builtin_dir: Path
 ) -> None:

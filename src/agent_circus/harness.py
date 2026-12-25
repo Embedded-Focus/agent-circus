@@ -36,12 +36,15 @@ from agent_circus.config import (
     VERSION_VALUE_PATTERN,
     AgentCircusConfig,
     DaemonConfig,
+    DataStoreConfig,
     HarnessesConfig,
     HookConfig,
     _parse_daemons,
+    _parse_data_stores,
     _parse_hook_table,
     effective_mounts,
     get_user_config_path,
+    guest_paths_overlap,
 )
 from agent_circus.envs import is_literal_env_entry
 from agent_circus.exceptions import ConfigurationError, HarnessError, OciError
@@ -82,6 +85,7 @@ _KNOWN_KEYS = frozenset(
         "check",
         "hooks",
         "daemons",
+        "data_stores",
     }
 )
 _REQUIRED_KEYS = ("name", "description", "image_api", "install")
@@ -155,6 +159,7 @@ class HarnessDefinition:
         result, or ``None`` when the harness has no ``[check]`` table.
     :ivar startup_hook: Startup hook of the harness, or ``None``.
     :ivar daemons: Daemons the harness brings when selected.
+    :ivar data_stores: Data stores the harness brings when selected.
     """
 
     name: str
@@ -172,6 +177,7 @@ class HarnessDefinition:
     check_command: tuple[str, ...] | None
     startup_hook: HookConfig | None
     daemons: tuple[DaemonConfig, ...] = ()
+    data_stores: tuple[DataStoreConfig, ...] = ()
 
     @property
     def prefix(self) -> str:
@@ -559,6 +565,20 @@ def _parse_harness_daemons(raw: Any, toml: Path) -> tuple[DaemonConfig, ...]:
     return daemons
 
 
+def _parse_harness_data_stores(raw: Any, toml: Path) -> tuple[DataStoreConfig, ...]:
+    """Parse the ``[[data_stores]]`` array of a harness definition.
+
+    :param raw: Raw array of tables, or ``None`` when absent.
+    :param toml: Path of the ``harness.toml``, used in error messages.
+    :returns: The parsed data stores in file order.
+    :raises HarnessError: When an entry is invalid.
+    """
+    try:
+        return _parse_data_stores(raw)
+    except ConfigurationError as error:
+        raise HarnessError(f"{toml}: {error}") from error
+
+
 def load_harness_definition(folder: Path, source: HarnessSource) -> HarnessDefinition:
     """Load one harness definition from its folder.
 
@@ -639,6 +659,7 @@ def load_harness_definition(folder: Path, source: HarnessSource) -> HarnessDefin
         check_command=_parse_check(data.get("check"), toml),
         startup_hook=startup_hook,
         daemons=_parse_harness_daemons(data.get("daemons"), toml),
+        data_stores=_parse_harness_data_stores(data.get("data_stores"), toml),
     )
 
 
@@ -754,6 +775,14 @@ class SelectedHarnesses:
             for daemon in selected.definition.daemons
         ]
 
+    def data_stores(self) -> list[tuple[str, DataStoreConfig]]:
+        """Return ``(harness name, data store)`` for every harness store."""
+        return [
+            (selected.name, store)
+            for selected in self.harnesses
+            for store in selected.definition.data_stores
+        ]
+
 
 def _check_port_clashes(daemons: list[tuple[str, DaemonConfig]]) -> None:
     """Reject a port that two daemons use when a harness daemon is involved.
@@ -783,22 +812,52 @@ def _check_port_clashes(daemons: list[tuple[str, DaemonConfig]]) -> None:
         )
 
 
+def _check_data_store_overlaps(stores: list[tuple[str, DataStoreConfig]]) -> None:
+    """Reject overlapping data store mount paths when a harness store is involved.
+
+    Two project stores stay legal here, because the project configuration
+    parser checks them before the merge.
+
+    :param stores: ``(source, data store)`` pairs in merged order; a source
+        is ``project`` or ``harness <name>``.
+    :raises HarnessError: When two data stores overlap and at least one of
+        them is from a harness.
+    """
+    checked: list[tuple[str, DataStoreConfig]] = []
+    for source, store in stores:
+        for earlier_source, earlier in checked:
+            if not guest_paths_overlap(earlier.mount_path, store.mount_path):
+                continue
+            if source == "project" and earlier_source == "project":
+                continue
+            raise HarnessError(
+                f"Data store {earlier.name!r} ({earlier_source}) and data "
+                f"store {store.name!r} ({source}) have overlapping mount "
+                f"paths: {earlier.mount_path} and {store.mount_path}"
+            )
+        checked.append((source, store))
+
+
 def with_harnesses(
     config: AgentCircusConfig, harnesses: SelectedHarnesses
 ) -> AgentCircusConfig:
-    """Merge the harness env and daemons into the project configuration.
+    """Merge the harness env, daemons, and data stores into the configuration.
 
     The harness ``[env]`` tables feed the merged environment of exec,
     hooks, and daemons. A variable that both the project ``[env]`` and a
     harness set keeps the project value. Project daemons come first, then
     harness daemons in harness name order; a project daemon replaces a
-    harness daemon with the same name. Merging the same selection again
-    changes nothing.
+    harness daemon with the same name. Project data stores come first, then
+    harness data stores in harness name order; a project data store replaces
+    a harness store with the same name and cannot cause an overlap.
+    Merging the same selection again changes nothing.
 
     :param config: Resolved agent-circus configuration.
     :param harnesses: The selected harnesses.
-    :returns: A copy of *config* with the merged ``env`` and ``daemons``.
-    :raises HarnessError: When a harness daemon uses the port of another daemon.
+    :returns: A copy of *config* with the merged ``env``, ``daemons``, and
+        ``data_stores``.
+    :raises HarnessError: When a harness daemon uses the port of another
+        daemon, or a harness data store overlaps another data store.
     """
     merged: list[tuple[str, DaemonConfig]] = [
         ("project", daemon) for daemon in config.daemons
@@ -808,10 +867,19 @@ def with_harnesses(
         if daemon.name not in project_names:
             merged.append((f"harness {harness}", daemon))
     _check_port_clashes(merged)
+    merged_stores: list[tuple[str, DataStoreConfig]] = [
+        ("project", store) for store in config.data_stores
+    ]
+    project_store_names = {store.name for store in config.data_stores}
+    for harness, store in harnesses.data_stores():
+        if store.name not in project_store_names:
+            merged_stores.append((f"harness {harness}", store))
+    _check_data_store_overlaps(merged_stores)
     return dataclasses.replace(
         config,
         env={**harnesses.env(), **config.env},
         daemons=tuple(daemon for _source, daemon in merged),
+        data_stores=tuple(store for _source, store in merged_stores),
     )
 
 
@@ -819,17 +887,20 @@ def _check_clashes(selected: tuple[SelectedHarness, ...]) -> None:
     """Fail when two selected harnesses claim the same value.
 
     Checked over all selected harnesses: command link names, env keys,
-    guest paths of all host mapping kinds together, and daemon names.
+    guest paths of all host mapping kinds together, daemon names, and data
+    store names.
 
     :param selected: The selected harnesses, sorted by name.
     :raises HarnessError: When two harnesses define the same command
-        link, the same env key, the same guest path, or the same daemon
-        name; the message names both harnesses and the clashing value.
+        link, the same env key, the same guest path, the same daemon name,
+        or the same data store name; the message names both harnesses and
+        the clashing value.
     """
     command_owners: dict[str, str] = {}
     env_owners: dict[str, str] = {}
     guest_owners: dict[str, str] = {}
     daemon_owners: dict[str, str] = {}
+    data_store_owners: dict[str, str] = {}
     for harness_entry in selected:
         name = harness_entry.name
         for link in harness_entry.definition.commands:
@@ -864,6 +935,13 @@ def _check_clashes(selected: tuple[SelectedHarness, ...]) -> None:
                     f"define the daemon {daemon.name!r}"
                 )
             daemon_owners[daemon.name] = name
+        for store in harness_entry.definition.data_stores:
+            if store.name in data_store_owners:
+                raise HarnessError(
+                    f"Harnesses {data_store_owners[store.name]} and {name} both "
+                    f"define the data store {store.name!r}"
+                )
+            data_store_owners[store.name] = name
 
 
 def select_harnesses(
@@ -876,7 +954,8 @@ def select_harnesses(
     Every enabled harness is loaded, every pin is checked against its
     definition (also for harnesses that are not enabled), and the
     effective versions are built. Command links, env keys, guest paths,
-    and daemon names must be unique over all selected harnesses.
+    daemon names, and data store names must be unique over all selected
+    harnesses.
 
     :param config: Parsed ``[harnesses]`` table.
     :param workspace: Workspace directory of the project.

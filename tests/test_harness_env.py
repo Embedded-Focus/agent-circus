@@ -23,6 +23,7 @@ from agent_circus.config import (
     CONFIG_FILE_NAME,
     AgentCircusConfig,
     DaemonConfig,
+    DataStoreConfig,
     parse_config,
     sandbox_name_for_workspace,
 )
@@ -47,29 +48,34 @@ def make_config(env: dict[str, str] | None = None) -> AgentCircusConfig:
 def selection(
     envs: dict[str, dict[str, str]] | None = None,
     daemons: dict[str, tuple[DaemonConfig, ...]] | None = None,
+    data_stores: dict[str, tuple[DataStoreConfig, ...]] | None = None,
 ) -> SelectedHarnesses:
     """Return a selection of fake harnesses.
 
-    The harnesses are stand-ins; only ``name``, ``definition.env``, and
-    ``definition.daemons`` are read.
+    The harnesses are stand-ins; only ``name``, ``definition.env``,
+    ``definition.daemons``, and ``definition.data_stores`` are read.
 
     :param envs: Harness name -> env table.
     :param daemons: Harness name -> daemon tuple.
+    :param data_stores: Harness name -> data store tuple.
     :returns: The selection, sorted by name like the real one.
     """
     envs = envs or {}
     daemons = daemons or {}
+    data_stores = data_stores or {}
     stand_ins = tuple(
         cast(
             "SelectedHarness",
             SimpleNamespace(
                 name=name,
                 definition=SimpleNamespace(
-                    env=envs.get(name, {}), daemons=daemons.get(name, ())
+                    env=envs.get(name, {}),
+                    daemons=daemons.get(name, ()),
+                    data_stores=data_stores.get(name, ()),
                 ),
             ),
         )
-        for name in sorted(set(envs) | set(daemons))
+        for name in sorted(set(envs) | set(daemons) | set(data_stores))
     )
     return SelectedHarnesses(stand_ins)
 
@@ -197,6 +203,181 @@ def test_two_project_daemons_on_one_port_still_load():
     )
     merged = with_harnesses(config, selection())
     assert [daemon.name for daemon in merged.daemons] == ["one", "two"]
+
+
+def make_store(
+    name: str, mount_path: str | None = None, size: str = "10G"
+) -> DataStoreConfig:
+    """Return a data store configuration for merge tests.
+
+    :param name: Store name.
+    :param mount_path: Optional guest mount path; defaults to
+        ``/var/lib/<name>``.
+    :param size: Store size string.
+    :returns: The data store configuration.
+    """
+    return DataStoreConfig(
+        name=name,
+        mount_path=mount_path or f"/var/lib/{name}",
+        size=size,
+    )
+
+
+def test_with_harnesses_orders_project_then_harness_data_stores():
+    config = dataclasses.replace(
+        AgentCircusConfig(),
+        data_stores=(
+            make_store("project-first"),
+            make_store("project-second"),
+        ),
+    )
+    harnesses = selection(
+        data_stores={
+            "zeta": (make_store("zeta-home"),),
+            "alpha": (make_store("alpha-home"), make_store("alpha-cache")),
+        }
+    )
+    merged = with_harnesses(config, harnesses)
+    assert [store.name for store in merged.data_stores] == [
+        "project-first",
+        "project-second",
+        "alpha-home",
+        "alpha-cache",
+        "zeta-home",
+    ]
+
+
+def test_with_harnesses_project_data_store_replaces_harness_store():
+    project = make_store("home", mount_path="/var/lib/project-home", size="20G")
+    config = dataclasses.replace(AgentCircusConfig(), data_stores=(project,))
+    harnesses = selection(
+        data_stores={
+            "sample": (
+                make_store("home", mount_path="/var/lib/harness-home", size="5G"),
+                make_store("other"),
+            )
+        }
+    )
+    merged = with_harnesses(config, harnesses)
+    assert merged.data_stores == (project, make_store("other"))
+
+
+def test_with_harnesses_rejects_overlap_with_harness_data_store():
+    config = dataclasses.replace(
+        AgentCircusConfig(), data_stores=(make_store("project", "/data"),)
+    )
+    harnesses = selection(data_stores={"alpha": (make_store("harness", "/data/x"),)})
+    with pytest.raises(HarnessError) as excinfo:
+        with_harnesses(config, harnesses)
+    assert str(excinfo.value) == (
+        "Data store 'project' (project) and data store 'harness' (harness alpha) "
+        "have overlapping mount paths: /data and /data/x"
+    )
+
+
+def test_with_harnesses_rejects_overlap_between_harness_data_stores():
+    harnesses = selection(
+        data_stores={
+            "alpha": (make_store("alpha-store", "/data/a"),),
+            "beta": (make_store("beta-store", "/data/a/b"),),
+        }
+    )
+    with pytest.raises(HarnessError) as excinfo:
+        with_harnesses(AgentCircusConfig(), harnesses)
+    assert str(excinfo.value) == (
+        "Data store 'alpha-store' (harness alpha) and data store "
+        "'beta-store' (harness beta) have overlapping mount paths: "
+        "/data/a and /data/a/b"
+    )
+
+
+def test_with_harnesses_replaced_harness_data_store_cannot_cause_overlap():
+    config = dataclasses.replace(
+        AgentCircusConfig(),
+        data_stores=(make_store("home", "/var/lib/project-home"),),
+    )
+    harnesses = selection(
+        data_stores={
+            "alpha": (make_store("home", "/data/shared"),),
+            "beta": (make_store("beta", "/data/shared/deep"),),
+        }
+    )
+    merged = with_harnesses(config, harnesses)
+    assert [store.name for store in merged.data_stores] == ["home", "beta"]
+
+
+def test_with_harnesses_data_stores_is_idempotent():
+    config = dataclasses.replace(
+        AgentCircusConfig(), data_stores=(make_store("project-home"),)
+    )
+    harnesses = selection(data_stores={"alpha": (make_store("alpha-home"),)})
+    once = with_harnesses(config, harnesses)
+    assert with_harnesses(once, harnesses) == once
+
+
+def test_up_rejects_harness_data_store_name_clash_without_traceback(tmp_path, up_msb):
+    config_dir = tmp_path / CONFIG_DIR_NAME
+    config_dir.mkdir()
+    (config_dir / CONFIG_FILE_NAME).write_bytes(
+        b'[harnesses]\nenabled = ["alpha", "beta"]\n'
+    )
+    for name in ("alpha", "beta"):
+        write_definition(
+            config_dir / "harnesses",
+            name,
+            MINIMAL_HARNESS_TOML.format(name=name)
+            + '[[data_stores]]\nname = "shared"\n'
+            + f'mount_path = "/var/lib/{name}"\nsize = "10G"\n',
+        )
+    result = runner.invoke(app, ["up", "--workspace", str(tmp_path)])
+    assert result.exit_code == 1
+    assert (
+        "Harnesses alpha and beta both define the data store 'shared'" in result.output
+    )
+    assert "Traceback" not in result.output
+
+
+def test_up_rejects_harness_data_store_overlap_without_traceback(tmp_path, up_msb):
+    config_dir = tmp_path / CONFIG_DIR_NAME
+    config_dir.mkdir()
+    (config_dir / CONFIG_FILE_NAME).write_bytes(
+        b'[harnesses]\nenabled = ["sample"]\n'
+        b'[[data_stores]]\nname = "project"\n'
+        b'mount_path = "/data"\nsize = "10G"\n'
+    )
+    write_definition(
+        config_dir / "harnesses",
+        "sample",
+        MINIMAL_HARNESS_TOML.format(name="sample")
+        + '[[data_stores]]\nname = "harness"\n'
+        + 'mount_path = "/data/x"\nsize = "10G"\n',
+    )
+    result = runner.invoke(app, ["up", "--workspace", str(tmp_path)])
+    assert result.exit_code == 1
+    assert (
+        "Data store 'project' (project) and data store 'harness' (harness "
+        "sample) have overlapping mount paths: /data and /data/x" in result.output
+    )
+    assert "Traceback" not in result.output
+
+
+def test_up_passes_harness_data_store_to_boot(tmp_path, up_msb):
+    config_dir = tmp_path / CONFIG_DIR_NAME
+    config_dir.mkdir()
+    (config_dir / CONFIG_FILE_NAME).write_bytes(b'[harnesses]\nenabled = ["sample"]\n')
+    write_definition(
+        config_dir / "harnesses",
+        "sample",
+        MINIMAL_HARNESS_TOML.format(name="sample")
+        + '[[data_stores]]\nname = "sample-home"\n'
+        + 'mount_path = "/var/lib/sample"\nsize = "10G"\n',
+    )
+    result = runner.invoke(app, ["up", "--workspace", str(tmp_path)])
+    assert result.exit_code == 0
+    name = sandbox_name_for_workspace(tmp_path)
+    assert up_msb.gateway.boot_calls[0]["data_volumes"] == [
+        (f"{name}.data.sample-home", "/var/lib/sample", 10240)
+    ]
 
 
 class FakeExecInvoker:
