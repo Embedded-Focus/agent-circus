@@ -6,22 +6,26 @@ Covers ``images/base/Dockerfile`` (the published base image) and the
 pinned component and rewrites the corresponding version string. Most
 components are backed by GitHub releases; npm-packaged components are
 resolved from the npm registry; PyPI-packaged components are resolved
-from the PyPI JSON API; container image pins are resolved
+from the PyPI JSON API; harnesses from GitHub release tags are resolved
+from the release tag and its commit; container image pins are resolved
 through the registry API, so a new tag is always accompanied by its
 fresh multi-arch manifest-list digest.
 
 For a harness, ``--apply`` updates the value in ``harness.toml``
-``[versions]`` (a line edit that keeps comments and order), the matching
-``package.json`` ``dependencies`` entry (npm) or ``pyproject.toml``
-``dependencies`` entry (PyPI), and then regenerates the lockfile with
-``npm install --package-lock-only --ignore-scripts --no-audit --no-fund``
-in the definition folder (npm) or ``uv lock`` (PyPI). Those commands run
+``[versions]`` (a line edit that keeps comments and order). It then
+updates the matching ``package.json`` ``dependencies`` entry (npm) or
+``pyproject.toml`` ``dependencies`` entry (PyPI) and regenerates the
+lockfile with ``npm install --package-lock-only --ignore-scripts
+--no-audit --no-fund`` in the definition folder (npm) or ``uv lock``
+(PyPI). A GitHub harness pin instead writes the version and commit to
+the ``commit`` file. The ``commit`` file holds one line:
+``<version> <commit>``. A GitHub pin has no lockfile. Those commands run
 no package code. Without ``npm`` or ``uv`` on ``PATH``, ``--apply`` stops
-before any harness change. The updater applies one harness folder at a
-time; a failed version edit or lockfile refresh restores that folder's
-files and stops, so a retry applies the change again and the folders
-after the failure are untouched. The restore also covers file I/O
-errors such as a missing manifest.
+before a harness change that needs the missing tool. The updater applies
+one harness folder at a time; a failed version edit or lockfile refresh
+restores that folder's files and stops, so a retry applies the change
+again and the folders after the failure are untouched. The restore also
+covers file I/O errors such as a missing manifest.
 
 A maintainer script, not part of the wheel: it edits the sources in a
 repository checkout, so users never need it. Run it from the repository
@@ -36,8 +40,10 @@ plus one sha256 per release asset); if the tag moves but an asset's
 ``.sha256`` lookup fails, ``--apply`` can leave the URLs ahead of the
 hashes, and the base image build then fails loudly at ``sha256sum -c``
 instead of silently trusting an unverified tarball. A harness version
-pinned as ``latest`` is compared against the npm latest version, and
-``--apply`` then writes the concrete version in place of ``latest``.
+pinned as ``latest`` on npm is compared against the npm latest version,
+and ``--apply`` then writes the concrete version in place of ``latest``.
+A GitHub version pin takes the latest release tag. That tag must look
+like ``v1.2.3``; date tags such as ``v2026.9.24`` fail the pin.
 """
 
 from __future__ import annotations
@@ -125,18 +131,19 @@ class HarnessPin:
         ``harness.toml``.
     :param package: Package name of the version key, in the harness
         ``package.json`` ``dependencies`` (npm) or ``pyproject.toml``
-        ``dependencies`` (PyPI).
+        ``dependencies`` (PyPI). For ``"github"`` this is the repository
+        as ``"owner/repo"``.
     :param definition_dir: Folder that holds ``harness.toml``, the
         manifest files, and the lockfile.
-    :param registry: Where the package is resolved: ``"npm"`` or
-        ``"pypi"``.
+    :param registry: Where the package is resolved: ``"npm"``, ``"pypi"``,
+        or ``"github"``.
     """
 
     harness: str
     version_key: str
     package: str
     definition_dir: Path
-    registry: Literal["npm", "pypi"] = "npm"
+    registry: Literal["npm", "pypi", "github"] = "npm"
 
     @property
     def name(self) -> str:
@@ -235,7 +242,7 @@ BASE_IMAGE_PINS: list[VersionPin] = [
 # mirror the dependencies in the harness manifests (npm package.json or
 # PyPI pyproject.toml); a test keeps the two from drifting apart. npm
 # pins resolve through the npm registry, PyPI pins through the PyPI JSON
-# API.
+# API, and GitHub pins resolve through a GitHub release tag and commit.
 HARNESS_PINS: list[HarnessPin] = [
     HarnessPin(
         harness="claude-code",
@@ -446,19 +453,26 @@ def _set_pyproject_dependency(text: str, package: str, new_version: str) -> str:
     return pattern.sub(lambda m: f"{m.group(1)}{new_version}{m.group(2)}", text)
 
 
-def apply_harness_version(pin: HarnessPin, new_version: str) -> list[Path]:
+def apply_harness_version(
+    pin: HarnessPin, new_version: str, commit: str | None = None
+) -> list[Path]:
     """Write a new harness version to ``harness.toml`` and its manifest.
 
     The lockfile is not touched here; :func:`refresh_harness_lockfile`
-    regenerates it after all file edits. The manifest is
-    ``package.json`` for an npm harness and ``pyproject.toml`` for a
-    PyPI harness.
+    regenerates it after all file edits. The second file is
+    ``package.json`` for an npm harness, ``pyproject.toml`` for a PyPI
+    harness, and ``commit`` for a GitHub harness. A GitHub pin writes one
+    line to ``commit``: the version, a space, and the commit.
 
     :param pin: Harness pin to update.
     :param new_version: Replacement version string.
+    :param commit: Commit SHA for a GitHub pin; ignored for npm and PyPI.
     :returns: The two changed file paths.
-    :raises ValueError: If a file or key is missing.
+    :raises ValueError: If a file or key is missing, or a GitHub pin has
+        no commit.
     """
+    if pin.registry == "github" and not commit:
+        raise ValueError(f"GitHub pin {pin.name!r} needs a commit")
     toml_path = pin.definition_dir / "harness.toml"
     toml_path.write_text(
         _set_versions_table_value(
@@ -466,6 +480,11 @@ def apply_harness_version(pin: HarnessPin, new_version: str) -> list[Path]:
         ),
         encoding="utf-8",
     )
+    if pin.registry == "github":
+        assert commit is not None
+        commit_path = pin.definition_dir / "commit"
+        commit_path.write_text(f"{new_version} {commit}\n", encoding="utf-8")
+        return [toml_path, commit_path]
     if pin.registry == "pypi":
         manifest_path = pin.definition_dir / "pyproject.toml"
         manifest_path.write_text(
@@ -486,12 +505,14 @@ def apply_harness_version(pin: HarnessPin, new_version: str) -> list[Path]:
 
 
 #: Files of a harness definition folder that ``--apply`` touches, per
-#: registry: the version file, the manifest, and the lockfile. The
-#: updater snapshots and restores them, so a failed edit or refresh
+#: registry: the version file, the manifest, and the lockfile. A GitHub
+#: harness has the ``commit`` file instead of a manifest and a lockfile.
+#: The updater snapshots and restores them, so a failed edit or refresh
 #: leaves the folder as it was.
 HARNESS_FOLDER_FILES: dict[str, tuple[str, ...]] = {
     "npm": ("harness.toml", "package.json", "package-lock.json"),
     "pypi": ("harness.toml", "pyproject.toml", "uv.lock"),
+    "github": ("harness.toml", "commit"),
 }
 
 
@@ -527,7 +548,7 @@ def snapshot_harness_folder(folder: Path, registry: str) -> dict[Path, bytes | N
     untouched.
 
     :param folder: Definition folder.
-    :param registry: ``"npm"`` or ``"pypi"``.
+    :param registry: ``"npm"``, ``"pypi"``, or ``"github"``.
     :returns: File path -> content, or ``None`` for a missing file.
     """
     snapshot: dict[Path, bytes | None] = {}
@@ -563,11 +584,12 @@ def apply_and_refresh_folder(
     half-edited folder whose lockfile no longer matches its manifest.
     The restore covers file I/O errors too: a missing or unreadable
     manifest raises :class:`OSError` mid-edit, after ``harness.toml``
-    was already rewritten.
+    was already rewritten. A GitHub folder has no lockfile, so the
+    refresh is skipped.
 
     :param results: Report produced by :func:`build_report`.
     :param folder: Definition folder.
-    :param registry: ``"npm"`` or ``"pypi"``.
+    :param registry: ``"npm"``, ``"pypi"``, or ``"github"``.
     :returns: The changed file paths; empty when the folder failed and
         was restored.
     :raises ValueError: If a version edit or a lockfile refresh fails,
@@ -578,7 +600,8 @@ def apply_and_refresh_folder(
     snapshot = snapshot_harness_folder(folder, registry)
     try:
         changed_files = apply_harness_folder(results, folder)
-        refresh_harness_lockfile(folder, registry)
+        if registry != "github":
+            refresh_harness_lockfile(folder, registry)
     except (ValueError, OSError):
         restore_harness_folder(snapshot)
         raise
@@ -595,6 +618,27 @@ def fetch_latest_tag(gh: Github, repo: str) -> str:
         cannot be resolved.
     """
     return gh.get_repo(repo).get_latest_release().tag_name
+
+
+def fetch_latest_github_release(gh: Github, repo: str) -> tuple[str, str]:
+    """Return the latest GitHub release version and commit for *repo*.
+
+    The release tag must be a version tag such as ``v1.1.1``. Date tags
+    such as ``v2026.9.24`` are rejected.
+
+    :param gh: Authenticated or anonymous GitHub client.
+    :param repo: Repository as ``"owner/repo"``.
+    :returns: A tuple ``(version, commit)``. The version has no ``v``
+        prefix; the commit is the full SHA of the release tag.
+    :raises ValueError: If the latest release tag is not a version tag.
+    :raises GithubException: If the repository, its latest release, or
+        the tag commit cannot be resolved.
+    """
+    tag = fetch_latest_tag(gh, repo)
+    if not isinstance(tag, str) or re.fullmatch(r"v\d{1,3}\.\d+\.\d+", tag) is None:
+        raise ValueError(f"The latest release {tag!r} of {repo} is not a version tag")
+    commit = gh.get_repo(repo).get_commit(tag).sha
+    return normalize_tag(tag, "v"), commit
 
 
 # Registry endpoint and anonymous token issuer for GHCR, keyed by registry
@@ -728,11 +772,20 @@ def fetch_latest_pypi_version(package: str) -> str:
 def fetch_latest_harness_version(pin: HarnessPin) -> str:
     """Return the latest version of a harness pin's package.
 
+    This lookup covers npm and PyPI pins. A GitHub pin has no registry
+    version lookup here; use :func:`fetch_latest_github_release` for it.
+
     :param pin: Harness pin; :attr:`HarnessPin.registry` picks the lookup.
     :returns: Latest published version string.
-    :raises ValueError: If the registry response does not contain a version.
+    :raises ValueError: If the pin uses the ``"github"`` registry or the
+        registry response does not contain a version.
     :raises urllib.error.URLError: If the registry request fails.
     """
+    if pin.registry == "github":
+        raise ValueError(
+            f"Harness pin {pin.name!r} uses the GitHub registry; use "
+            "fetch_latest_github_release instead"
+        )
     if pin.registry == "pypi":
         return fetch_latest_pypi_version(pin.package)
     return fetch_latest_npm_version(pin.package)
@@ -805,6 +858,8 @@ class PinResult:
     :param current: Version currently pinned in the file.
     :param latest: Latest version available, or ``None`` on lookup failure.
     :param error: Error message from a failed lookup, if any.
+    :param commit: Latest commit SHA for a GitHub harness pin, or
+        ``None``.
     """
 
     pin: VersionPin | HarnessPin
@@ -812,6 +867,7 @@ class PinResult:
     current: str
     latest: str | None = None
     error: str | None = None
+    commit: str | None = None
 
     @property
     def name(self) -> str:
@@ -851,15 +907,25 @@ def build_report(gh: Github) -> list[PinResult]:
         results.append(PinResult(pin=pin, kind="base", current=current, latest=latest))
     for pin in HARNESS_PINS:
         current = read_current_harness_version(pin)
+        commit: str | None = None
         try:
-            latest = fetch_latest_harness_version(pin)
-        except (urllib.error.URLError, ValueError) as e:
+            if pin.registry == "github":
+                latest, commit = fetch_latest_github_release(gh, pin.package)
+            else:
+                latest = fetch_latest_harness_version(pin)
+        except (GithubException, urllib.error.URLError, ValueError) as e:
             results.append(
                 PinResult(pin=pin, kind="harness", current=current, error=str(e))
             )
             continue
         results.append(
-            PinResult(pin=pin, kind="harness", current=current, latest=latest)
+            PinResult(
+                pin=pin,
+                kind="harness",
+                current=current,
+                latest=latest,
+                commit=commit,
+            )
         )
     return results
 
@@ -923,7 +989,9 @@ def apply_harness_folder(results: list[PinResult], folder: Path) -> list[Path]:
         assert isinstance(pin, HarnessPin)
         assert result.latest is not None
         if pin.definition_dir == folder:
-            changed_files.extend(apply_harness_version(pin, result.latest))
+            changed_files.extend(
+                apply_harness_version(pin, result.latest, result.commit)
+            )
     return changed_files
 
 
@@ -971,9 +1039,9 @@ def format_report(results: list[PinResult]) -> str:
 def ensure_lockfile_tools_available(results: list[PinResult]) -> None:
     """Stop before any change when a harness update needs npm or uv.
 
-    Base image pins need neither tool. Only a harness update does,
-    because it refreshes the harness lockfile: npm pins need npm, PyPI
-    pins need uv.
+    Base image pins need neither tool. Only a harness update with a
+    lockfile does, because it refreshes the harness lockfile: npm pins
+    need npm, PyPI pins need uv. GitHub pins need neither tool.
 
     :param results: Report produced by :func:`build_report`.
     :raises typer.Exit: With code 1 when a needed tool is missing and at

@@ -14,6 +14,7 @@ from unittest.mock import MagicMock
 
 import pytest
 import typer
+from github.GithubException import GithubException
 from update_templates import (
     BASE_IMAGE_DOCKERFILE,
     BASE_IMAGE_PINS,
@@ -34,6 +35,7 @@ from update_templates import (
     ensure_lockfile_tools_available,
     fetch_latest_docker_digest,
     fetch_latest_github_asset_sha256,
+    fetch_latest_github_release,
     fetch_latest_harness_version,
     fetch_latest_npm_version,
     fetch_latest_pypi_version,
@@ -378,6 +380,37 @@ def _write_harness_definition(
         encoding="utf-8",
     )
     return definition
+
+
+def _write_github_harness_definition(
+    tmp_path: Path, version: str, commit: str = "a" * 40
+) -> Path:
+    """Write a minimal GitHub harness definition folder for *tmp_path*.
+
+    :param tmp_path: Test folder that receives ``demo-harness/``.
+    :param version: Version pinned in ``harness.toml`` and ``commit``.
+    :param commit: Commit hash recorded in ``commit``.
+    :returns: The definition folder.
+    """
+    definition = tmp_path / "demo-harness"
+    definition.mkdir()
+    (definition / "harness.toml").write_text(
+        f'name = "demo-harness"\n# Default versions.\n[versions]\ndemo = "{version}"\n',
+        encoding="utf-8",
+    )
+    (definition / "commit").write_text(f"{version} {commit}\n", encoding="utf-8")
+    return definition
+
+
+def _github_pin(definition: Path) -> HarnessPin:
+    """Build a GitHub harness pin for *definition*."""
+    return HarnessPin(
+        harness="demo-harness",
+        version_key="demo",
+        package="NousResearch/hermes-agent",
+        registry="github",
+        definition_dir=definition,
+    )
 
 
 def _harness_result(pin: HarnessPin, current: str, latest: str) -> PinResult:
@@ -1225,3 +1258,200 @@ def test_format_report_lists_harness_pins_by_harness_and_key() -> None:
     report = format_report([_harness_result(pin, "1.0.0", "1.1.0")])
     assert report.splitlines()[0].startswith("demo-harness: demo  ")
     assert "update available" in report
+
+
+def test_fetch_latest_github_release_reads_the_tag_and_commit() -> None:
+    gh = MagicMock()
+    repo = gh.get_repo.return_value
+    repo.get_latest_release.return_value.tag_name = "v1.1.1"
+    repo.get_commit.return_value.sha = "a" * 40
+
+    version, commit = fetch_latest_github_release(gh, "NousResearch/hermes-agent")
+
+    assert version == "1.1.1"
+    assert commit == "a" * 40
+    repo.get_commit.assert_called_once_with("v1.1.1")
+
+
+def test_fetch_latest_github_release_rejects_a_date_tag() -> None:
+    gh = MagicMock()
+    repo = gh.get_repo.return_value
+    repo.get_latest_release.return_value.tag_name = "v2026.9.24"
+
+    with pytest.raises(
+        ValueError,
+        match=re.escape(
+            "The latest release 'v2026.9.24' of NousResearch/hermes-agent "
+            "is not a version tag"
+        ),
+    ):
+        fetch_latest_github_release(gh, "NousResearch/hermes-agent")
+
+    repo.get_commit.assert_not_called()
+
+
+def test_fetch_latest_harness_version_rejects_github_pins(tmp_path: Path) -> None:
+    pin = _github_pin(tmp_path)
+    with pytest.raises(ValueError, match="GitHub"):
+        fetch_latest_harness_version(pin)
+
+
+def test_apply_github_harness_version_updates_toml_and_commit(tmp_path: Path) -> None:
+    definition = _write_github_harness_definition(tmp_path, "1.0.0")
+    pin = _github_pin(definition)
+    commit = "b" * 40
+
+    changed = apply_harness_version(pin, "1.1.0", commit)
+
+    assert read_current_harness_version(pin) == "1.1.0"
+    assert (definition / "commit").read_text(encoding="utf-8") == f"1.1.0 {commit}\n"
+    assert sorted(changed) == sorted(
+        [definition / "harness.toml", definition / "commit"]
+    )
+
+
+def test_apply_github_harness_version_requires_commit(tmp_path: Path) -> None:
+    definition = _write_github_harness_definition(tmp_path, "1.0.0")
+    pin = _github_pin(definition)
+
+    with pytest.raises(ValueError, match="commit"):
+        apply_harness_version(pin, "1.1.0")
+
+    assert read_current_harness_version(pin) == "1.0.0"
+    assert (definition / "commit").read_text(encoding="utf-8") == (
+        f"1.0.0 {'a' * 40}\n"
+    )
+
+
+def test_apply_and_refresh_updates_github_pin_without_lockfile_tools(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    definition = _write_github_harness_definition(tmp_path, "1.0.0")
+    pin = _github_pin(definition)
+    commit = "c" * 40
+    result = PinResult(
+        pin=pin, kind="harness", current="1.0.0", latest="1.1.0", commit=commit
+    )
+    monkeypatch.setattr("update_templates.shutil.which", lambda name: None)
+
+    def must_not_run(argv, cwd=None, check=False):
+        raise AssertionError("lockfile refresh ran for a GitHub pin")
+
+    monkeypatch.setattr("update_templates.subprocess.run", must_not_run)
+
+    ensure_lockfile_tools_available([result])
+    changed = apply_and_refresh([result])
+
+    assert read_current_harness_version(pin) == "1.1.0"
+    assert (definition / "commit").read_text(encoding="utf-8") == f"1.1.0 {commit}\n"
+    assert sorted(changed) == sorted(
+        [definition / "harness.toml", definition / "commit"]
+    )
+
+
+def test_apply_and_refresh_restores_a_failed_github_edit(tmp_path: Path) -> None:
+    original_commit = "d" * 40
+    definition = _write_github_harness_definition(tmp_path, "1.0.0", original_commit)
+    pin = _github_pin(definition)
+    result = PinResult(
+        pin=pin, kind="harness", current="1.0.0", latest="1.1.0", commit=None
+    )
+
+    with pytest.raises(ValueError, match="commit"):
+        apply_and_refresh([result])
+
+    assert read_current_harness_version(pin) == "1.0.0"
+    assert (definition / "commit").read_text(encoding="utf-8") == (
+        f"1.0.0 {original_commit}\n"
+    )
+
+
+def test_build_report_fills_the_github_commit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    definition = _write_github_harness_definition(tmp_path, "1.0.0")
+    pin = _github_pin(definition)
+    monkeypatch.setattr("update_templates.HARNESS_PINS", [pin])
+    monkeypatch.setattr(
+        "update_templates.fetch_latest_version",
+        lambda gh, pin: read_current_version(pin.file.read_text(), pin),
+    )
+    gh = MagicMock()
+    repo = gh.get_repo.return_value
+    repo.get_latest_release.return_value.tag_name = "v1.1.1"
+    repo.get_commit.return_value.sha = "e" * 40
+
+    harness_results = build_report(gh)[len(BASE_IMAGE_PINS) :]
+
+    assert len(harness_results) == 1
+    assert harness_results[0].latest == "1.1.1"
+    assert harness_results[0].commit == "e" * 40
+
+
+def test_build_report_marks_a_date_tag_pin_failed_and_continues(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (tmp_path / "gh").mkdir()
+    (tmp_path / "npm").mkdir()
+    github_pin = _github_pin(_write_github_harness_definition(tmp_path / "gh", "1.0.0"))
+    npm_pin = HarnessPin(
+        harness="demo-harness",
+        version_key="demo",
+        package="demo-pkg",
+        definition_dir=_write_harness_definition(tmp_path / "npm", "2.0.0"),
+    )
+    monkeypatch.setattr("update_templates.HARNESS_PINS", [github_pin, npm_pin])
+    monkeypatch.setattr(
+        "update_templates.fetch_latest_version",
+        lambda gh, pin: read_current_version(pin.file.read_text(), pin),
+    )
+    monkeypatch.setattr(
+        "update_templates.fetch_latest_harness_version", lambda pin: "2.1.0"
+    )
+    gh = MagicMock()
+    gh.get_repo.return_value.get_latest_release.return_value.tag_name = "v2026.9.24"
+
+    harness_results = build_report(gh)[len(BASE_IMAGE_PINS) :]
+
+    assert len(harness_results) == 2
+    assert harness_results[0].error == (
+        "The latest release 'v2026.9.24' of NousResearch/hermes-agent "
+        "is not a version tag"
+    )
+    assert harness_results[0].latest is None
+    assert harness_results[1].error is None
+    assert harness_results[1].latest == "2.1.0"
+
+
+def test_build_report_catches_github_error_for_harness_pin(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (tmp_path / "gh").mkdir()
+    (tmp_path / "npm").mkdir()
+    github_pin = _github_pin(_write_github_harness_definition(tmp_path / "gh", "1.0.0"))
+    npm_pin = HarnessPin(
+        harness="demo-harness",
+        version_key="demo",
+        package="demo-pkg",
+        definition_dir=_write_harness_definition(tmp_path / "npm", "2.0.0"),
+    )
+    monkeypatch.setattr("update_templates.HARNESS_PINS", [github_pin, npm_pin])
+    monkeypatch.setattr(
+        "update_templates.fetch_latest_version",
+        lambda gh, pin: read_current_version(pin.file.read_text(), pin),
+    )
+    monkeypatch.setattr(
+        "update_templates.fetch_latest_harness_version", lambda pin: "2.1.0"
+    )
+    gh = MagicMock()
+    gh.get_repo.side_effect = GithubException(
+        404, {"message": "Not Found"}, message="Not Found"
+    )
+
+    harness_results = build_report(gh)[len(BASE_IMAGE_PINS) :]
+
+    assert len(harness_results) == 2
+    assert harness_results[0].error is not None
+    assert "Not Found" in harness_results[0].error
+    assert harness_results[1].error is None
+    assert harness_results[1].latest == "2.1.0"
