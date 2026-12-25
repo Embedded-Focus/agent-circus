@@ -8,6 +8,7 @@ from typing import ClassVar
 
 import pytest
 from conftest import CallsGateway
+from harness_helpers import MINIMAL_HARNESS_TOML, capture_cli_warnings, write_definition
 from typer.testing import CliRunner
 
 import agent_circus.cli as cli_module
@@ -247,3 +248,35 @@ def test_urls_without_exposed_daemons_prints_hint(tmp_path):
     assert result.exit_code == 0
     assert "No exposed daemons" in result.output
     assert "exposed by default" in result.output
+
+
+def test_urls_lists_harness_daemon(tmp_path, fake_msb):
+    config_dir = tmp_path / ".agent-circus"
+    (config_dir / "config.toml").write_bytes(b'[harnesses]\nenabled = ["sample"]\n')
+    write_definition(
+        config_dir / "harnesses",
+        "sample",
+        MINIMAL_HARNESS_TOML.format(name="sample")
+        + '[[daemons]]\nname = "hweb"\n'
+        + 'command = ["sleep", "1"]\nport = 4096\n',
+    )
+    name = sandbox_name_for_workspace(tmp_path)
+    result = runner.invoke(app, ["urls", "--workspace", str(tmp_path)])
+    assert result.exit_code == 0
+    lines = {line.split()[0]: line for line in result.output.splitlines()[1:] if line}
+    assert "hweb" in lines
+    assert f"http://hweb.{name}.localhost:7700/" in lines["hweb"]
+
+
+def test_urls_warns_for_broken_harness_and_lists_project_daemon(tmp_path, fake_msb):
+    config_dir = tmp_path / ".agent-circus"
+    (config_dir / "config.toml").write_bytes(
+        b'[harnesses]\nenabled = ["sample"]\n'
+        b'[[daemons]]\nname = "web"\ncommand = ["sleep", "1"]\nport = 4096\n'
+    )
+    write_definition(config_dir / "harnesses", "sample", "name = ")
+    with capture_cli_warnings() as warnings:
+        result = runner.invoke(app, ["urls", "--workspace", str(tmp_path)])
+    assert result.exit_code == 0
+    assert "web" in result.output
+    assert any("Harness daemons are not included" in message for message in warnings)

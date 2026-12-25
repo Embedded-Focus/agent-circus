@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import contextlib
+import logging
 import subprocess
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
@@ -19,6 +21,30 @@ image_api = "1"
 [install]
 file = "install.sh"
 """
+
+
+@contextlib.contextmanager
+def capture_cli_warnings():
+    """Capture warning records from the CLI logger.
+
+    Attaches a handler directly to the CLI logger because the command
+    setup replaces root handlers.
+
+    :yields: List that collects the emitted warning messages.
+    """
+    cli_logger = logging.getLogger("agent_circus.cli")
+    messages: list[str] = []
+
+    class CaptureHandler(logging.Handler):
+        def emit(self, record: logging.LogRecord) -> None:
+            messages.append(record.getMessage())
+
+    handler = CaptureHandler(level=logging.WARNING)
+    cli_logger.addHandler(handler)
+    try:
+        yield messages
+    finally:
+        cli_logger.removeHandler(handler)
 
 
 def write_definition(

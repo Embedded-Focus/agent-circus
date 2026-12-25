@@ -35,12 +35,15 @@ from agent_circus.config import (
     VERSION_KEY_PATTERN,
     VERSION_VALUE_PATTERN,
     AgentCircusConfig,
+    DaemonConfig,
     HarnessesConfig,
     HookConfig,
+    _parse_daemons,
     _parse_hook_table,
     effective_mounts,
     get_user_config_path,
 )
+from agent_circus.envs import is_literal_env_entry
 from agent_circus.exceptions import ConfigurationError, HarnessError, OciError
 from agent_circus.oci.state import ImageApiVersion, image_api_supported, parse_image_api
 from agent_circus.system_skills import resolve_system_skill_mounts
@@ -78,6 +81,7 @@ _KNOWN_KEYS = frozenset(
         "skill_mounts",
         "check",
         "hooks",
+        "daemons",
     }
 )
 _REQUIRED_KEYS = ("name", "description", "image_api", "install")
@@ -150,6 +154,7 @@ class HarnessDefinition:
     :ivar check_command: Command run after the install to check the
         result, or ``None`` when the harness has no ``[check]`` table.
     :ivar startup_hook: Startup hook of the harness, or ``None``.
+    :ivar daemons: Daemons the harness brings when selected.
     """
 
     name: str
@@ -166,6 +171,7 @@ class HarnessDefinition:
     skill_mounts: tuple[HostMapping, ...]
     check_command: tuple[str, ...] | None
     startup_hook: HookConfig | None
+    daemons: tuple[DaemonConfig, ...] = ()
 
     @property
     def prefix(self) -> str:
@@ -527,6 +533,32 @@ def _parse_hooks(raw: Any, folder: Path, toml: Path) -> HookConfig | None:
     return hook
 
 
+def _parse_harness_daemons(raw: Any, toml: Path) -> tuple[DaemonConfig, ...]:
+    """Parse the ``[[daemons]]`` array of a harness definition.
+
+    Harness daemon ``env_passthrough`` entries must be patterns, so an
+    unset host variable does not stop the registration of all daemons.
+
+    :param raw: Raw array of tables, or ``None`` when absent.
+    :param toml: Path of the ``harness.toml``, used in error messages.
+    :returns: The parsed daemons in file order.
+    :raises HarnessError: When an entry is invalid or an
+        ``env_passthrough`` entry is not a pattern.
+    """
+    try:
+        daemons = _parse_daemons(raw)
+    except ConfigurationError as error:
+        raise HarnessError(f"{toml}: {error}") from error
+    for daemon in daemons:
+        for entry in daemon.env_passthrough:
+            if is_literal_env_entry(entry):
+                raise HarnessError(
+                    f"{toml}: daemons.{daemon.name}.env_passthrough: "
+                    f'{entry!r} must be a pattern; use "re:^{entry}$"'
+                )
+    return daemons
+
+
 def load_harness_definition(folder: Path, source: HarnessSource) -> HarnessDefinition:
     """Load one harness definition from its folder.
 
@@ -606,6 +638,7 @@ def load_harness_definition(folder: Path, source: HarnessSource) -> HarnessDefin
         skill_mounts=skill_mounts,
         check_command=_parse_check(data.get("check"), toml),
         startup_hook=startup_hook,
+        daemons=_parse_harness_daemons(data.get("daemons"), toml),
     )
 
 
@@ -713,40 +746,90 @@ class SelectedHarnesses:
             for mapping in selected.definition.skill_mounts
         ]
 
+    def daemons(self) -> list[tuple[str, DaemonConfig]]:
+        """Return ``(harness name, daemon)`` for every harness daemon."""
+        return [
+            (selected.name, daemon)
+            for selected in self.harnesses
+            for daemon in selected.definition.daemons
+        ]
 
-def with_harness_env(
+
+def _check_port_clashes(daemons: list[tuple[str, DaemonConfig]]) -> None:
+    """Reject a port that two daemons use when a harness daemon is involved.
+
+    Two project daemons on one port stay legal, because existing projects
+    can depend on it.
+
+    :param daemons: ``(source, daemon)`` pairs in merged order; a source
+        is ``project`` or ``harness <name>``.
+    :raises HarnessError: When two daemons use one port and at least one
+        of them is a harness daemon.
+    """
+    first_by_port: dict[int, tuple[str, str]] = {}
+    for source, daemon in daemons:
+        if daemon.port is None:
+            continue
+        first = first_by_port.get(daemon.port)
+        if first is None:
+            first_by_port[daemon.port] = (source, daemon.name)
+            continue
+        first_source, first_name = first
+        if source == "project" and first_source == "project":
+            continue
+        raise HarnessError(
+            f"Daemon {first_name!r} ({first_source}) and daemon "
+            f"{daemon.name!r} ({source}) both use port {daemon.port}"
+        )
+
+
+def with_harnesses(
     config: AgentCircusConfig, harnesses: SelectedHarnesses
 ) -> AgentCircusConfig:
-    """Merge the harness env into the config env (the project env wins).
+    """Merge the harness env and daemons into the project configuration.
 
     The harness ``[env]`` tables feed the merged environment of exec,
-    hooks, and daemons. Merging them into ``config.env`` once means every
-    existing consumer sees them without its own merge rule. A variable
-    that both the project ``[env]`` and a harness set keeps the project
-    value.
+    hooks, and daemons. A variable that both the project ``[env]`` and a
+    harness set keeps the project value. Project daemons come first, then
+    harness daemons in harness name order; a project daemon replaces a
+    harness daemon with the same name. Merging the same selection again
+    changes nothing.
 
     :param config: Resolved agent-circus configuration.
     :param harnesses: The selected harnesses.
-    :returns: A copy of *config* whose ``env`` holds the harness env plus
-        the project env.
+    :returns: A copy of *config* with the merged ``env`` and ``daemons``.
+    :raises HarnessError: When a harness daemon uses the port of another daemon.
     """
-    return dataclasses.replace(config, env={**harnesses.env(), **config.env})
+    merged: list[tuple[str, DaemonConfig]] = [
+        ("project", daemon) for daemon in config.daemons
+    ]
+    project_names = {daemon.name for daemon in config.daemons}
+    for harness, daemon in harnesses.daemons():
+        if daemon.name not in project_names:
+            merged.append((f"harness {harness}", daemon))
+    _check_port_clashes(merged)
+    return dataclasses.replace(
+        config,
+        env={**harnesses.env(), **config.env},
+        daemons=tuple(daemon for _source, daemon in merged),
+    )
 
 
 def _check_clashes(selected: tuple[SelectedHarness, ...]) -> None:
     """Fail when two selected harnesses claim the same value.
 
     Checked over all selected harnesses: command link names, env keys,
-    and guest paths of all host mapping kinds together.
+    guest paths of all host mapping kinds together, and daemon names.
 
     :param selected: The selected harnesses, sorted by name.
     :raises HarnessError: When two harnesses define the same command
-        link, the same env key, or the same guest path; the message
-        names both harnesses and the clashing value.
+        link, the same env key, the same guest path, or the same daemon
+        name; the message names both harnesses and the clashing value.
     """
     command_owners: dict[str, str] = {}
     env_owners: dict[str, str] = {}
     guest_owners: dict[str, str] = {}
+    daemon_owners: dict[str, str] = {}
     for harness_entry in selected:
         name = harness_entry.name
         for link in harness_entry.definition.commands:
@@ -774,6 +857,13 @@ def _check_clashes(selected: tuple[SelectedHarness, ...]) -> None:
                     f"use the guest path {mapping.guest}"
                 )
             guest_owners[mapping.guest] = name
+        for daemon in harness_entry.definition.daemons:
+            if daemon.name in daemon_owners:
+                raise HarnessError(
+                    f"Harnesses {daemon_owners[daemon.name]} and {name} both "
+                    f"define the daemon {daemon.name!r}"
+                )
+            daemon_owners[daemon.name] = name
 
 
 def select_harnesses(
@@ -785,8 +875,8 @@ def select_harnesses(
 
     Every enabled harness is loaded, every pin is checked against its
     definition (also for harnesses that are not enabled), and the
-    effective versions are built. Command links, env keys, and guest
-    paths must be unique over all selected harnesses.
+    effective versions are built. Command links, env keys, guest paths,
+    and daemon names must be unique over all selected harnesses.
 
     :param config: Parsed ``[harnesses]`` table.
     :param workspace: Workspace directory of the project.

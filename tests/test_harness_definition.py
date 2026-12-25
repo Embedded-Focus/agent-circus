@@ -7,6 +7,7 @@ from pathlib import Path
 import pytest
 from harness_helpers import MINIMAL_HARNESS_TOML, write_definition
 
+from agent_circus.config import ROUTER_GUEST_PORT, DaemonConfig
 from agent_circus.exceptions import ConfigurationError, HarnessError
 from agent_circus.harness import (
     HARNESS_FILE_NAME,
@@ -90,6 +91,101 @@ def test_load_harness_definition_reads_full_example(tmp_path: Path) -> None:
     assert definition.prefix == "/opt/harnesses/sample"
 
 
+def test_load_harness_definition_reads_daemons(tmp_path: Path) -> None:
+    toml = (
+        MINIMAL_HARNESS_TOML.format(name="sample")
+        + """\
+[[daemons]]
+name = "sample-web"
+command = ["sample", "serve", "--port", "4096"]
+autostart = false
+port = 4096
+workdir = "/workspace"
+env = { SAMPLE_MODE = "test" }
+env_passthrough = ["re:^SAMPLE_.*$"]
+"""
+    )
+    folder = write_definition(tmp_path, "sample", toml)
+    definition = load_harness_definition(folder, HarnessSource.PROJECT)
+    assert definition.daemons == (
+        DaemonConfig(
+            name="sample-web",
+            command=("sample", "serve", "--port", "4096"),
+            autostart=False,
+            port=4096,
+            workdir="/workspace",
+            env={"SAMPLE_MODE": "test"},
+            env_passthrough=("re:^SAMPLE_.*$",),
+        ),
+    )
+
+
+@pytest.mark.parametrize("entry", ["SAMPLE_*", "SAMPLE_?", "SAMPLE_[AB]"])
+def test_load_harness_definition_accepts_wildcard_daemon_env_passthrough(
+    tmp_path: Path, entry: str
+) -> None:
+    toml = (
+        MINIMAL_HARNESS_TOML.format(name="sample")
+        + '[[daemons]]\nname = "web"\ncommand = ["a"]\n'
+        + f'env_passthrough = ["{entry}"]\n'
+    )
+    folder = write_definition(tmp_path, "sample", toml)
+    definition = load_harness_definition(folder, HarnessSource.PROJECT)
+    assert definition.daemons[0].env_passthrough == (entry,)
+
+
+@pytest.mark.parametrize(
+    ("daemons_toml", "match"),
+    [
+        (
+            '[[daemons]]\nname = "web"\n',
+            "daemons[0].command must be a non-empty list of strings",
+        ),
+        (
+            (
+                '[[daemons]]\nname = "web"\ncommand = ["a"]\n'
+                '[[daemons]]\nname = "web"\ncommand = ["b"]\n'
+            ),
+            "daemons[1].name 'web' is used more than once",
+        ),
+        (
+            f'[[daemons]]\nname = "web"\ncommand = ["a"]\nport = {ROUTER_GUEST_PORT}\n',
+            "reserved for the agent-circus router",
+        ),
+    ],
+)
+def test_load_harness_definition_reports_daemon_errors_with_file(
+    tmp_path: Path, daemons_toml: str, match: str
+) -> None:
+    folder = write_definition(
+        tmp_path, "sample", MINIMAL_HARNESS_TOML.format(name="sample") + daemons_toml
+    )
+    with pytest.raises(HarnessError) as excinfo:
+        load_harness_definition(folder, HarnessSource.PROJECT)
+    message = str(excinfo.value)
+    assert str(folder / HARNESS_FILE_NAME) in message
+    assert match in message
+
+
+def test_load_harness_definition_rejects_literal_daemon_env_passthrough(
+    tmp_path: Path,
+) -> None:
+    toml = (
+        MINIMAL_HARNESS_TOML.format(name="sample")
+        + '[[daemons]]\nname = "web"\ncommand = ["a"]\n'
+        + 'env_passthrough = ["OPENAI_API_KEY"]\n'
+    )
+    folder = write_definition(tmp_path, "sample", toml)
+    with pytest.raises(HarnessError) as excinfo:
+        load_harness_definition(folder, HarnessSource.PROJECT)
+    message = str(excinfo.value)
+    assert str(folder / HARNESS_FILE_NAME) in message
+    assert (
+        "daemons.web.env_passthrough: 'OPENAI_API_KEY' must be a pattern; "
+        'use "re:^OPENAI_API_KEY$"'
+    ) in message
+
+
 def test_host_mapping_host_path_resolves_below_home(tmp_path: Path) -> None:
     mapping = HostMapping(host="~/.sample", guest="/root/.sample")
     assert mapping.below_home == ".sample"
@@ -109,6 +205,7 @@ def test_load_harness_definition_applies_defaults_for_optional_tables(
     assert definition.skill_mounts == ()
     assert definition.check_command is None
     assert definition.startup_hook is None
+    assert definition.daemons == ()
     assert definition.source == HarnessSource.BUILT_IN
 
 

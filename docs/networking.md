@@ -79,7 +79,14 @@ in the sandbox, for example a web interface of a harness or a dev server.
 Without daemons, you start such a process by hand in a shell
 (`agent-circus exec -- bash`) and it stops when the shell ends. You define
 daemons in `.agent-circus/config.toml`, and agent-circus starts them on every
-boot.
+boot. An enabled harness can also bring daemons from its `harness.toml` (see
+[Daemons in a Harness](harnesses.md#daemons-in-a-harness)).
+
+A project `[[daemons]]` entry with the same name replaces the harness
+daemon, including all fields. To change the port or turn a harness daemon
+off, add a project entry with the same name and the new port or
+`autostart = false`. Two enabled harnesses must not declare a daemon with
+the same name. A harness daemon must not use the port of another daemon.
 
 The sandbox image runs the process supervisor s6 as PID 1 (see
 [How It Works](basics.md#how-it-works)). agent-circus registers every daemon as an s6

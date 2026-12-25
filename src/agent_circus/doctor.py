@@ -84,6 +84,7 @@ from .harness import (
     resolve_agent_config_mounts,
     resolve_agent_skill_mounts,
     select_harnesses,
+    with_harnesses,
 )
 from .hostports import find_occupied_ports
 from .msb import (
@@ -892,9 +893,9 @@ def build_context(workspace: Path, *, verbose: bool = False) -> DoctorContext:
         context.config_error = safe_error_detail(e)
     if context.config is not None:
         try:
-            context.harnesses = select_harnesses(
-                context.config.harnesses, context.workspace
-            )
+            harnesses = select_harnesses(context.config.harnesses, context.workspace)
+            context.config = with_harnesses(context.config, harnesses)
+            context.harnesses = harnesses
         except HarnessError as e:
             context.harness_error = safe_error_detail(e)
         context.stored_base = stored_base_for(context.config)

@@ -12,6 +12,7 @@ from typing import Any, ClassVar, cast
 
 import pytest
 from conftest import CallsGateway
+from harness_helpers import MINIMAL_HARNESS_TOML, write_definition
 from typer.testing import CliRunner
 
 import agent_circus.cli as cli_module
@@ -21,9 +22,12 @@ from agent_circus.config import (
     CONFIG_DIR_NAME,
     CONFIG_FILE_NAME,
     AgentCircusConfig,
+    DaemonConfig,
+    parse_config,
     sandbox_name_for_workspace,
 )
-from agent_circus.harness import SelectedHarness, SelectedHarnesses, with_harness_env
+from agent_circus.exceptions import HarnessError
+from agent_circus.harness import SelectedHarness, SelectedHarnesses, with_harnesses
 from agent_circus.webshell import shell_launch_for_workspace
 
 runner = CliRunner()
@@ -40,44 +44,159 @@ def make_config(env: dict[str, str] | None = None) -> AgentCircusConfig:
     return dataclasses.replace(AgentCircusConfig(), env=env or {})
 
 
-def selection(envs: dict[str, dict[str, str]]) -> SelectedHarnesses:
-    """Return a selection of fake harnesses with the given ``[env]`` tables.
+def selection(
+    envs: dict[str, dict[str, str]] | None = None,
+    daemons: dict[str, tuple[DaemonConfig, ...]] | None = None,
+) -> SelectedHarnesses:
+    """Return a selection of fake harnesses.
 
-    The harnesses are stand-ins; only ``name`` and ``definition.env`` are
-    read.
+    The harnesses are stand-ins; only ``name``, ``definition.env``, and
+    ``definition.daemons`` are read.
 
     :param envs: Harness name -> env table.
+    :param daemons: Harness name -> daemon tuple.
     :returns: The selection, sorted by name like the real one.
     """
+    envs = envs or {}
+    daemons = daemons or {}
     stand_ins = tuple(
         cast(
             "SelectedHarness",
-            SimpleNamespace(name=name, definition=SimpleNamespace(env=env)),
+            SimpleNamespace(
+                name=name,
+                definition=SimpleNamespace(
+                    env=envs.get(name, {}), daemons=daemons.get(name, ())
+                ),
+            ),
         )
-        for name, env in sorted(envs.items())
+        for name in sorted(set(envs) | set(daemons))
     )
     return SelectedHarnesses(stand_ins)
 
 
-def test_with_harness_env_keeps_project_value_on_clash():
+def make_daemon(name: str, **kwargs: Any) -> DaemonConfig:
+    """Return a minimal daemon configuration for merge tests.
+
+    :param name: Daemon name.
+    :param kwargs: Optional ``DaemonConfig`` field overrides.
+    :returns: The daemon configuration.
+    """
+    defaults: dict[str, Any] = {"command": ("run", name)}
+    defaults.update(kwargs)
+    return DaemonConfig(name=name, **defaults)
+
+
+def test_with_harnesses_keeps_project_value_on_clash():
     config = make_config({"NODE_OPTIONS": "project"})
     harnesses = selection(
         {"claude-code": {"NODE_OPTIONS": "--max-old-space-size=4096"}}
     )
-    merged = with_harness_env(config, harnesses)
+    merged = with_harnesses(config, harnesses)
     assert merged.env["NODE_OPTIONS"] == "project"
     assert config.env["NODE_OPTIONS"] == "project"  # the input stays unchanged
 
 
-def test_with_harness_env_adds_harness_values():
+def test_with_harnesses_adds_harness_values():
     config = make_config({"ONLY_PROJECT": "1"})
     harnesses = selection({"pi": {"PI_HOME": "/opt/pi"}, "codex": {"CODEX": "1"}})
-    merged = with_harness_env(config, harnesses)
+    merged = with_harnesses(config, harnesses)
     assert merged.env == {
         "PI_HOME": "/opt/pi",
         "CODEX": "1",
         "ONLY_PROJECT": "1",
     }
+
+
+def test_with_harnesses_orders_project_then_harness_daemons():
+    config = dataclasses.replace(
+        AgentCircusConfig(),
+        daemons=(make_daemon("project-first"), make_daemon("project-second")),
+    )
+    harnesses = selection(
+        daemons={
+            "zeta": (make_daemon("zeta-web"),),
+            "alpha": (make_daemon("alpha-web"), make_daemon("alpha-api")),
+        }
+    )
+    merged = with_harnesses(config, harnesses)
+    assert [daemon.name for daemon in merged.daemons] == [
+        "project-first",
+        "project-second",
+        "alpha-web",
+        "alpha-api",
+        "zeta-web",
+    ]
+
+
+def test_with_harnesses_is_idempotent():
+    config = dataclasses.replace(
+        AgentCircusConfig(),
+        env={"PROJECT": "1"},
+        daemons=(make_daemon("project-web", port=4096),),
+    )
+    harnesses = selection(
+        envs={"alpha": {"HARNESS": "1"}},
+        daemons={"alpha": (make_daemon("api", port=4097),)},
+    )
+    once = with_harnesses(config, harnesses)
+    assert with_harnesses(once, harnesses) == once
+
+
+def test_with_harnesses_project_daemon_replaces_harness_daemon():
+    project = make_daemon("web", port=5000, autostart=False)
+    config = dataclasses.replace(AgentCircusConfig(), daemons=(project,))
+    harnesses = selection(
+        daemons={
+            "sample": (
+                make_daemon("web", port=4096, env={"HARNESS": "1"}),
+                make_daemon("other", port=4096),
+            )
+        }
+    )
+    merged = with_harnesses(config, harnesses)
+    assert merged.daemons == (project, make_daemon("other", port=4096))
+
+
+def test_with_harnesses_rejects_port_clash_with_harness_daemon():
+    config = dataclasses.replace(
+        AgentCircusConfig(), daemons=(make_daemon("web", port=4096),)
+    )
+    harnesses = selection(
+        daemons={"sample": (make_daemon("api", port=4096, autostart=False),)}
+    )
+    with pytest.raises(HarnessError) as excinfo:
+        with_harnesses(config, harnesses)
+    assert str(excinfo.value) == (
+        "Daemon 'web' (project) and daemon 'api' (harness sample) both use port 4096"
+    )
+
+
+def test_with_harnesses_rejects_port_clash_between_harness_daemons():
+    harnesses = selection(
+        daemons={
+            "alpha": (make_daemon("api", port=4096),),
+            "beta": (make_daemon("web", port=4096),),
+        }
+    )
+    with pytest.raises(HarnessError) as excinfo:
+        with_harnesses(AgentCircusConfig(), harnesses)
+    assert str(excinfo.value) == (
+        "Daemon 'api' (harness alpha) and daemon 'web' (harness beta) "
+        "both use port 4096"
+    )
+
+
+def test_two_project_daemons_on_one_port_still_load():
+    config = parse_config(
+        {
+            "daemons": [
+                {"name": "one", "command": ["a"], "port": 4096},
+                {"name": "two", "command": ["b"], "port": 4096},
+            ]
+        }
+    )
+    merged = with_harnesses(config, selection())
+    assert [daemon.name for daemon in merged.daemons] == ["one", "two"]
 
 
 class FakeExecInvoker:
@@ -295,6 +414,58 @@ def test_daemon_env_contains_harness_env(tmp_path, up_msb):
     assert NODE_OPTIONS in content
 
 
+def test_up_rejects_harness_daemon_port_clash_without_traceback(tmp_path, up_msb):
+    config_dir = tmp_path / CONFIG_DIR_NAME
+    config_dir.mkdir()
+    (config_dir / CONFIG_FILE_NAME).write_bytes(
+        b'[harnesses]\nenabled = ["sample"]\n'
+        b'[[daemons]]\nname = "web"\ncommand = ["a"]\nport = 4096\n'
+    )
+    write_definition(
+        config_dir / "harnesses",
+        "sample",
+        MINIMAL_HARNESS_TOML.format(name="sample")
+        + '[[daemons]]\nname = "api"\ncommand = ["b"]\nport = 4096\n',
+    )
+    result = runner.invoke(app, ["up", "--workspace", str(tmp_path)])
+    assert result.exit_code == 1
+    assert (
+        "Daemon 'web' (project) and daemon 'api' (harness sample) both use port 4096"
+        in result.output
+    )
+    assert "Traceback" not in result.output
+
+
+def test_up_registers_harness_daemon_and_router_route(tmp_path, up_msb):
+    config_dir = tmp_path / CONFIG_DIR_NAME
+    config_dir.mkdir()
+    (config_dir / CONFIG_FILE_NAME).write_bytes(b'[harnesses]\nenabled = ["sample"]\n')
+    write_definition(
+        config_dir / "harnesses",
+        "sample",
+        MINIMAL_HARNESS_TOML.format(name="sample")
+        + '[[daemons]]\nname = "hweb"\n'
+        + 'command = ["python", "-m", "http.server", "4097"]\nport = 4097\n',
+    )
+    result = runner.invoke(app, ["up", "--workspace", str(tmp_path)])
+    assert result.exit_code == 0
+    gateway = up_msb.gateway
+    daemon_indexes = [
+        i
+        for i, env in enumerate(gateway.exec_envs)
+        if env and "CIRCUS_DAEMON_ENV_HWEB" in env
+    ]
+    assert daemon_indexes
+    install_command = gateway.exec_calls[daemon_indexes[0]]
+    assert "# daemon hweb" in install_command[-1]
+    router_scripts = [
+        command[-1]
+        for command in gateway.exec_calls
+        if command[:2] == ["sh", "-c"] and "/run/circus-router" in command[-1]
+    ]
+    assert any('{"hweb": 4097}' in script for script in router_scripts)
+
+
 def test_webshell_continues_without_harness_env_on_selection_error(
     tmp_path, monkeypatch
 ):
@@ -325,3 +496,39 @@ def test_webshell_continues_without_harness_env_on_selection_error(
         logger.removeHandler(handler)
     assert any("Harness env is not applied" in w for w in warnings)
     assert "NODE_OPTIONS" not in launch.env
+
+
+def test_webshell_continues_without_harness_env_on_merge_error(tmp_path, monkeypatch):
+    config_dir = tmp_path / CONFIG_DIR_NAME
+    config_dir.mkdir()
+    (config_dir / CONFIG_FILE_NAME).write_bytes(
+        b'[harnesses]\nenabled = ["sample"]\n'
+        b'[[daemons]]\nname = "web"\ncommand = ["a"]\nport = 4096\n'
+    )
+    write_definition(
+        config_dir / "harnesses",
+        "sample",
+        MINIMAL_HARNESS_TOML.format(name="sample")
+        + '[[daemons]]\nname = "api"\ncommand = ["b"]\nport = 4096\n',
+    )
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "xdg-data"))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "xdg-config"))
+    warnings: list[str] = []
+
+    class Handler(logging.Handler):
+        def emit(self, record):
+            warnings.append(record.getMessage())
+
+    logger = logging.getLogger("agent_circus.webshell")
+    handler = Handler()
+    logger.addHandler(handler)
+    logger.setLevel("WARNING")
+    try:
+        launch = shell_launch_for_workspace(str(tmp_path))
+    finally:
+        logger.removeHandler(handler)
+    assert any(
+        "Harness env is not applied" in w and "both use port 4096" in w
+        for w in warnings
+    )
+    assert launch.workdir

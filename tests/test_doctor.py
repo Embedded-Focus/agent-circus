@@ -7,7 +7,7 @@ from types import SimpleNamespace
 from typing import cast
 
 import pytest
-from harness_helpers import builtin_selection
+from harness_helpers import MINIMAL_HARNESS_TOML, builtin_selection, write_definition
 
 import agent_circus.doctor as doctor_module
 from agent_circus.base_image import StoredBase
@@ -909,6 +909,25 @@ def test_collect_results_order_is_stable(isolated_doctor):
 def _selection(tmp_path):
     """Selection of the five built-in harnesses for *tmp_path*."""
     return builtin_selection(tmp_path)
+
+
+def _write_harness_daemon(
+    tmp_path: Path, *, name: str = "hweb", port: int | None = 8000
+) -> None:
+    """Write an enabled project harness definition with one daemon.
+
+    :param tmp_path: Workspace directory.
+    :param name: Daemon name.
+    :param port: Optional daemon port.
+    """
+    port_line = f"port = {port}\n" if port is not None else ""
+    write_definition(
+        tmp_path / ".agent-circus" / "harnesses",
+        "sample",
+        MINIMAL_HARNESS_TOML.format(name="sample")
+        + f'[[daemons]]\nname = "{name}"\ncommand = ["sleep", "1"]\n'
+        + port_line,
+    )
 
 
 def _isolate_home_with_agent_dirs(
@@ -2102,3 +2121,68 @@ def test_shadow_check_skips_when_live_mounts_are_unreadable(
     monkeypatch.setattr(doctor_module, "MsbInvoker", BrokenInvoker)
     by_id = {r.check_id: r for r in collect_sandbox(context)}
     assert by_id["sandbox.shadow"].status is SKIP
+
+
+def test_sandbox_daemons_fails_for_failed_harness_daemon(tmp_path, monkeypatch):
+    _write_harness_daemon(tmp_path)
+    config_text = MATCHING_CONFIG + '[harnesses]\nenabled = ["sample"]\n'
+    invoker = ScriptedMsb(
+        inspect_json=RUNNING_INSPECT,
+        exec_handlers={"circus-daemon": (0, "hweb 1 false false 0 0\n")},
+    )
+    context = make_sandbox_context(
+        tmp_path, monkeypatch, invoker, config_text=config_text
+    )
+    by_id = {r.check_id: r for r in collect_sandbox(context)}
+    assert by_id["sandbox.daemons"].status is FAIL
+    assert "hweb" in field(by_id["sandbox.daemons"], "detail")
+
+
+def test_sandbox_router_runs_for_harness_daemon(tmp_path, monkeypatch):
+    _write_harness_daemon(tmp_path)
+    config_text = MATCHING_CONFIG + '[harnesses]\nenabled = ["sample"]\n'
+    router_inspect = inspect_document(
+        ports=(
+            ("127.0.0.1", 8000, 8000, "tcp"),
+            ("127.0.0.1", 19000, ROUTER_GUEST_PORT, "tcp"),
+        ),
+        root_disk={"kind": "managed", "size_mib": 4096},
+    )
+    invoker = ScriptedMsb(
+        inspect_json=router_inspect,
+        exec_handlers={"circus-router": (0, "up\n")},
+    )
+    context = make_sandbox_context(
+        tmp_path, monkeypatch, invoker, config_text=config_text
+    )
+    by_id = {r.check_id: r for r in collect_sandbox(context)}
+    assert by_id["sandbox.router"].status is PASS
+
+
+def test_ports_proxy_runs_for_harness_daemon(tmp_path, monkeypatch):
+    _write_harness_daemon(tmp_path)
+    config_text = '[harnesses]\nenabled = ["sample"]\n'
+    context = make_sandbox_context(
+        tmp_path, monkeypatch, ScriptedMsb(), config_text=config_text, present=False
+    )
+    by_id = {r.check_id: r for r in collect(context)}
+    assert by_id["ports.proxy"].status is WARN
+    assert "not running" in by_id["ports.proxy"].summary
+
+
+def test_doctor_reports_harness_daemon_port_clash(tmp_path, monkeypatch):
+    _write_harness_daemon(tmp_path)
+    config_text = (
+        MATCHING_CONFIG
+        + '[[daemons]]\nname = "web"\ncommand = ["sleep", "1"]\nport = 8000\n'
+        + '[harnesses]\nenabled = ["sample"]\n'
+    )
+    invoker = ScriptedMsb(inspect_json=RUNNING_INSPECT)
+    context = make_sandbox_context(
+        tmp_path, monkeypatch, invoker, config_text=config_text
+    )
+    assert context.harnesses is None
+    assert context.harness_error is not None
+    by_id = {r.check_id: r for r in collect(context)}
+    assert by_id["harness.definitions"].status is FAIL
+    assert "harness definition" in by_id["harness.definitions"].summary

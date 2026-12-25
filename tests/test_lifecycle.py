@@ -11,6 +11,7 @@ from typing import ClassVar
 import pytest
 from conftest import CallsGateway
 from fake_gateway import FakeGateway
+from harness_helpers import MINIMAL_HARNESS_TOML, write_definition
 from typer.testing import CliRunner
 
 import agent_circus.cli as cli_module
@@ -2575,6 +2576,55 @@ def test_stop_stops_daemons_before_init_shutdown(tmp_path, fake_msb):
     kill = [i for i, c in enumerate(calls) if c[-3:] == ["sh", "-c", "kill -TERM 1"]]
     assert stop_all and kill
     assert stop_all[0] < kill[0]
+
+
+def test_stop_runs_stop_script_for_harness_only_daemon(tmp_path, fake_msb):
+    name = existing_workspace_project(fake_msb, tmp_path, status="Running")
+    config_dir = tmp_path / ".agent-circus"
+    config_dir.mkdir()
+    (config_dir / "config.toml").write_bytes(b'[harnesses]\nenabled = ["sample"]\n')
+    write_definition(
+        config_dir / "harnesses",
+        "sample",
+        MINIMAL_HARNESS_TOML.format(name="sample")
+        + '[[daemons]]\nname = "hweb"\ncommand = ["sleep", "1"]\n',
+    )
+    fake_msb["pid1"] = "s6-svscan\n"
+    fake_msb["list_outputs"] = [
+        json.dumps([{"name": name, "status": "Running"}]),
+        json.dumps([{"name": name, "status": "Stopped"}]),
+    ]
+    result = runner.invoke(app, ["stop", "--workspace", str(tmp_path)])
+    assert result.exit_code == 0
+    calls = fake_msb["calls"]
+    stop_all = [
+        c
+        for c in calls
+        if c[0] == "exec" and "s6-svc -wD" in c[-1] and "kill -TERM 1" not in c[-1]
+    ]
+    assert stop_all
+
+
+def test_stop_runs_stop_script_when_harness_definition_is_broken(tmp_path, fake_msb):
+    name = existing_workspace_project(fake_msb, tmp_path, status="Running")
+    config_dir = tmp_path / ".agent-circus"
+    config_dir.mkdir()
+    (config_dir / "config.toml").write_bytes(b'[harnesses]\nenabled = ["sample"]\n')
+    write_definition(config_dir / "harnesses", "sample", "name = ")
+    fake_msb["pid1"] = "s6-svscan\n"
+    fake_msb["list_outputs"] = [
+        json.dumps([{"name": name, "status": "Running"}]),
+        json.dumps([{"name": name, "status": "Stopped"}]),
+    ]
+    result = runner.invoke(app, ["stop", "--workspace", str(tmp_path)])
+    assert result.exit_code == 0
+    calls = fake_msb["calls"]
+    stop_all = [
+        c
+        for c in calls
+        if c[0] == "exec" and "s6-svc -wD" in c[-1] and "kill -TERM 1" not in c[-1]
+    ]
+    assert stop_all
 
 
 def test_stop_syncs_the_guest_before_the_init_shutdown(tmp_path, fake_msb):

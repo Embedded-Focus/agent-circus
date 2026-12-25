@@ -381,7 +381,10 @@ import oneshot therefore runs before dockerd starts.
 #### Daemons
 
 Daemons (`[[daemons]]`, `daemons.py`) are not baked into the image.
-After every boot (`up` and `start`), and again on a running sandbox
+The daemon list holds the project `[[daemons]]` entries and the daemons
+from enabled harness definitions, in harness name order. A project
+entry with the same name replaces a harness entry. After every boot
+(`up` and `start`), and again on a running sandbox
 during `up`, agent-circus runs one install script. The script does four
 things:
 

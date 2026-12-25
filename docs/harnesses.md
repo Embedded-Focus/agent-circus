@@ -114,9 +114,45 @@ The loader accepts these top-level keys:
 | `skill_mounts` | no | Array of `host`/`guest` pairs; host skill folders mounted read-only. |
 | `check` | no | Table with `command`, a command list that the installer runs after the install. A failure stops the install. |
 | `hooks` | no | Table with `startup`; a table form (`script` or `file`) like the project hooks. It runs as `harness-<name>` before the project hooks. The `file` form must name a file in the definition folder. |
+| `daemons` | no | Array of tables like the project `[[daemons]]`. When the harness is enabled, agent-circus registers these daemons with the project daemons. See [Daemons in a Harness](#daemons-in-a-harness). |
 
 The loader rejects unknown keys, so a typing error does not go
 unnoticed.
+
+### Daemons in a Harness
+
+A harness definition can declare daemons in `[[daemons]]`. The entries
+use the same fields as the project `[[daemons]]` entries. This example
+definition declares one web daemon:
+
+``` toml
+# .agent-circus/harnesses/myagent/harness.toml
+name = "myagent"
+description = "MyAgent CLI with a web interface"
+image_api = "1"
+
+[install]
+file = "install.sh"
+
+[[daemons]]
+name = "myagent-web"
+command = ["myagent", "serve", "--host", "0.0.0.0", "--port", "4096"]
+port = 4096
+env_passthrough = ["re:^MYAGENT_.*$"]
+```
+
+The clash rules:
+
+- A project daemon with the same name replaces the complete harness
+  daemon. Fields do not merge. Add a project entry with the same name
+  to change the port or set `autostart = false`.
+- Two enabled harnesses must not declare a daemon with the same name.
+- A harness daemon must not use the port of another daemon. This rule
+  covers project daemons and daemons of other harnesses. Two project
+  daemons on one port stay legal.
+- A daemon `env_passthrough` entry must be a pattern or a glob. A
+  literal variable name fails the definition load. Use `re:^NAME$` or a
+  glob such as `NAME_*`.
 
 ### install.sh
 
@@ -169,11 +205,13 @@ lockfiles in step with the pinned versions.
 | `agent-circus harness new <name> --from <built-in>` | Copy a built-in definition as the starting point. |
 | `agent-circus harness new <name> --project` | Create the definition in the project folder instead of the user folder. |
 
-A `--from` copy keeps the `[commands]` links, `config_copies`, and
-`skill_mounts` of the source. Command links and guest paths must be
-unique over all enabled harnesses, so rename the link and the
-`[check]` command in the copy, and remove the config copies and skill
-mounts, when the source harness stays enabled.
+A `--from` copy keeps the `[commands]` links, `[[daemons]]`,
+`config_copies`, and `skill_mounts` of the source. Command links, guest
+paths, and daemon names must be unique over all enabled harnesses. A
+copied harness daemon must not use the name or port of a source daemon
+while both harnesses are enabled. If the source harness stays enabled,
+rename the copy's command links, `[check]` command, and daemons. Remove
+the config copies and skill mounts from the copy too.
 
 `up`, `exec`, and `build` install missing layers by themselves, so
 `harness install` is mainly for preparing, for refreshing `latest`, or

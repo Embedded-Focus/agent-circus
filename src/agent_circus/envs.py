@@ -31,6 +31,19 @@ def _matches_glob(name: str, pattern: str) -> bool:
     return fnmatch.fnmatch(name.lower(), pattern.lower())
 
 
+def is_literal_env_entry(entry: str) -> bool:
+    """Return whether a passthrough entry names one exact host variable.
+
+    An entry is literal when it has no ``re:`` prefix and contains no
+    glob characters (``*``, ``?``, or ``[``).
+
+    :param entry: Passthrough entry from a configuration or definition.
+    :returns: ``True`` when :func:`resolve_passthrough` treats the entry
+        as a literal variable name.
+    """
+    return not entry.startswith("re:") and not any(ch in entry for ch in _GLOB_CHARS)
+
+
 def resolve_passthrough(
     names: tuple[str, ...] | list[str],
     *,
@@ -59,7 +72,7 @@ def resolve_passthrough(
         if name.startswith("re:"):
             regex = re.compile(name[3:], re.IGNORECASE)
             resolved.update((var, env[var]) for var in sorted(env) if regex.search(var))
-        elif any(ch in name for ch in _GLOB_CHARS):
+        elif not is_literal_env_entry(name):
             resolved.update(
                 (var, env[var]) for var in sorted(env) if _matches_glob(var, name)
             )

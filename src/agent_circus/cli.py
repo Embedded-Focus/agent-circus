@@ -153,7 +153,7 @@ from .harness import (
     resolve_agent_config_mounts,
     resolve_agent_skill_mounts,
     select_harnesses,
-    with_harness_env,
+    with_harnesses,
 )
 from .harness_installer import harness_installer_lock_path, install_layers
 from .harness_scaffold import create_harness_definition
@@ -3448,6 +3448,49 @@ def _select_harnesses_or_exit(
         raise typer.Exit(code=1) from e
 
 
+def _merge_harnesses_or_exit(
+    config: AgentCircusConfig, workspace: Path
+) -> tuple[AgentCircusConfig, SelectedHarnesses]:
+    """Load and merge the harness selection for a workspace, or stop.
+
+    The merge can fail on a daemon port clash, so callers that need the
+    harness env or daemons call this helper instead of selecting and
+    merging separately.
+
+    :param config: Resolved agent-circus configuration.
+    :param workspace: Workspace directory (absolute host path).
+    :returns: The merged configuration and the selected harnesses.
+    :raises typer.Exit: On a ``HarnessError``, after printing the message.
+    """
+    harnesses = _select_harnesses_or_exit(config, workspace)
+    try:
+        return with_harnesses(config, harnesses), harnesses
+    except HarnessError as e:
+        typer.echo(f"Error: {e}", err=True)
+        raise typer.Exit(code=1) from e
+
+
+def _merge_harnesses_or_warn(
+    config: AgentCircusConfig, workspace: Path
+) -> AgentCircusConfig:
+    """Merge harness daemons for a read-only command, or warn and continue.
+
+    A broken definition or a daemon clash must not stop the read-only
+    daemon commands. On a ``HarnessError``, log a warning and return
+    *config* unchanged so the project daemons still work.
+
+    :param config: Resolved agent-circus configuration.
+    :param workspace: Workspace directory (absolute host path).
+    :returns: The merged configuration, or *config* unchanged on error.
+    """
+    try:
+        harnesses = select_harnesses(config.harnesses, workspace)
+        return with_harnesses(config, harnesses)
+    except HarnessError as e:
+        logger.warning("Harness daemons are not included: %s", e)
+        return config
+
+
 async def _ensure_agent_config_copies(
     invoker: MsbInvoker,
     gateway: MsbGateway,
@@ -4767,11 +4810,11 @@ def _ensure_sandbox_running(
     # and the exec path that boots on demand. The linked-worktree guard
     # is a pure host check and stays first.
     _fail_on_linked_worktree(workspace)
-    # A broken harness definition stops the command before its first
-    # side effect; `rm`, `ps`, and `logs` do not load the selection.
-    harnesses = _select_harnesses_or_exit(config, workspace)
-    # The harness env feeds merged_env and the creation env below.
-    config = with_harness_env(config, harnesses)
+    # A broken harness definition or a daemon clash stops the command
+    # before its first side effect; `rm`, `ps`, and `logs` do not load
+    # the selection. The merged env feeds merged_env and the creation
+    # env below.
+    config, harnesses = _merge_harnesses_or_exit(config, workspace)
     if target is None:
         try:
             target = resolve_workspace_project_target(
@@ -5053,12 +5096,11 @@ async def _run_stop_steps(
         await plain_stop()
         return
     logger.info("Shutting down the services in %s...", name)
-    if config.daemons:
-        logger.info("Stopping the daemons in %s...", name)
-        try:
-            await guest_exec(["sh", "-c", build_stop_all_script()], check=False)
-        except MsbCommandError as e:
-            logger.debug("Stopping the daemons in %s failed: %s", name, e)
+    logger.info("Stopping the daemons in %s...", name)
+    try:
+        await guest_exec(["sh", "-c", build_stop_all_script()], check=False)
+    except MsbCommandError as e:
+        logger.debug("Stopping the daemons in %s failed: %s", name, e)
     # Flush the guest page cache before the init shutdown: ext4 likely
     # keeps the inode of a file written seconds before the stop, so
     # without a sync the file comes back empty after the next start
@@ -5387,8 +5429,7 @@ def start(
     _fail_on_linked_worktree(workspace)
     config, invoker = _resolve_invoker(workspace)
     # A broken harness definition stops the start before any side effect.
-    harnesses = _select_harnesses_or_exit(config, workspace)
-    config = with_harness_env(config, harnesses)
+    config, harnesses = _merge_harnesses_or_exit(config, workspace)
     # Ownership before mount repair and port checks: both have effects
     # a foreign-workspace conflict must not trigger.
     try:
@@ -5706,8 +5747,7 @@ def exec_(
     cmd = list(command) if command else list(config.agent.command)
     # exec loads the definitions twice (here and in _ensure_sandbox_running);
     # the files are small.
-    harnesses = _select_harnesses_or_exit(config, workspace)
-    config = with_harness_env(config, harnesses)
+    config, harnesses = _merge_harnesses_or_exit(config, workspace)
     # Only a harness that starts here cares about its missing folder; a
     # missing ~/.claude or ~/.codex is not a problem for other harnesses.
     missing = missing_harness_config_dir(cmd, harnesses)
@@ -5926,7 +5966,8 @@ def _require_daemon(config: AgentCircusConfig, daemon_name: str) -> DaemonConfig
     names = [daemon.name for daemon in config.daemons]
     hint = f" (configured: {', '.join(names)})" if names else ""
     typer.echo(
-        f"Error: no daemon named {daemon_name!r} in [[daemons]]{hint}",
+        f"Error: no daemon named {daemon_name!r} in [[daemons]] or enabled "
+        f"harnesses{hint}",
         err=True,
     )
     raise typer.Exit(code=1)
@@ -6040,6 +6081,7 @@ def daemons_list(
 ) -> None:
     """List the configured daemons and their state in the workspace sandbox."""
     config, invoker = _resolve_invoker(workspace)
+    config = _merge_harnesses_or_warn(config, workspace)
     try:
         target = resolve_workspace_project_target(
             create_gateway(config.binary), config, workspace, require_existing=True
@@ -6069,8 +6111,8 @@ def daemons_list(
     statuses = parse_status_output(result.stdout)
     if not config.daemons and not statuses:
         typer.echo(
-            "No daemons configured. Add them under [[daemons]] "
-            "in .agent-circus/config.toml."
+            "No daemons configured. Add them under [[daemons]] in "
+            ".agent-circus/config.toml, or enable a harness that brings one."
         )
         return
     configured = {daemon.name for daemon in config.daemons}
@@ -6155,6 +6197,7 @@ def urls(
         )
         raise typer.Exit(code=1)
     config, invoker = _resolve_invoker(workspace)
+    config = _merge_harnesses_or_warn(config, workspace)
     # The sandbox may not exist yet (the notes below say so); a
     # same-named sandbox from another workspace is still a conflict.
     try:
@@ -6423,8 +6466,7 @@ def daemon_start(
 ) -> None:
     """Start a configured daemon in the workspace sandbox."""
     config, invoker = _resolve_invoker(workspace)
-    harnesses = _select_harnesses_or_exit(config, workspace)
-    config = with_harness_env(config, harnesses)
+    config, _harnesses = _merge_harnesses_or_exit(config, workspace)
     try:
         target = resolve_workspace_project_target(
             create_gateway(config.binary), config, workspace, require_existing=True
@@ -6482,6 +6524,7 @@ def daemon_stop(
 ) -> None:
     """Stop a configured daemon in the workspace sandbox."""
     config, invoker = _resolve_invoker(workspace)
+    config = _merge_harnesses_or_warn(config, workspace)
     try:
         target = resolve_workspace_project_target(
             create_gateway(config.binary), config, workspace, require_existing=True
@@ -6521,8 +6564,7 @@ def daemon_restart(
 ) -> None:
     """Restart a configured daemon in the workspace sandbox."""
     config, invoker = _resolve_invoker(workspace)
-    harnesses = _select_harnesses_or_exit(config, workspace)
-    config = with_harness_env(config, harnesses)
+    config, _harnesses = _merge_harnesses_or_exit(config, workspace)
     try:
         target = resolve_workspace_project_target(
             create_gateway(config.binary), config, workspace, require_existing=True
@@ -6590,6 +6632,7 @@ def daemon_logs(
 ) -> None:
     """Show the log output of a configured daemon."""
     config, invoker = _resolve_invoker(workspace)
+    config = _merge_harnesses_or_warn(config, workspace)
     try:
         target = resolve_workspace_project_target(
             create_gateway(config.binary), config, workspace, require_existing=True
@@ -6637,8 +6680,7 @@ def hook_run(
 ) -> None:
     """Run a project hook in the running workspace sandbox now."""
     config, invoker = _resolve_invoker(workspace)
-    harnesses = _select_harnesses_or_exit(config, workspace)
-    config = with_harness_env(config, harnesses)
+    config, _harnesses = _merge_harnesses_or_exit(config, workspace)
     try:
         target = resolve_workspace_project_target(
             create_gateway(config.binary), config, workspace, require_existing=True

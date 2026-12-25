@@ -263,6 +263,47 @@ def test_select_harnesses_rejects_unknown_version_key(
         select_harnesses(config, tmp_path / "ws")
 
 
+def test_select_harnesses_lists_daemons_in_name_and_file_order(
+    tmp_path: Path, builtin_dir: Path
+) -> None:
+    for name in ("zeta", "alpha"):
+        write_definition(
+            builtin_dir,
+            name,
+            MINIMAL_HARNESS_TOML.format(name=name)
+            + f'[[daemons]]\nname = "{name}-web"\ncommand = ["run", "web"]\n'
+            + f'[[daemons]]\nname = "{name}-api"\ncommand = ["run", "api"]\n',
+        )
+    selection = select_harnesses(
+        HarnessesConfig(enabled=("zeta", "alpha")), tmp_path / "ws"
+    )
+    assert [
+        (harness_name, daemon.name) for harness_name, daemon in selection.daemons()
+    ] == [
+        ("alpha", "alpha-web"),
+        ("alpha", "alpha-api"),
+        ("zeta", "zeta-web"),
+        ("zeta", "zeta-api"),
+    ]
+
+
+def test_select_harnesses_rejects_daemon_name_clash(
+    tmp_path: Path, builtin_dir: Path
+) -> None:
+    for name in ("alpha", "beta"):
+        write_definition(
+            builtin_dir,
+            name,
+            MINIMAL_HARNESS_TOML.format(name=name)
+            + '[[daemons]]\nname = "web"\ncommand = ["run"]\n',
+        )
+    config = HarnessesConfig(enabled=("alpha", "beta"))
+    with pytest.raises(
+        HarnessError, match=r"Harnesses alpha and beta both define the daemon 'web'"
+    ):
+        select_harnesses(config, tmp_path / "ws")
+
+
 def test_select_harnesses_rejects_command_clash(
     tmp_path: Path, builtin_dir: Path
 ) -> None:
