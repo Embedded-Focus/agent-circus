@@ -19,7 +19,7 @@ import agent_circus.cli as cli_module
 from agent_circus.cli import app
 from agent_circus.config import sandbox_name_for_workspace
 from agent_circus.envs import parse_env_assignments
-from agent_circus.exceptions import ConfigurationError
+from agent_circus.exceptions import ConfigurationError, MsbCommandError
 
 runner = CliRunner()
 
@@ -349,6 +349,60 @@ def test_exec_sdk_backend_attaches_with_a_tty(tmp_path, fake_msb, monkeypatch):
     assert result.exit_code == 0
     assert [c["command"] for c in gateway.attach_calls] == [["sh", "-c", "echo hi"]]
     assert gateway.exec_piped_calls == []
+
+
+@pytest.mark.parametrize(
+    ("method", "options", "tty"),
+    [
+        ("exec_piped", [], False),
+        ("attach", [], True),
+        ("acp_stream", ["--acp"], False),
+    ],
+)
+@pytest.mark.parametrize(
+    ("sdk_text", "exit_code", "expected"),
+    [
+        (
+            'exec failed: spawn "hermes": No such file or directory (os error 2)',
+            127,
+            "Error: cannot start 'hermes' in the sandbox",
+        ),
+        # The command ran, so the text about a file is not a missing command.
+        ("exec session ended: No such file or directory", 1, "session ended"),
+    ],
+)
+def test_exec_reports_msb_failure_without_traceback(
+    tmp_path,
+    fake_msb,
+    monkeypatch,
+    method,
+    options,
+    tty,
+    sdk_text,
+    exit_code,
+    expected,
+):
+    gateway = FakeGateway()
+    monkeypatch.setattr(cli_module, "create_gateway", lambda b: gateway)
+    monkeypatch.setattr(cli_module, "_host_tty", lambda: tty)
+    _running_sandbox_list(fake_msb, tmp_path)
+
+    async def fail(*args: object, **kwargs: object) -> int:
+        raise MsbCommandError(
+            f"msb exec failed: {sdk_text}", returncode=1, stderr=sdk_text
+        )
+
+    monkeypatch.setattr(gateway, method, fail)
+
+    result = runner.invoke(
+        app, ["exec", *options, "--workspace", str(tmp_path), "--", "hermes"]
+    )
+
+    # An error that escapes the command would be the MsbCommandError here.
+    assert isinstance(result.exception, SystemExit)
+    assert result.exit_code == exit_code
+    assert expected in result.stderr
+    assert result.stdout == ""
 
 
 def test_build_write_trust_args_single_dir():
