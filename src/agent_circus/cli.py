@@ -59,6 +59,7 @@ from .config import (
     SSH_AGENT_VSOCK_PORT,
     AgentCircusConfig,
     DaemonConfig,
+    DataStoreConfig,
     HookConfig,
     PortForward,
     data_volume_name,
@@ -1387,21 +1388,18 @@ def remove(
             for target in targets
             for volume in (data_volumes_by_sandbox[target.identity.sandbox_name] or [])
         ]
-        if volumes and not data:
+        delete_data_names = data_names if data else []
+        if volumes and not delete_data_names:
             typer.echo(
                 f"This will remove project(s): {described}, "
                 "and delete their persistent docker volumes."
             )
-        elif data:
+        elif delete_data_names:
             typer.echo(
                 f"This will remove project(s): {described}"
                 + (", and delete their persistent docker volumes" if volumes else "")
-                + ", and delete "
-                + (
-                    "these data store volumes: " + ", ".join(data_names)
-                    if data_names
-                    else "their data store volumes"
-                )
+                + ", and delete these data store volumes: "
+                + ", ".join(delete_data_names)
                 + "."
             )
         else:
@@ -4324,6 +4322,14 @@ def _resolve_data_volumes(
                     err=True,
                 )
                 raise typer.Exit(code=1)
+    configured: list[tuple[DataStoreConfig, str, int]] = []
+    for store in config.data_stores:
+        size_mib = parse_size_mib(store.size)
+        if size_mib is None:
+            raise ConfigurationError(
+                f"Cannot parse data store {store.name!r} size {store.size!r}"
+            )
+        configured.append((store, data_volume_name(name, store.name), size_mib))
     try:
         volumes = run_async(gateway.list_volumes())
     except (MsbCommandError, ConfigurationError) as e:
@@ -4332,26 +4338,13 @@ def _resolve_data_volumes(
             "the volumes at run time (%s)",
             e,
         )
-        configured: list[tuple[str, str, int]] = []
-        for store in config.data_stores:
-            size_mib = parse_size_mib(store.size)
-            if size_mib is None:
-                raise ConfigurationError(
-                    f"Cannot parse data store {store.name!r} size {store.size!r}"
-                )
-            configured.append(
-                (data_volume_name(name, store.name), store.mount_path, size_mib)
-            )
-        return configured
+        return [
+            (volume, store.mount_path, size_mib)
+            for store, volume, size_mib in configured
+        ]
     by_name = {volume.name: volume for volume in volumes}
     resolved: list[tuple[str, str, int]] = []
-    for store in config.data_stores:
-        volume = data_volume_name(name, store.name)
-        configured_mib = parse_size_mib(store.size)
-        if configured_mib is None:
-            raise ConfigurationError(
-                f"Cannot parse data store {store.name!r} size {store.size!r}"
-            )
+    for store, volume, configured_mib in configured:
         entry = by_name.get(volume)
         if entry is None:
             logger.info(
@@ -5201,17 +5194,20 @@ def _ensure_sandbox_running(
                     matched_volume = next(
                         (
                             volume
-                            for volume, _guest, _size in data_volumes
+                            for volume, _guest, _size in sorted(
+                                data_volumes,
+                                key=lambda entry: len(entry[0]),
+                                reverse=True,
+                            )
                             if volume in str(e)
                         ),
                         None,
                     )
                     if matched_volume is not None:
-                        prefix = f"{name}{DATA_VOLUME_INFIX}"
-                        store = (
-                            matched_volume.removeprefix(prefix)
-                            if matched_volume.startswith(prefix)
-                            else matched_volume
+                        store = next(
+                            store.name
+                            for store in config.data_stores
+                            if data_volume_name(name, store.name) == matched_volume
                         )
                         typer.echo(
                             f"Error: data store {store} is in use by another "
@@ -5856,15 +5852,12 @@ def destroy(
             )
         else:
             prompt = f"This will remove project {project} and all its guest state."
-        if data:
-            if data_volumes:
-                prompt += (
-                    " This will also delete these data store volumes: "
-                    + ", ".join(data_volumes)
-                    + "."
-                )
-            else:
-                prompt += " This will also delete the data stores of the project."
+        if data and data_volumes:
+            prompt += (
+                " This will also delete these data store volumes: "
+                + ", ".join(data_volumes)
+                + "."
+            )
         typer.echo(prompt)
         if not typer.confirm("Are you sure you want to continue?"):
             typer.echo("Aborted.")

@@ -749,3 +749,85 @@ def test_destroy_unreadable_saved_config_keeps_stores(
         "store was deleted. List all volumes with: agent-circus volumes"
         in result.output
     )
+
+
+def test_remove_with_data_prompt_omits_data_stores_when_none(tmp_path, fake_msb):
+    name = "agents-a"
+    fake_msb["stdout"] = list_output(name)
+    fake_msb["inspect_outputs"] = {name: inspect_output(Path("/somewhere/a"))}
+
+    result = runner.invoke(
+        app,
+        ["remove", "--data", "--workspace", str(tmp_path), "a"],
+        input="n\n",
+    )
+
+    assert result.exit_code == 0
+    assert "Aborted." in result.output
+    assert "data store" not in result.output.lower()
+
+
+def test_remove_with_data_prompt_omits_data_stores_when_unreadable(
+    tmp_path, fake_msb, monkeypatch
+):
+    name = "agents-a"
+    fake_msb["stdout"] = list_output(name)
+    fake_msb["inspect_outputs"] = {name: inspect_output(Path("/somewhere/a"))}
+    gateway = fake_msb["gateway"]
+    original_saved_config = gateway.saved_config
+    calls = 0
+
+    async def flaky_saved_config(sandbox_name: str) -> str:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return await original_saved_config(sandbox_name)
+        raise MsbCommandError("msb inspect failed", returncode=1)
+
+    monkeypatch.setattr(gateway, "saved_config", flaky_saved_config)
+    result = runner.invoke(
+        app,
+        ["remove", "--data", "--workspace", str(tmp_path), "a"],
+        input="n\n",
+    )
+
+    assert result.exit_code == 0
+    assert "Aborted." in result.output
+    assert "data store" not in result.output.lower()
+
+
+def test_destroy_with_data_prompt_omits_data_stores_when_none(tmp_path, fake_msb):
+    existing_workspace_project(fake_msb, tmp_path)
+
+    result = runner.invoke(
+        app, ["destroy", "--data", "--workspace", str(tmp_path)], input="n\n"
+    )
+
+    assert result.exit_code == 0
+    assert "Aborted." in result.output
+    assert "data store" not in result.output.lower()
+
+
+def test_destroy_with_data_prompt_omits_data_stores_when_unreadable(
+    tmp_path, fake_msb, monkeypatch
+):
+    existing_workspace_project(fake_msb, tmp_path)
+    gateway = fake_msb["gateway"]
+    original_saved_config = gateway.saved_config
+    calls = 0
+
+    async def flaky_saved_config(sandbox_name: str) -> str:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return await original_saved_config(sandbox_name)
+        raise MsbCommandError("msb inspect failed", returncode=1)
+
+    monkeypatch.setattr(gateway, "saved_config", flaky_saved_config)
+    result = runner.invoke(
+        app, ["destroy", "--data", "--workspace", str(tmp_path)], input="n\n"
+    )
+
+    assert result.exit_code == 0
+    assert "Aborted." in result.output
+    assert "data store" not in result.output.lower()

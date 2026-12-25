@@ -685,3 +685,35 @@ def test_sandbox_data_volumes_returns_none_for_invalid_saved_config(monkeypatch)
 
     monkeypatch.setattr(gateway, "saved_config", invalid_saved_config)
     assert _sandbox_data_volumes(gateway, "agents-foo") is None
+
+
+def test_up_names_longest_data_store_volume_when_already_attached(
+    tmp_path, fake_msb, monkeypatch
+):
+    name = sandbox_name_for_workspace(tmp_path)
+    old_volume = f"{name}.data.home-old"
+    _failing_boot_gateway(
+        monkeypatch,
+        f'error: invalid config: volume "{old_volume}" is already attached',
+    )
+    _write_data_store_config(
+        tmp_path,
+        "[git]\nworktree_mirror = false\n"
+        "[[data_stores]]\n"
+        'name = "home"\n'
+        'mount_path = "/var/lib/home"\n'
+        'size = "10G"\n'
+        "[[data_stores]]\n"
+        'name = "home-old"\n'
+        'mount_path = "/var/lib/home-old"\n'
+        'size = "10G"\n',
+    )
+
+    result = runner.invoke(app, ["up", "--workspace", str(tmp_path)])
+
+    assert result.exit_code == 1
+    assert (
+        "Error: data store home-old is in use by another running sandbox."
+        in result.output
+    )
+    assert "Error: data store home is in use" not in result.output

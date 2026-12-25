@@ -406,8 +406,8 @@ class PortForward:
 #: paths, so it must stay filesystem- and shell-safe.
 DAEMON_NAME_PATTERN = re.compile(r"^[a-z0-9][a-z0-9-]{0,39}$")
 
-#: Reserved mount paths that are accepted only as exact paths. Their
-#: subfolders can be data stores.
+#: Mount paths that are refused as exact paths. Their subfolders can be
+#: data stores.
 _DATA_STORE_RESERVED_EXACT: frozenset[str] = frozenset(
     {
         "/bin",
