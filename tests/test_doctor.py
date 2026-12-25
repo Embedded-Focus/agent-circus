@@ -495,6 +495,23 @@ required = true
     )
 
 
+def test_check_harness_settings_failure_gives_remedy(tmp_path):
+    write_definition(
+        tmp_path / ".agent-circus" / "harnesses",
+        "sample",
+        MINIMAL_HARNESS_TOML.format(name="sample")
+        + '[settings.model]\ndescription = "Model name"\nrequired = true\n',
+    )
+    config = parse_config({"harnesses": {"enabled": ["sample"]}})
+    selection = select_harnesses(config.harnesses, tmp_path)
+    result = check_harness_settings(config, selection, None, environ={})
+    assert result.status is FAIL
+    assert result.remedy == (
+        "Set the values in [harnesses.<name>.settings] or in the host "
+        "variables. agent-circus harness list shows the settings."
+    )
+
+
 def test_harness_settings_check_follows_definitions_in_check_order():
     assert CHECK_ORDER.index("harness.settings") == (
         CHECK_ORDER.index("harness.definitions") + 1

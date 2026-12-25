@@ -20,6 +20,7 @@ import agent_circus.cli as cli_module
 from agent_circus.config import (
     CONFIG_DIR_NAME,
     parse_config,
+    resolve_proxy_port,
     sandbox_name_for_workspace,
 )
 from agent_circus.harness import (
@@ -271,6 +272,7 @@ def _run_ensure_hooks_with_settings(
             quiet=False,
             setting_values=values,
             missing_settings=missing,
+            proxy_port=resolve_proxy_port(None),
         )
     )
     hook_calls = [

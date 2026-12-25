@@ -270,9 +270,8 @@ Only the startup hook of the harness gets these variables. Project
 hooks, daemons, `exec`, and the install do not get them.
 
 Changes apply at the next boot. After you change a value, run
-`agent-circus stop` and `agent-circus up`. A running gateway needs a
-restart in any case. agent-circus does not detect a change in a running
-sandbox.
+`agent-circus stop` and `agent-circus up`. agent-circus does not detect
+a change in a running sandbox.
 
 A startup hook must not write a secret to its output. The sandbox keeps
 the hook log in `/var/log/agent-circus/harness-<name>.log`, so a printed

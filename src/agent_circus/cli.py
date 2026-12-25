@@ -2659,6 +2659,7 @@ async def _provision_reused_sandbox(
     quiet: bool,
     setting_values: Mapping[str, dict[str, str]] | None = None,
     missing_settings: Mapping[str, list[SettingDefinition]] | None = None,
+    proxy_port: int = DEFAULT_PROXY_PORT,
 ) -> None:
     """Refresh a running sandbox on ``up`` (the reuse path).
 
@@ -2682,6 +2683,7 @@ async def _provision_reused_sandbox(
         name.
     :param missing_settings: Missing required harness settings by harness
         name.
+    :param proxy_port: Host port of the central proxy for daemon URLs.
     """
     guest_exec = _guest_exec(name, invoker, gateway)
     pass_through = _guest_exec_pass_through(name, invoker, gateway)
@@ -2729,6 +2731,7 @@ async def _provision_reused_sandbox(
         quiet=quiet,
         setting_values=setting_values,
         missing_settings=missing_settings,
+        proxy_port=proxy_port,
     ):
         _exit_on_hook_failure()
     if sync_daemons:
@@ -2822,6 +2825,7 @@ async def _provision_shared_tail(
     quiet: bool,
     setting_values: Mapping[str, dict[str, str]] | None = None,
     missing_settings: Mapping[str, list[SettingDefinition]] | None = None,
+    proxy_port: int = DEFAULT_PROXY_PORT,
 ) -> None:
     """Run the dockerd check, the hooks, the router, and the daemons.
 
@@ -2838,6 +2842,7 @@ async def _provision_shared_tail(
         name.
     :param missing_settings: Missing required harness settings by harness
         name.
+    :param proxy_port: Host port of the central proxy for daemon URLs.
     """
     guest_exec = _guest_exec(name, invoker, gateway)
     pass_through = _guest_exec_pass_through(name, invoker, gateway)
@@ -2853,6 +2858,7 @@ async def _provision_shared_tail(
         quiet=quiet,
         setting_values=setting_values,
         missing_settings=missing_settings,
+        proxy_port=proxy_port,
     ):
         _exit_on_hook_failure()
     await _ensure_router(guest_exec, config, name)
@@ -3617,6 +3623,20 @@ def _exit_on_missing_settings(
         err=True,
     )
     raise typer.Exit(code=1)
+
+
+def _resolve_proxy_port_or_exit() -> int:
+    """Return the central proxy host port, or stop with an error.
+
+    :returns: The resolved host port of the central proxy.
+    :raises typer.Exit: With code 1 when ``AGENT_CIRCUS_PROXY_PORT`` is
+        invalid.
+    """
+    try:
+        return resolve_proxy_port(None)
+    except ConfigurationError as e:
+        typer.echo(f"Error: {e}", err=True)
+        raise typer.Exit(code=1) from e
 
 
 def _select_harnesses_or_exit(
@@ -4897,6 +4917,7 @@ async def _ensure_hooks(
     quiet: bool,
     setting_values: Mapping[str, dict[str, str]] | None = None,
     missing_settings: Mapping[str, list[SettingDefinition]] | None = None,
+    proxy_port: int = DEFAULT_PROXY_PORT,
 ) -> bool:
     """Run the due harness and project hooks in the sandbox.
 
@@ -4919,6 +4940,7 @@ async def _ensure_hooks(
         name.
     :param missing_settings: Missing required harness settings by harness
         name.
+    :param proxy_port: Host port of the central proxy for daemon URLs.
     :returns: ``False`` if a required hook failed, else ``True``.
     """
     values_by_harness = setting_values or {}
@@ -4961,9 +4983,7 @@ async def _ensure_hooks(
             if daemon.name not in exposed:
                 continue
             variable = f"HARNESS_DAEMON_URL_{daemon.name.upper().replace('-', '_')}"
-            literal_env[variable] = proxy_url(
-                daemon.name, name, resolve_proxy_port(None)
-            )
+            literal_env[variable] = proxy_url(daemon.name, name, proxy_port)
         if not await _run_hook(
             guest_exec,
             guest_exec_pass_through,
@@ -5200,6 +5220,7 @@ def _ensure_sandbox_running(
                 )
         else:
             _exit_on_missing_settings(missing)
+    proxy_port = _resolve_proxy_port_or_exit()
     if is_running:
         logger.info("Sandbox %s is already running; reusing it.", name)
         run_async(
@@ -5216,6 +5237,7 @@ def _ensure_sandbox_running(
                 quiet=quiet,
                 setting_values=values,
                 missing_settings=missing,
+                proxy_port=proxy_port,
             )
         )
         return
@@ -5253,6 +5275,7 @@ def _ensure_sandbox_running(
                 quiet=quiet,
                 setting_values=values,
                 missing_settings=missing,
+                proxy_port=proxy_port,
             )
 
         run_async(start_and_provision())
@@ -5376,6 +5399,7 @@ def _ensure_sandbox_running(
                 quiet=quiet,
                 setting_values=values,
                 missing_settings=missing,
+                proxy_port=proxy_port,
             )
 
         run_async(boot_and_provision())
@@ -5841,6 +5865,7 @@ def start(
     values, missing = resolve_harness_settings(config.harnesses, harnesses)
     if name not in running and missing:
         _exit_on_missing_settings(missing)
+    proxy_port = _resolve_proxy_port_or_exit()
     if name not in running:
         _fail_on_missing_kvm_access()
         _fail_on_occupied_ports(config)
@@ -5910,6 +5935,7 @@ def start(
             quiet=False,
             setting_values=values,
             missing_settings=missing,
+            proxy_port=proxy_port,
         ):
             _exit_on_hook_failure()
         await _ensure_router(guest_exec, config, name)

@@ -102,7 +102,7 @@ base = "ghcr.io/embedded-focus/agent-circus-base:1"  # the published base
 # codex = "0.176.0"                     # pin a version key of the harness
                                         # definition; "latest" is allowed
 
-[harnesses.codex.settings]
+# [harnesses.myagent.settings]
 # model = "my-model"                    # values for settings the harness
                                         # declares; see "Harness Settings"
 

@@ -531,6 +531,10 @@ def check_harness_settings(
             DoctorStatus.FAIL,
             f"{count} required harness setting(s) have no value.",
             detail=detail,
+            remedy=(
+                "Set the values in [harnesses.<name>.settings] or in the host "
+                "variables. agent-circus harness list shows the settings."
+            ),
         )
     return DoctorResult(
         "harness.settings",

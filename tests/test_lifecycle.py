@@ -843,6 +843,111 @@ def test_commands_work_without_missing_setting_values(tmp_path, fake_msb, monkey
     )
 
 
+def _write_invalid_port_harness_definition(tmp_path: Path) -> None:
+    write_definition(
+        tmp_path / ".agent-circus" / "harnesses",
+        "alpha",
+        MINIMAL_HARNESS_TOML.format(name="alpha")
+        + """[[daemons]]
+name = "web"
+command = ["run"]
+port = 4096
+
+[hooks.startup]
+file = "startup.sh"
+required = false
+""",
+        files={"startup.sh": "echo alpha\n"},
+    )
+
+
+def test_up_without_sandbox_rejects_invalid_proxy_port_before_boot(
+    tmp_path, fake_msb, monkeypatch
+):
+    _write_settings_config(tmp_path, ["alpha"])
+    _write_invalid_port_harness_definition(tmp_path)
+    monkeypatch.setenv("AGENT_CIRCUS_PROXY_PORT", "abc")
+
+    result = runner.invoke(app, ["up", "--workspace", str(tmp_path)])
+
+    assert result.exit_code == 1
+    assert (
+        "Error: AGENT_CIRCUS_PROXY_PORT must be an integer in range 1..65535"
+        in result.output
+    )
+    assert "Traceback" not in result.output
+    assert "ConfigurationError" not in result.output
+    assert fake_msb["gateway"].boot_calls == []
+    assert fake_msb["gateway"].start_calls == []
+    assert not [c for c in fake_msb["calls"] if c[0] in ("run", "start")]
+
+
+def test_up_with_running_sandbox_rejects_invalid_proxy_port(
+    tmp_path, fake_msb, monkeypatch
+):
+    existing_workspace_project(fake_msb, tmp_path, status="Running")
+    _write_settings_config(tmp_path, ["alpha"])
+    _write_invalid_port_harness_definition(tmp_path)
+    monkeypatch.setenv("AGENT_CIRCUS_PROXY_PORT", "abc")
+
+    result = runner.invoke(app, ["up", "--workspace", str(tmp_path)])
+
+    assert result.exit_code == 1
+    assert (
+        "Error: AGENT_CIRCUS_PROXY_PORT must be an integer in range 1..65535"
+        in result.output
+    )
+    assert "Traceback" not in result.output
+    assert "ConfigurationError" not in result.output
+    assert fake_msb["gateway"].boot_calls == []
+    assert fake_msb["gateway"].start_calls == []
+
+
+def test_exec_with_running_sandbox_rejects_invalid_proxy_port(
+    tmp_path, fake_msb, monkeypatch
+):
+    existing_workspace_project(fake_msb, tmp_path, status="Running")
+    _write_settings_config(tmp_path, ["alpha"])
+    _write_invalid_port_harness_definition(tmp_path)
+    monkeypatch.setenv("AGENT_CIRCUS_PROXY_PORT", "abc")
+
+    result = runner.invoke(app, ["exec", "--workspace", str(tmp_path), "--", "true"])
+
+    assert result.exit_code == 1
+    assert (
+        "Error: AGENT_CIRCUS_PROXY_PORT must be an integer in range 1..65535"
+        in result.output
+    )
+    assert "Traceback" not in result.output
+    assert "ConfigurationError" not in result.output
+    assert fake_msb["gateway"].boot_calls == []
+    assert fake_msb["gateway"].start_calls == []
+
+
+def test_start_with_stopped_sandbox_rejects_invalid_proxy_port(
+    tmp_path, fake_msb, monkeypatch
+):
+    existing_workspace_project(fake_msb, tmp_path, status="Stopped")
+    entry = fake_msb["list_output"]
+    fake_msb["list_outputs"] = [entry, "[]"]
+    _write_settings_config(tmp_path, ["alpha"])
+    _write_invalid_port_harness_definition(tmp_path)
+    monkeypatch.setenv("AGENT_CIRCUS_PROXY_PORT", "abc")
+
+    result = runner.invoke(app, ["start", "--workspace", str(tmp_path)])
+
+    assert result.exit_code == 1
+    assert (
+        "Error: AGENT_CIRCUS_PROXY_PORT must be an integer in range 1..65535"
+        in result.output
+    )
+    assert "Traceback" not in result.output
+    assert "ConfigurationError" not in result.output
+    assert fake_msb["gateway"].boot_calls == []
+    assert fake_msb["gateway"].start_calls == []
+    assert not [c for c in fake_msb["calls"] if c[0] == "start"]
+
+
 def _enable_docker(tmp_path: Path, size: str = "10G") -> None:
     """Write a config that opts into docker via a dedicated disk.
 
