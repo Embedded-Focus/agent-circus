@@ -1105,6 +1105,37 @@ def _check_clashes(selected: tuple[SelectedHarness, ...]) -> None:
             data_store_owners[store.name] = name
 
 
+def _find_harness_for_config_table(
+    name: str,
+    table: str,
+    workspace: Path,
+    environ: Mapping[str, str] | None,
+) -> HarnessDefinition:
+    """Load the definition named by a ``[harnesses.<name>]`` config table.
+
+    :param name: Harness name.
+    :param table: Config table name, ``versions`` or ``settings``, used
+        in error messages.
+    :param workspace: Workspace directory of the project.
+    :param environ: Host environment mapping for the user config lookup.
+    :returns: The loaded definition.
+    :raises HarnessError: When no location has the name or the found
+        definition is invalid.
+    """
+    try:
+        return find_harness(name, workspace, environ)
+    except HarnessError as error:
+        found = any(
+            os.path.lexists(folder / name)
+            for _source, folder in harness_locations(workspace, environ)
+        )
+        if not found:
+            raise HarnessError(
+                f"harnesses.{name}.{table}: no harness definition named {name!r}"
+            ) from None
+        raise HarnessError(f"harnesses.{name}.{table}: {error}") from error
+
+
 def select_harnesses(
     config: HarnessesConfig,
     workspace: Path,
@@ -1134,18 +1165,9 @@ def select_harnesses(
         except HarnessError as error:
             raise HarnessError(f"harnesses.enabled: {error}") from error
     for name, pins in config.pins.items():
-        try:
-            definition = find_harness(name, workspace, environ)
-        except HarnessError as error:
-            found = any(
-                os.path.lexists(folder / name)
-                for _source, folder in harness_locations(workspace, environ)
-            )
-            if not found:
-                raise HarnessError(
-                    f"harnesses.{name}.versions: no harness definition named {name!r}"
-                ) from None
-            raise HarnessError(f"harnesses.{name}.versions: {error}") from error
+        definition = _find_harness_for_config_table(
+            name, "versions", workspace, environ
+        )
         unknown = sorted(key for key in pins if key not in definition.versions)
         if unknown:
             known = ", ".join(sorted(definition.versions)) or "none"
@@ -1154,18 +1176,9 @@ def select_harnesses(
                 f"of {name}; known keys: {known}"
             )
     for name, settings in config.settings.items():
-        try:
-            definition = find_harness(name, workspace, environ)
-        except HarnessError as error:
-            found = any(
-                os.path.lexists(folder / name)
-                for _source, folder in harness_locations(workspace, environ)
-            )
-            if not found:
-                raise HarnessError(
-                    f"harnesses.{name}.settings: no harness definition named {name!r}"
-                ) from None
-            raise HarnessError(f"harnesses.{name}.settings: {error}") from error
+        definition = _find_harness_for_config_table(
+            name, "settings", workspace, environ
+        )
         definitions_by_name = {setting.name: setting for setting in definition.settings}
         unknown = sorted(key for key in settings if key not in definitions_by_name)
         if unknown:

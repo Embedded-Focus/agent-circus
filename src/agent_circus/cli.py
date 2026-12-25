@@ -3587,6 +3587,22 @@ def _missing_settings_lines(
     return lines
 
 
+def _exit_on_missing_settings(
+    missing: Mapping[str, list[SettingDefinition]],
+) -> NoReturn:
+    """Print the missing harness settings error and stop the command.
+
+    :param missing: Missing required harness settings by harness name.
+    :raises typer.Exit: Always, with code 1.
+    """
+    typer.echo(
+        "Error: the sandbox cannot start, because these harness "
+        "settings are missing:\n" + "\n".join(_missing_settings_lines(missing)),
+        err=True,
+    )
+    raise typer.Exit(code=1)
+
+
 def _select_harnesses_or_exit(
     config: AgentCircusConfig, workspace: Path
 ) -> SelectedHarnesses:
@@ -4898,12 +4914,21 @@ async def _ensure_hooks(
         hook = replace(definition_hook, name=f"harness-{selected.name}")
         missing_for_harness = missing_by_harness.get(selected.name, [])
         if missing_for_harness:
-            logger.warning(
-                "Skipping the %s hook, because required harness settings are "
-                "missing: %s.",
-                hook.name,
-                ", ".join(setting.name for setting in missing_for_harness),
-            )
+            names = ", ".join(setting.name for setting in missing_for_harness)
+            if run_provision:
+                logger.warning(
+                    "Skipping the %s hook, because required harness settings "
+                    "are missing: %s.",
+                    hook.name,
+                    names,
+                )
+            else:
+                logger.debug(
+                    "Skipping the %s hook, because required harness settings "
+                    "are missing: %s.",
+                    hook.name,
+                    names,
+                )
             continue
         try:
             content = load_hook_script(hook, selected.definition.path)
@@ -5150,12 +5175,7 @@ def _ensure_sandbox_running(
                     "\n".join(lines),
                 )
         else:
-            typer.echo(
-                "Error: the sandbox cannot start, because these harness "
-                "settings are missing:\n" + "\n".join(lines),
-                err=True,
-            )
-            raise typer.Exit(code=1)
+            _exit_on_missing_settings(missing)
     if is_running:
         logger.info("Sandbox %s is already running; reusing it.", name)
         run_async(
@@ -5796,12 +5816,7 @@ def start(
     )
     values, missing = resolve_harness_settings(config.harnesses, harnesses)
     if name not in running and missing:
-        typer.echo(
-            "Error: the sandbox cannot start, because these harness "
-            "settings are missing:\n" + "\n".join(_missing_settings_lines(missing)),
-            err=True,
-        )
-        raise typer.Exit(code=1)
+        _exit_on_missing_settings(missing)
     if name not in running:
         _fail_on_missing_kvm_access()
         _fail_on_occupied_ports(config)

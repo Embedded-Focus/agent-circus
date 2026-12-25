@@ -744,6 +744,70 @@ def test_exec_stops_before_boot_when_required_settings_are_missing(
     assert fake_msb["gateway"].start_calls == []
 
 
+def _write_hook_secret_settings_definition(tmp_path: Path) -> None:
+    write_definition(
+        tmp_path / ".agent-circus" / "harnesses",
+        "alpha",
+        MINIMAL_HARNESS_TOML.format(name="alpha")
+        + """[settings.token]
+description = "Secret token"
+host_env = "TEST_SECRET"
+required = true
+
+[hooks.startup]
+file = "startup.sh"
+required = false
+""",
+        files={"startup.sh": "echo alpha\n"},
+    )
+
+
+def test_exec_running_sandbox_with_hook_and_missing_secret_prints_no_warning(
+    tmp_path, fake_msb, monkeypatch
+):
+    existing_workspace_project(fake_msb, tmp_path, status="Running")
+    _write_settings_config(tmp_path, ["alpha"])
+    _write_hook_secret_settings_definition(tmp_path)
+    monkeypatch.delenv("TEST_SECRET", raising=False)
+
+    result = runner.invoke(app, ["exec", "--workspace", str(tmp_path), "--", "true"])
+
+    assert result.exit_code == 0
+    assert "settings" not in result.output.lower()
+    assert "Skipping" not in result.output
+
+
+def test_up_running_sandbox_with_hook_and_missing_secret_warns(
+    tmp_path, fake_msb, monkeypatch
+):
+    existing_workspace_project(fake_msb, tmp_path, status="Running")
+    _write_settings_config(tmp_path, ["alpha"])
+    _write_hook_secret_settings_definition(tmp_path)
+    monkeypatch.delenv("TEST_SECRET", raising=False)
+
+    result = runner.invoke(app, ["up", "--workspace", str(tmp_path)])
+
+    assert result.exit_code == 0
+    assert (
+        "These harness settings are missing. The next start of the sandbox "
+        "will fail:" in result.output
+    )
+    assert "Skipping the harness-alpha hook" in result.output
+
+
+def test_start_with_running_sandbox_and_missing_settings_exits_zero(
+    tmp_path, fake_msb, monkeypatch
+):
+    existing_workspace_project(fake_msb, tmp_path, status="Running")
+    _write_settings_config(tmp_path, ["alpha"])
+    _write_alpha_settings_definition(tmp_path)
+    monkeypatch.delenv("TEST_WEBAPP_PASSWORD", raising=False)
+
+    result = runner.invoke(app, ["start", "--workspace", str(tmp_path)])
+
+    assert result.exit_code == 0
+
+
 def test_start_stops_before_start_when_required_settings_are_missing(
     tmp_path, fake_msb, monkeypatch
 ):

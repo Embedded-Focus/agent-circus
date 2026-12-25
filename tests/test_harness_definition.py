@@ -159,6 +159,10 @@ required = true
             "settings.model.description must be one line of text",
         ),
         (
+            '[settings.model]\ndescription = "a\\rb"\n',
+            "settings.model.description must be one line of text",
+        ),
+        (
             '[settings.model]\ndescription = "Text"\ndefault = 1\n',
             "settings.model.default must be a non-empty string",
         ),
