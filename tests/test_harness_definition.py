@@ -13,6 +13,7 @@ from agent_circus.harness import (
     HARNESS_FILE_NAME,
     HarnessSource,
     HostMapping,
+    SettingDefinition,
     load_harness_definition,
 )
 from agent_circus.oci.state import parse_image_api as _parse_image_api
@@ -89,6 +90,117 @@ def test_load_harness_definition_reads_full_example(tmp_path: Path) -> None:
     assert definition.startup_hook is not None
     assert definition.startup_hook.file == "startup.sh"
     assert definition.prefix == "/opt/harnesses/sample"
+
+
+def test_load_harness_definition_reads_settings_in_file_order(tmp_path: Path) -> None:
+    toml = (
+        MINIMAL_HARNESS_TOML.format(name="sample")
+        + """\
+[settings.model]
+description = "Model name on the server"
+required = true
+
+[settings.public_url]
+description = "Address that browsers use, for example with Tailscale"
+
+[settings.webapp_password]
+description = "Password of the web interface"
+host_env = "HERMES_WEBAPP_PASSWORD"
+required = true
+"""
+    )
+    folder = write_definition(tmp_path, "sample", toml)
+    definition = load_harness_definition(folder, HarnessSource.PROJECT)
+    assert definition.settings == (
+        SettingDefinition(
+            name="model",
+            description="Model name on the server",
+            required=True,
+        ),
+        SettingDefinition(
+            name="public_url",
+            description="Address that browsers use, for example with Tailscale",
+        ),
+        SettingDefinition(
+            name="webapp_password",
+            description="Password of the web interface",
+            required=True,
+            host_env="HERMES_WEBAPP_PASSWORD",
+        ),
+    )
+
+
+@pytest.mark.parametrize(
+    ("settings_toml", "match"),
+    [
+        ('settings = "nope"\n', "settings must be a table"),
+        (
+            '[settings.bad-name]\ndescription = "Text"\n',
+            (
+                "settings.bad-name is not a valid setting name; use lowercase "
+                'letters, digits, and "_"'
+            ),
+        ),
+        (
+            '[settings]\nmodel = "nope"\n',
+            "settings.model must be a table",
+        ),
+        (
+            '[settings.model]\ndescription = "Text"\nextra = "x"\n',
+            "settings.model has unknown key(s): extra",
+        ),
+        ("[settings.model]\n", "settings.model.description must be one line of text"),
+        (
+            '[settings.model]\ndescription = ""\n',
+            "settings.model.description must be one line of text",
+        ),
+        (
+            '[settings.model]\ndescription = "one\\ntwo"\n',
+            "settings.model.description must be one line of text",
+        ),
+        (
+            '[settings.model]\ndescription = "Text"\ndefault = 1\n',
+            "settings.model.default must be a non-empty string",
+        ),
+        (
+            '[settings.model]\ndescription = "Text"\ndefault = ""\n',
+            "settings.model.default must be a non-empty string",
+        ),
+        (
+            '[settings.model]\ndescription = "Text"\nrequired = "yes"\n',
+            "settings.model.required must be true or false",
+        ),
+        (
+            '[settings.model]\ndescription = "Text"\nhost_env = "1BAD"\n',
+            "settings.model.host_env is not a valid environment variable name",
+        ),
+        (
+            (
+                '[settings.model]\ndescription = "Text"\ndefault = "x"\n'
+                'host_env = "HOME"\n'
+            ),
+            "settings.model cannot have both default and host_env",
+        ),
+        (
+            '[settings.model]\ndescription = "Text"\ndefault = "x"\nrequired = true\n',
+            "settings.model cannot have both default and required",
+        ),
+    ],
+)
+def test_load_harness_definition_reports_setting_errors_with_file(
+    tmp_path: Path, settings_toml: str, match: str
+) -> None:
+    toml = MINIMAL_HARNESS_TOML.format(name="sample")
+    if settings_toml.startswith("settings ="):
+        toml = toml.replace("[install]", settings_toml + "\n[install]")
+    else:
+        toml += settings_toml
+    folder = write_definition(tmp_path, "sample", toml)
+    with pytest.raises(HarnessError) as excinfo:
+        load_harness_definition(folder, HarnessSource.PROJECT)
+    message = str(excinfo.value)
+    assert str(folder / HARNESS_FILE_NAME) in message
+    assert match in message
 
 
 def test_load_harness_definition_reads_daemons(tmp_path: Path) -> None:

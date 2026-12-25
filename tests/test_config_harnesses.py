@@ -95,6 +95,65 @@ def test_parse_harnesses_rejects_invalid_values(raw: Any, match: str) -> None:
         parse_config({"harnesses": raw})
 
 
+def test_parse_harnesses_reads_settings() -> None:
+    config = parse_config(
+        {
+            "harnesses": {
+                "enabled": ["pi", "codex"],
+                "pi": {"settings": {"model": "my-model"}},
+                "codex": {"versions": {"codex": "1.0.0"}},
+            }
+        }
+    )
+    assert config.harnesses.settings["pi"] == {"model": "my-model"}
+    assert config.harnesses.pins["pi"] == {}
+    assert config.harnesses.settings["codex"] == {}
+    assert config.harnesses.pins["codex"] == {"codex": "1.0.0"}
+
+
+@pytest.mark.parametrize(
+    ("raw", "match"),
+    [
+        ({"pi": {"settings": "nope"}}, r"harnesses\.pi\.settings must be a table"),
+        (
+            {"pi": {"settings": {"model": 1}}},
+            r"harnesses\.pi\.settings\.model must be a string",
+        ),
+        (
+            {"pi": {"settings": {"model": ["a"]}}},
+            r"harnesses\.pi\.settings\.model must be a string",
+        ),
+    ],
+)
+def test_parse_harnesses_rejects_invalid_settings(raw: Any, match: str) -> None:
+    with pytest.raises(ConfigurationError, match=match):
+        parse_config({"harnesses": raw})
+
+
+def test_user_and_project_harness_settings_merge_key_by_key(tmp_path: Path) -> None:
+    user_dir = tmp_path / "userconfig"
+    (user_dir / "agent-circus").mkdir(parents=True)
+    (user_dir / "agent-circus" / "config.toml").write_bytes(
+        b"[harnesses.hermes.settings]\n"
+        b'model = "user-model"\n'
+        b'public_url = "https://user.example"\n'
+    )
+    project_dir = tmp_path / "project"
+    (project_dir / ".agent-circus").mkdir(parents=True)
+    (project_dir / ".agent-circus" / "config.toml").write_bytes(
+        b"[harnesses.hermes.settings]\n"
+        b'model = "project-model"\n'
+        b'webapp_password = "file-value"\n'
+    )
+    environ = {"XDG_CONFIG_HOME": str(user_dir)}
+    config = parse_config(read_config_layers(project_dir, environ))
+    assert config.harnesses.settings["hermes"] == {
+        "model": "project-model",
+        "public_url": "https://user.example",
+        "webapp_password": "file-value",
+    }
+
+
 def test_user_and_project_harness_pins_merge(tmp_path: Path) -> None:
     user_dir = tmp_path / "userconfig"
     (user_dir / "agent-circus").mkdir(parents=True)

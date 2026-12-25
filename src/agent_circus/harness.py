@@ -31,6 +31,7 @@ from agent_circus.config import (
     _ENV_NAME_PATTERN,
     CONFIG_DIR_NAME,
     HARNESS_NAME_PATTERN,
+    HARNESS_SETTING_NAME_PATTERN,
     RESERVED_HARNESS_NAMES,
     VERSION_KEY_PATTERN,
     VERSION_VALUE_PATTERN,
@@ -86,6 +87,7 @@ _KNOWN_KEYS = frozenset(
         "hooks",
         "daemons",
         "data_stores",
+        "settings",
     }
 )
 _REQUIRED_KEYS = ("name", "description", "image_api", "install")
@@ -127,6 +129,28 @@ class HostMapping:
 
 
 @dataclass(frozen=True)
+class SettingDefinition:
+    """One setting a harness declares in ``[settings.<name>]``.
+
+    :ivar name: Setting name; matches ``[a-z][a-z0-9_]*`` and at most
+        40 characters. The hook variable is ``HARNESS_SETTING_<NAME>``.
+    :ivar description: One-line description for errors and
+        ``harness list``.
+    :ivar default: Value when the user sets none; ``None`` when there is
+        no default.
+    :ivar required: Stop a sandbox start when the value is missing.
+    :ivar host_env: Host environment variable that holds a secret value;
+        ``None`` when the value is not a secret.
+    """
+
+    name: str
+    description: str
+    default: str | None = None
+    required: bool = False
+    host_env: str | None = None
+
+
+@dataclass(frozen=True)
 class HarnessDefinition:
     """One harness definition, loaded from a ``harness.toml`` folder.
 
@@ -160,6 +184,7 @@ class HarnessDefinition:
     :ivar startup_hook: Startup hook of the harness, or ``None``.
     :ivar daemons: Daemons the harness brings when selected.
     :ivar data_stores: Data stores the harness brings when selected.
+    :ivar settings: Settings the harness declares, in file order.
     """
 
     name: str
@@ -178,6 +203,7 @@ class HarnessDefinition:
     startup_hook: HookConfig | None
     daemons: tuple[DaemonConfig, ...] = ()
     data_stores: tuple[DataStoreConfig, ...] = ()
+    settings: tuple[SettingDefinition, ...] = ()
 
     @property
     def prefix(self) -> str:
@@ -367,6 +393,88 @@ def _parse_versions(raw: Any, toml: Path) -> dict[str, str]:
             )
         versions[key] = value
     return versions
+
+
+def _parse_settings(raw: Any, toml: Path) -> tuple[SettingDefinition, ...]:
+    """Parse the ``[settings]`` table of a harness definition.
+
+    :param raw: Raw table value, or ``None`` when absent.
+    :param toml: Path of the ``harness.toml``, used in error messages.
+    :returns: The parsed settings in file order.
+    :raises HarnessError: When a setting name, table, or field is
+        invalid.
+    """
+    if raw is None:
+        return ()
+    if not isinstance(raw, dict):
+        raise HarnessError(f"{toml}: settings must be a table")
+    settings: list[SettingDefinition] = []
+    known_keys = ("description", "default", "required", "host_env")
+    for name, value in raw.items():
+        if not HARNESS_SETTING_NAME_PATTERN.fullmatch(name):
+            raise HarnessError(
+                f"{toml}: settings.{name} is not a valid setting name; use "
+                'lowercase letters, digits, and "_"'
+            )
+        if not isinstance(value, dict):
+            raise HarnessError(f"{toml}: settings.{name} must be a table")
+        unknown = sorted(key for key in value if key not in known_keys)
+        if unknown:
+            raise HarnessError(
+                f"{toml}: settings.{name} has unknown key(s): {', '.join(unknown)}"
+            )
+        description = value.get("description")
+        if (
+            not isinstance(description, str)
+            or not description
+            or "\n" in description
+            or "\r" in description
+        ):
+            raise HarnessError(
+                f"{toml}: settings.{name}.description must be one line of text"
+            )
+        default: str | None = None
+        if "default" in value:
+            default = value["default"]
+            if not isinstance(default, str) or not default:
+                raise HarnessError(
+                    f"{toml}: settings.{name}.default must be a non-empty string"
+                )
+        required = False
+        if "required" in value:
+            required = value["required"]
+            if not isinstance(required, bool):
+                raise HarnessError(
+                    f"{toml}: settings.{name}.required must be true or false"
+                )
+        host_env: str | None = None
+        if "host_env" in value:
+            host_env = value["host_env"]
+            if not isinstance(host_env, str) or not _ENV_NAME_PATTERN.fullmatch(
+                host_env
+            ):
+                raise HarnessError(
+                    f"{toml}: settings.{name}.host_env is not a valid "
+                    "environment variable name"
+                )
+        if default is not None and host_env is not None:
+            raise HarnessError(
+                f"{toml}: settings.{name} cannot have both default and host_env"
+            )
+        if default is not None and required:
+            raise HarnessError(
+                f"{toml}: settings.{name} cannot have both default and required"
+            )
+        settings.append(
+            SettingDefinition(
+                name=name,
+                description=description,
+                default=default,
+                required=required,
+                host_env=host_env,
+            )
+        )
+    return tuple(settings)
 
 
 def _parse_commands(raw: Any, toml: Path) -> dict[str, str]:
@@ -660,6 +768,7 @@ def load_harness_definition(folder: Path, source: HarnessSource) -> HarnessDefin
         startup_hook=startup_hook,
         daemons=_parse_harness_daemons(data.get("daemons"), toml),
         data_stores=_parse_harness_data_stores(data.get("data_stores"), toml),
+        settings=_parse_settings(data.get("settings"), toml),
     )
 
 

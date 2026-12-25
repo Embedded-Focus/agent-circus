@@ -470,6 +470,11 @@ VERSION_KEY_PATTERN = re.compile(r"[a-z0-9][a-z0-9-]*")
 #: Version values: "2.1.337", "1.0.0-rc.1", "latest", ...
 VERSION_VALUE_PATTERN = re.compile(r"[0-9A-Za-z][0-9A-Za-z.+_-]*")
 
+#: Harness setting names: lower case, digits, and "_", at most 40
+#: characters, starting with a letter so each name gives a valid
+#: environment variable suffix.
+HARNESS_SETTING_NAME_PATTERN = re.compile(r"[a-z][a-z0-9_]{0,39}")
+
 DEFAULT_INSTALLER_MEMORY = "4G"
 DEFAULT_INSTALLER_CPUS = 2
 #: A plain size keeps the managed root disk and only makes it bigger.
@@ -680,11 +685,15 @@ class HarnessesConfig:
         matching default of the definition's ``[versions]`` table. Pins
         are checked against the definitions later, in
         :func:`agent_circus.harness.select_harnesses`.
+    :ivar settings: Harness name -> setting name -> value from
+        ``[harnesses.<name>.settings]``. Settings are checked against the
+        definitions later, in :func:`agent_circus.harness.select_harnesses`.
     :ivar installer: Settings of the installer sandbox.
     """
 
     enabled: tuple[str, ...] = DEFAULT_HARNESSES
     pins: dict[str, dict[str, str]] = field(default_factory=dict)
+    settings: dict[str, dict[str, str]] = field(default_factory=dict)
     installer: HarnessInstallerConfig = field(default_factory=HarnessInstallerConfig)
 
 
@@ -2490,16 +2499,43 @@ def _parse_harness_versions(raw: Any, name: str) -> dict[str, str]:
     return versions
 
 
+def _parse_harness_settings(raw: Any, name: str) -> dict[str, str]:
+    """Parse the ``[harnesses.<name>.settings]`` table.
+
+    Values must be strings. Unknown setting names and secret values are
+    checked against the definition later, in
+    :func:`agent_circus.harness.select_harnesses`.
+
+    :param raw: Raw table, or ``None`` when absent.
+    :param name: Harness name, used in error messages.
+    :returns: Setting name -> string value.
+    :raises ConfigurationError: When the table or a value has a wrong
+        type.
+    """
+    if raw is None:
+        return {}
+    if not isinstance(raw, dict):
+        raise ConfigurationError(f"harnesses.{name}.settings must be a table")
+    settings: dict[str, str] = {}
+    for key, value in raw.items():
+        if not isinstance(value, str):
+            raise ConfigurationError(
+                f"harnesses.{name}.settings.{key} must be a string"
+            )
+        settings[key] = value
+    return settings
+
+
 def _parse_harnesses(raw: Any) -> HarnessesConfig:
     """Parse the ``[harnesses]`` table.
 
     Every key except ``enabled`` and ``installer`` is a harness name;
-    its table holds the version pins of that harness.
+    its table holds the version pins and settings of that harness.
 
     :param raw: Raw table, or ``None`` when absent.
     :returns: The parsed harness selection.
-    :raises ConfigurationError: When the table, a name, or a pin has a
-        wrong type or format.
+    :raises ConfigurationError: When the table, a name, a pin, or a
+        setting has a wrong type or format.
     """
     if raw is None:
         return HarnessesConfig()
@@ -2526,6 +2562,7 @@ def _parse_harnesses(raw: Any) -> HarnessesConfig:
         seen.add(name)
         enabled.append(name)
     pins: dict[str, dict[str, str]] = {}
+    settings: dict[str, dict[str, str]] = {}
     for key, value in raw.items():
         if key in RESERVED_HARNESS_NAMES:
             continue
@@ -2533,11 +2570,13 @@ def _parse_harnesses(raw: Any) -> HarnessesConfig:
             raise ConfigurationError(f"harnesses.{key} is not a valid harness name")
         if not isinstance(value, dict):
             raise ConfigurationError(f"harnesses.{key} must be a table")
-        _reject_unknown_keys(value, f"harnesses.{key}", ("versions",))
+        _reject_unknown_keys(value, f"harnesses.{key}", ("versions", "settings"))
         pins[key] = _parse_harness_versions(value.get("versions"), key)
+        settings[key] = _parse_harness_settings(value.get("settings"), key)
     return HarnessesConfig(
         enabled=tuple(enabled),
         pins=pins,
+        settings=settings,
         installer=_parse_harness_installer(raw.get("installer")),
     )
 
