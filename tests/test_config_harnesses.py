@@ -30,6 +30,11 @@ def test_parse_harnesses_defaults_to_all_builtins() -> None:
     assert config.harnesses.installer == HarnessInstallerConfig()
 
 
+def test_parse_harnesses_defaults_exclude_hermes() -> None:
+    config = parse_config({})
+    assert "hermes" not in config.harnesses.enabled
+
+
 def test_parse_harnesses_reads_enabled_pins_and_installer() -> None:
     config = parse_config(
         {

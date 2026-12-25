@@ -269,6 +269,13 @@ HARNESS_PINS: list[HarnessPin] = [
         definition_dir=BUILTIN_HARNESS_DIR / "codex",
     ),
     HarnessPin(
+        harness="hermes",
+        version_key="hermes",
+        package="NousResearch/hermes-agent",
+        registry="github",
+        definition_dir=BUILTIN_HARNESS_DIR / "hermes",
+    ),
+    HarnessPin(
         harness="mistral-vibe",
         version_key="mistral-vibe",
         package="mistral-vibe",

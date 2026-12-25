@@ -325,9 +325,9 @@ def test_fetch_latest_version_dispatches_by_source(
 
 
 def test_harness_pins_cover_every_builtin_version_key() -> None:
-    """One pin per [versions] key of every built-in harness, and each
-    package name is a dependency in the harness manifest (npm
-    package.json or PyPI pyproject.toml)."""
+    """One pin per [versions] key of every built-in harness. Each npm or
+    PyPI package name is a dependency in the harness manifest, and each
+    GitHub pin has a matching commit file."""
     for folder in sorted(BUILTIN_HARNESS_DIR.iterdir()):
         if not folder.is_dir():
             continue
@@ -336,6 +336,13 @@ def test_harness_pins_cover_every_builtin_version_key() -> None:
         assert {pin.version_key for pin in pins} == set(harness_toml["versions"])
         for pin in pins:
             version = harness_toml["versions"][pin.version_key]
+            if pin.registry == "github":
+                commit_lines = (folder / "commit").read_text().splitlines()
+                assert len(commit_lines) == 1
+                commit_version, commit_sha = commit_lines[0].split()
+                assert commit_version == version
+                assert re.fullmatch(r"[0-9a-f]{40}", commit_sha)
+                continue
             if pin.registry == "pypi":
                 pyproject = tomllib.loads((folder / "pyproject.toml").read_text())
                 dependencies = pyproject["project"]["dependencies"]
@@ -344,6 +351,13 @@ def test_harness_pins_cover_every_builtin_version_key() -> None:
             package_json = json.loads((folder / "package.json").read_text())
             assert pin.package in package_json["dependencies"]
             assert package_json["dependencies"][pin.package] == version
+
+
+def test_harness_pins_include_hermes() -> None:
+    pin = next(pin for pin in HARNESS_PINS if pin.harness == "hermes")
+    assert pin.name == "hermes: hermes"
+    assert pin.registry == "github"
+    assert pin.package == "NousResearch/hermes-agent"
 
 
 def _write_harness_definition(

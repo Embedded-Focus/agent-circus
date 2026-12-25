@@ -1,0 +1,56 @@
+# Hermes Agent with its Webapp. Not enabled by default.
+name = "hermes"
+description = "Hermes Agent CLI and Webapp with a persistent home"
+image_api = "1"
+
+[install]
+file = "install.sh"
+
+# The file "commit" holds the expected commit of this version.
+[versions]
+hermes = "1.1.1"
+
+[commands]
+hermes = "libexec/hermes"
+
+[env]
+HERMES_HOME = "/var/lib/hermes"
+
+# Memories, skills, sessions, and the Hermes configuration.
+[[data_stores]]
+name = "hermes-home"
+mount_path = "/var/lib/hermes"
+size = "10G"
+
+# --no-supervise: Hermes sees s6 as PID 1 and expects the services of its own
+# Docker image. --sessions-only: no messaging platforms and no cron jobs.
+[[daemons]]
+name = "hermes"
+command = ["hermes", "gateway", "run", "--no-supervise", "--sessions-only", "--listen", "127.0.0.1:9120"]
+port = 9120
+
+[hooks.startup]
+file = "startup.sh"
+
+[settings.model_base_url]
+description = "Address of the model server (OpenAI-compatible API), for example http://host:8000/v1"
+required = true
+
+[settings.model]
+description = "Model name on the server"
+required = true
+
+[settings.model_api_key]
+description = "API key of the model server"
+host_env = "HERMES_MODEL_API_KEY"
+
+[settings.public_url]
+description = "Address that browsers use, if it is not the local proxy address"
+
+[settings.webapp_password]
+description = "Password of the Webapp user admin"
+host_env = "HERMES_WEBAPP_PASSWORD"
+required = true
+
+[check]
+command = ["hermes", "--version"]

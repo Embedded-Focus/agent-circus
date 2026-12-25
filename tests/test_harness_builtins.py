@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import json
+import os
+import re
+import shlex
 import subprocess
 import tomllib
 from pathlib import Path
@@ -10,12 +13,18 @@ from pathlib import Path
 import pytest
 from harness_helpers import builtin_selection
 
-from agent_circus.config import DEFAULT_HARNESSES
+from agent_circus.config import (
+    DEFAULT_HARNESSES,
+    DaemonConfig,
+    DataStoreConfig,
+    HarnessesConfig,
+)
 from agent_circus.harness import (
     BUILTIN_HARNESS_DIR,
     HarnessSource,
     HostMapping,
     load_harness_definition,
+    select_harnesses,
 )
 
 #: npm package of every ``[versions]`` key, per npm-based built-in harness.
@@ -46,13 +55,81 @@ BUILTIN_NAMES = sorted(
     if entry.is_dir() and (entry / "harness.toml").is_file()
 )
 
-OPT_IN_HARNESSES: frozenset[str] = frozenset()
+OPT_IN_HARNESSES: frozenset[str] = frozenset({"hermes"})
 
 NPM_HARNESSES = sorted(set(DEFAULT_HARNESSES) - {UV_HARNESS})
+
+HERMES_DIR = BUILTIN_HARNESS_DIR / "hermes"
 
 
 def _load(name: str):
     return load_harness_definition(BUILTIN_HARNESS_DIR / name, HarnessSource.BUILT_IN)
+
+
+def _write_stub_git(bin_dir: Path, log: Path) -> None:
+    """Write a git stub that answers the install script without network.
+
+    :param bin_dir: Folder that goes first on ``PATH``.
+    :param log: File that receives one line per git call.
+    """
+    script = f"""#!/bin/sh
+printf '%s\\n' "$*" >> {shlex.quote(str(log))}
+if [ "$1" = "-C" ]; then
+    shift 2
+fi
+case "$1" in
+    init) exit 0 ;;
+    ls-remote) printf '%s\\n' "$STUB_GIT_LS_REMOTE"; exit 0 ;;
+    fetch) exit 0 ;;
+    rev-parse) printf '%s\\n' "$STUB_GIT_COMMIT"; exit 0 ;;
+    archive) exit 1 ;;
+    *) exit 1 ;;
+esac
+"""
+    path = bin_dir / "git"
+    path.write_text(script, encoding="utf-8")
+    path.chmod(0o755)
+
+
+def _run_hermes_install(
+    tmp_path: Path, version: str, commit: str, *, tags: str = ""
+) -> tuple[subprocess.CompletedProcess[str], str, Path]:
+    """Run ``install.sh`` through the archive step with stub commands.
+
+    :param tmp_path: Test folder for the stub, log, and prefix.
+    :param version: Value of ``HARNESS_VERSION_HERMES``.
+    :param commit: Commit that the stub ``git rev-parse`` answers.
+    :param tags: Output that the stub ``git ls-remote`` answers.
+    :returns: The completed process, the git stub log text, and the
+        prefix path.
+    """
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    git_log = tmp_path / "git.log"
+    _write_stub_git(bin_dir, git_log)
+    prefix = tmp_path / "prefix"
+    env = os.environ.copy()
+    env.update(
+        {
+            "PATH": f"{bin_dir}{os.pathsep}{env.get('PATH', '')}",
+            "HARNESS_NAME": "hermes",
+            "HARNESS_PREFIX": str(prefix),
+            "HARNESS_ARCH": "amd64",
+            "HARNESS_VERSION_HERMES": version,
+            "STUB_GIT_COMMIT": commit,
+            "STUB_GIT_LS_REMOTE": tags,
+        }
+    )
+    result = subprocess.run(
+        ["sh", str(HERMES_DIR / "install.sh")],
+        cwd=HERMES_DIR,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    log_text = git_log.read_text(encoding="utf-8") if git_log.exists() else ""
+    return result, log_text, prefix
 
 
 def test_builtin_harness_names_cover_defaults_and_opt_ins() -> None:
@@ -180,6 +257,122 @@ def test_builtin_npmrc_allows_only_expected_scripts() -> None:
         assert npmrc.read_text() == content
     for name in ("codex", "mistral-vibe", "pi"):
         assert not (BUILTIN_HARNESS_DIR / name / ".npmrc").exists()
+
+
+def test_hermes_is_opt_in_not_default() -> None:
+    assert "hermes" in OPT_IN_HARNESSES
+    assert "hermes" not in DEFAULT_HARNESSES
+
+
+def test_hermes_definition_declares_daemon_store_env_and_command() -> None:
+    definition = _load("hermes")
+    assert definition.daemons == (
+        DaemonConfig(
+            name="hermes",
+            command=(
+                "hermes",
+                "gateway",
+                "run",
+                "--no-supervise",
+                "--sessions-only",
+                "--listen",
+                "127.0.0.1:9120",
+            ),
+            port=9120,
+        ),
+    )
+    assert definition.data_stores == (
+        DataStoreConfig(
+            name="hermes-home",
+            mount_path="/var/lib/hermes",
+            size="10G",
+        ),
+    )
+    assert definition.env == {"HERMES_HOME": "/var/lib/hermes"}
+    assert definition.commands == {"hermes": "libexec/hermes"}
+
+
+def test_hermes_definition_declares_settings() -> None:
+    definition = _load("hermes")
+    assert [
+        (setting.name, setting.required, setting.host_env)
+        for setting in definition.settings
+    ] == [
+        ("model_base_url", True, None),
+        ("model", True, None),
+        ("model_api_key", False, "HERMES_MODEL_API_KEY"),
+        ("public_url", False, None),
+        ("webapp_password", True, "HERMES_WEBAPP_PASSWORD"),
+    ]
+
+
+def test_hermes_definition_has_no_host_mappings() -> None:
+    definition = _load("hermes")
+    assert definition.config_mounts == ()
+    assert definition.config_copies == ()
+    assert definition.skill_mounts == ()
+
+
+def test_hermes_commit_file_matches_version() -> None:
+    definition = _load("hermes")
+    lines = (HERMES_DIR / "commit").read_text(encoding="utf-8").splitlines()
+    assert len(lines) == 1
+    version, commit = lines[0].split()
+    assert version == definition.versions["hermes"]
+    assert re.fullmatch(r"[0-9a-f]{40}", commit)
+
+
+def test_builtin_harnesses_have_no_clash(tmp_path: Path) -> None:
+    selection = select_harnesses(
+        HarnessesConfig(enabled=tuple(BUILTIN_NAMES)),
+        tmp_path / "workspace",
+        {"XDG_CONFIG_HOME": str(tmp_path / "xdg")},
+    )
+    assert selection.names == tuple(BUILTIN_NAMES)
+
+
+def test_hermes_install_script_rejects_another_commit_for_known_version(
+    tmp_path: Path,
+) -> None:
+    known_version, known_commit = (
+        (HERMES_DIR / "commit").read_text(encoding="utf-8").split()
+    )
+    other_commit = "b" * 40
+
+    result, _log, prefix = _run_hermes_install(tmp_path, known_version, other_commit)
+
+    assert result.returncode == 1
+    assert known_commit in result.stderr
+    assert other_commit in result.stderr
+    assert not prefix.exists()
+
+
+def test_hermes_install_script_warns_for_unknown_version(tmp_path: Path) -> None:
+    version = "9.9.9"
+    commit = "c" * 40
+
+    result, log, _prefix = _run_hermes_install(tmp_path, version, commit)
+
+    assert result.returncode != 0
+    assert (
+        f"warning: no known commit for Hermes {version}; the tag points to {commit}"
+        in result.stderr
+    )
+    assert "archive" in log
+
+
+def test_hermes_install_script_latest_skips_date_tags(tmp_path: Path) -> None:
+    tags = (
+        f"{'1' * 40}\trefs/tags/v1.0.9\n"
+        f"{'2' * 40}\trefs/tags/v1.0.10\n"
+        f"{'3' * 40}\trefs/tags/v2026.9.24\n"
+    )
+
+    _result, log, _prefix = _run_hermes_install(tmp_path, "latest", "d" * 40, tags=tags)
+
+    assert "refs/tags/v1.0.10:refs/tags/pin" in log
+    assert "refs/tags/v1.0.9:refs/tags/pin" not in log
+    assert "refs/tags/v2026.9.24:refs/tags/pin" not in log
 
 
 def test_builtin_selection_matches_2x_tables(tmp_path: Path) -> None:
