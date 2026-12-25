@@ -151,12 +151,14 @@ from .gitworktree import (
 from .harness import (
     HarnessSource,
     SelectedHarnesses,
+    SettingDefinition,
     agent_config_file_copies,
     collect_sandbox_mounts,
     harness_locations,
     missing_harness_config_dir,
     resolve_agent_config_mounts,
     resolve_agent_skill_mounts,
+    resolve_harness_settings,
     select_harnesses,
     with_harnesses,
 )
@@ -3548,6 +3550,27 @@ async def _copy_into_guest(
     await gateway.copy_file(name, source, guest_path)
 
 
+def _missing_settings_lines(
+    missing: Mapping[str, list[SettingDefinition]],
+) -> list[str]:
+    """Format the missing harness settings for an error or a warning.
+
+    :param missing: Missing required settings by harness name.
+    :returns: One description line and one fix line per setting.
+    """
+    lines: list[str] = []
+    for harness_name, settings in missing.items():
+        for setting in settings:
+            lines.append(f"  {harness_name}.{setting.name}: {setting.description}")
+            if setting.host_env is not None:
+                lines.append(f"    Set the host variable {setting.host_env}.")
+            else:
+                lines.append(
+                    f"    Set {setting.name} in [harnesses.{harness_name}.settings]."
+                )
+    return lines
+
+
 def _select_harnesses_or_exit(
     config: AgentCircusConfig, workspace: Path
 ) -> SelectedHarnesses:
@@ -5071,7 +5094,25 @@ def _ensure_sandbox_running(
     gateway = create_gateway(config.binary)
     sandboxes = _list_sandboxes(gateway, running_only=False)
     existing = {s.name: s for s in sandboxes}.get(name)
-    if existing is not None and (existing.status or "").lower() == "running":
+    is_running = existing is not None and (existing.status or "").lower() == "running"
+    _values, missing = resolve_harness_settings(config.harnesses, harnesses)
+    if missing:
+        lines = _missing_settings_lines(missing)
+        if is_running:
+            if sync_daemons:
+                logger.warning(
+                    "These harness settings are missing. The next start of the "
+                    "sandbox will fail:\n%s",
+                    "\n".join(lines),
+                )
+        else:
+            typer.echo(
+                "Error: the sandbox cannot start, because these harness "
+                "settings are missing:\n" + "\n".join(lines),
+                err=True,
+            )
+            raise typer.Exit(code=1)
+    if is_running:
         logger.info("Sandbox %s is already running; reusing it.", name)
         run_async(
             _provision_reused_sandbox(
@@ -5704,6 +5745,14 @@ def start(
         running=name in running,
     )
     if name not in running:
+        _values, missing = resolve_harness_settings(config.harnesses, harnesses)
+        if missing:
+            typer.echo(
+                "Error: the sandbox cannot start, because these harness "
+                "settings are missing:\n" + "\n".join(_missing_settings_lines(missing)),
+                err=True,
+            )
+            raise typer.Exit(code=1)
         _fail_on_missing_kvm_access()
         _fail_on_occupied_ports(config)
         _warn_on_occupied_router_port(invoker, name)

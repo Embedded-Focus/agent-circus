@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 from pathlib import Path
 
 import pytest
@@ -13,9 +14,13 @@ from agent_circus.exceptions import HarnessError
 from agent_circus.harness import (
     HarnessDefinition,
     HarnessSource,
+    SelectedHarness,
+    SelectedHarnesses,
+    SettingDefinition,
     available_harness_names,
     find_harness,
     harness_locations,
+    resolve_harness_settings,
     select_harnesses,
 )
 
@@ -401,6 +406,211 @@ def test_select_harnesses_rejects_guest_path_clash(
         HarnessError, match=r"alpha and beta both use the guest path /root/\.sample"
     ):
         select_harnesses(config, tmp_path / "ws")
+
+
+def _write_settings_definition(tmp_path: Path, name: str, extra_toml: str) -> None:
+    write_definition(
+        tmp_path / CONFIG_DIR_NAME / "harnesses",
+        name,
+        MINIMAL_HARNESS_TOML.format(name=name) + extra_toml,
+    )
+
+
+def test_select_harnesses_rejects_unknown_setting_for_disabled_harness(
+    tmp_path: Path, builtin_dir: Path
+) -> None:
+    _write_settings_definition(
+        tmp_path,
+        "alpha",
+        """[settings.model]
+description = "Model name"
+""",
+    )
+    config = HarnessesConfig(enabled=(), settings={"alpha": {"nope": "x"}})
+    with pytest.raises(
+        HarnessError,
+        match=(
+            r"harnesses\.alpha\.settings\.nope is not a setting of alpha; "
+            r"known settings: model"
+        ),
+    ):
+        select_harnesses(config, tmp_path)
+
+
+def test_select_harnesses_lists_none_for_harness_without_settings(
+    tmp_path: Path, builtin_dir: Path
+) -> None:
+    write_definition(builtin_dir, "plain")
+    config = HarnessesConfig(enabled=(), settings={"plain": {"nope": "x"}})
+    with pytest.raises(
+        HarnessError,
+        match=r"harnesses\.plain\.settings\.nope is not a setting of plain; "
+        r"known settings: none",
+    ):
+        select_harnesses(config, tmp_path)
+
+
+@pytest.mark.parametrize("enabled", [(), ("alpha",)])
+def test_select_harnesses_rejects_secret_value_without_printing_value(
+    tmp_path: Path, builtin_dir: Path, enabled: tuple[str, ...]
+) -> None:
+    _write_settings_definition(
+        tmp_path,
+        "alpha",
+        """[settings.token]
+description = "Access token"
+host_env = "ALPHA_TOKEN"
+""",
+    )
+    config = HarnessesConfig(
+        enabled=enabled, settings={"alpha": {"token": "super-secret-value"}}
+    )
+    with pytest.raises(HarnessError) as excinfo:
+        select_harnesses(config, tmp_path)
+    message = str(excinfo.value)
+    assert message == (
+        "harnesses.alpha.settings.token is a secret. Remove it from the "
+        "configuration file and set the host variable ALPHA_TOKEN instead."
+    )
+    assert "super-secret-value" not in message
+
+
+def test_resolve_harness_settings_uses_config_default_and_host_env(
+    tmp_path: Path, builtin_dir: Path
+) -> None:
+    _write_settings_definition(
+        tmp_path,
+        "alpha",
+        """[settings.model]
+description = "Model name"
+required = true
+
+[settings.public_url]
+description = "Public address"
+default = "http://default"
+
+[settings.token]
+description = "Access token"
+host_env = "ALPHA_TOKEN"
+
+[settings.secret_required]
+description = "Required secret"
+host_env = "ALPHA_SECRET"
+required = true
+""",
+    )
+    config = HarnessesConfig(
+        enabled=("alpha",),
+        settings={"alpha": {"model": "configured", "public_url": ""}},
+    )
+    selection = select_harnesses(config, tmp_path)
+    values, missing = resolve_harness_settings(
+        config,
+        selection,
+        {"ALPHA_TOKEN": "host-token", "ALPHA_SECRET": "host-secret"},
+    )
+    assert values == {
+        "alpha": {
+            "model": "configured",
+            "public_url": "http://default",
+            "token": "host-token",
+            "secret_required": "host-secret",
+        }
+    }
+    assert missing == {}
+
+
+def test_resolve_harness_settings_host_env_ignores_config_and_empty_values(
+    tmp_path: Path, builtin_dir: Path
+) -> None:
+    _write_settings_definition(
+        tmp_path,
+        "alpha",
+        """[settings.token]
+description = "Access token"
+host_env = "ALPHA_TOKEN"
+""",
+    )
+    definition = harness.find_harness("alpha", tmp_path, None)
+    selection = SelectedHarnesses(
+        (SelectedHarness(definition=definition, versions={}),)
+    )
+    config = HarnessesConfig(settings={"alpha": {"token": "file-value"}})
+    values, missing = resolve_harness_settings(
+        config, selection, {"ALPHA_TOKEN": "host-value"}
+    )
+    assert values == {"alpha": {"token": "host-value"}}
+    assert missing == {}
+    values, missing = resolve_harness_settings(config, selection, {"ALPHA_TOKEN": ""})
+    assert values == {}
+    assert missing == {}
+
+
+def test_resolve_harness_settings_empty_default_counts_as_not_set(
+    tmp_path: Path, builtin_dir: Path
+) -> None:
+    write_definition(tmp_path / CONFIG_DIR_NAME / "harnesses", "alpha")
+    definition = harness.find_harness("alpha", tmp_path, None)
+    definition = dataclasses.replace(
+        definition,
+        settings=(
+            SettingDefinition(
+                name="empty_default",
+                description="Empty default",
+                default="",
+            ),
+        ),
+    )
+    selection = SelectedHarnesses(
+        (SelectedHarness(definition=definition, versions={}),)
+    )
+    config = HarnessesConfig(enabled=("alpha",))
+    values, missing = resolve_harness_settings(config, selection, {})
+    assert values == {}
+    assert missing == {}
+
+
+def test_resolve_harness_settings_reports_missing_required_settings(
+    tmp_path: Path, builtin_dir: Path
+) -> None:
+    _write_settings_definition(
+        tmp_path,
+        "alpha",
+        """[settings.model]
+description = "Model name"
+required = true
+
+[settings.webapp_password]
+description = "Password"
+host_env = "ALPHA_PASSWORD"
+required = true
+
+[settings.public_url]
+description = "Public address"
+""",
+    )
+    _write_settings_definition(
+        tmp_path,
+        "beta",
+        """[settings.token]
+description = "Access token"
+required = true
+""",
+    )
+    config = HarnessesConfig(enabled=("alpha", "beta"))
+    selection = select_harnesses(config, tmp_path)
+    values, missing = resolve_harness_settings(
+        config, selection, {"ALPHA_PASSWORD": ""}
+    )
+    assert values == {}
+    assert {name: [item.name for item in items] for name, items in missing.items()} == {
+        "alpha": ["model", "webapp_password"],
+        "beta": ["token"],
+    }
+    assert [item.description for item in missing["alpha"]] == [
+        "Model name",
+        "Password",
+    ]
 
 
 def test_version_env_uses_upper_case_names(tmp_path: Path, builtin_dir: Path) -> None:

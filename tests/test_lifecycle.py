@@ -589,6 +589,196 @@ def test_boot_settings_sdk_maps_shadow_masks_read_only(tmp_path):
     assert (str(mask_host), "/workspace/.env", True) in mounts
 
 
+def _write_settings_config(
+    tmp_path: Path, enabled: list[str], settings: str = ""
+) -> None:
+    config_dir = tmp_path / ".agent-circus"
+    config_dir.mkdir(exist_ok=True)
+    (config_dir / "config.toml").write_text(
+        "[harnesses]\nenabled = ["
+        + ", ".join(f'"{name}"' for name in enabled)
+        + "]\n"
+        + settings
+    )
+
+
+def _write_alpha_settings_definition(tmp_path: Path) -> None:
+    write_definition(
+        tmp_path / ".agent-circus" / "harnesses",
+        "alpha",
+        MINIMAL_HARNESS_TOML.format(name="alpha")
+        + """[settings.model]
+description = "Model name on the server"
+required = true
+
+[settings.webapp_password]
+description = "Password of the web interface"
+host_env = "TEST_WEBAPP_PASSWORD"
+required = true
+""",
+    )
+
+
+def _write_beta_settings_definition(tmp_path: Path) -> None:
+    write_definition(
+        tmp_path / ".agent-circus" / "harnesses",
+        "beta",
+        MINIMAL_HARNESS_TOML.format(name="beta")
+        + """[settings.token]
+description = "Access token"
+required = true
+""",
+    )
+
+
+def _track_prepare_image(monkeypatch, cli_module):
+    original = cli_module.prepare_composite_image
+    calls: list[object] = []
+
+    def tracking(*args, **kwargs):
+        calls.append(args)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(cli_module, "prepare_composite_image", tracking)
+    return calls
+
+
+def test_up_stops_before_image_when_required_settings_are_missing(
+    tmp_path, fake_msb, monkeypatch
+):
+    _write_settings_config(tmp_path, ["alpha", "beta"])
+    _write_alpha_settings_definition(tmp_path)
+    _write_beta_settings_definition(tmp_path)
+    monkeypatch.delenv("TEST_WEBAPP_PASSWORD", raising=False)
+    prepared = _track_prepare_image(monkeypatch, cli_module)
+
+    result = runner.invoke(app, ["up", "--workspace", str(tmp_path)])
+
+    assert result.exit_code == 1
+    assert (
+        "Error: the sandbox cannot start, because these harness settings are missing:"
+        in result.output
+    )
+    assert "  alpha.model: Model name on the server" in result.output
+    assert "    Set model in [harnesses.alpha.settings]." in result.output
+    assert "  alpha.webapp_password: Password of the web interface" in result.output
+    assert "    Set the host variable TEST_WEBAPP_PASSWORD." in result.output
+    assert "  beta.token: Access token" in result.output
+    assert "    Set token in [harnesses.beta.settings]." in result.output
+    assert prepared == []
+    assert fake_msb["gateway"].boot_calls == []
+    assert fake_msb["gateway"].start_calls == []
+    assert not [c for c in fake_msb["calls"] if c[0] in ("run", "start")]
+
+
+def test_up_rejects_secret_in_config_without_printing_value(
+    tmp_path, fake_msb, monkeypatch
+):
+    _write_settings_config(
+        tmp_path,
+        ["alpha"],
+        '[harnesses.alpha.settings]\nwebapp_password = "file-secret-value"\n',
+    )
+    _write_alpha_settings_definition(tmp_path)
+    prepared = _track_prepare_image(monkeypatch, cli_module)
+
+    result = runner.invoke(app, ["up", "--workspace", str(tmp_path)])
+
+    assert result.exit_code == 1
+    assert "TEST_WEBAPP_PASSWORD" in result.output
+    assert "file-secret-value" not in result.output
+    assert prepared == []
+    assert fake_msb["gateway"].boot_calls == []
+
+
+def test_up_warns_when_running_sandbox_lacks_required_settings(
+    tmp_path, fake_msb, monkeypatch
+):
+    existing_workspace_project(fake_msb, tmp_path, status="Running")
+    _write_settings_config(tmp_path, ["alpha"])
+    _write_alpha_settings_definition(tmp_path)
+    monkeypatch.delenv("TEST_WEBAPP_PASSWORD", raising=False)
+
+    result = runner.invoke(app, ["up", "--workspace", str(tmp_path)])
+
+    assert result.exit_code == 0
+    assert (
+        "These harness settings are missing. The next start of the sandbox "
+        "will fail:" in result.output
+    )
+    assert "  alpha.model: Model name on the server" in result.output
+    assert "    Set the host variable TEST_WEBAPP_PASSWORD." in result.output
+    assert fake_msb["gateway"].boot_calls == []
+    assert fake_msb["gateway"].start_calls == []
+
+
+def test_exec_running_sandbox_prints_nothing_about_missing_settings(
+    tmp_path, fake_msb, monkeypatch
+):
+    existing_workspace_project(fake_msb, tmp_path, status="Running")
+    _write_settings_config(tmp_path, ["alpha"])
+    _write_alpha_settings_definition(tmp_path)
+    monkeypatch.delenv("TEST_WEBAPP_PASSWORD", raising=False)
+
+    result = runner.invoke(app, ["exec", "--workspace", str(tmp_path), "--", "true"])
+
+    assert result.exit_code == 0
+    assert "settings are missing" not in result.output
+    assert "Model name on the server" not in result.output
+
+
+def test_exec_stops_before_boot_when_required_settings_are_missing(
+    tmp_path, fake_msb, monkeypatch
+):
+    _write_settings_config(tmp_path, ["alpha"])
+    _write_alpha_settings_definition(tmp_path)
+    monkeypatch.delenv("TEST_WEBAPP_PASSWORD", raising=False)
+    prepared = _track_prepare_image(monkeypatch, cli_module)
+
+    result = runner.invoke(app, ["exec", "--workspace", str(tmp_path), "--", "true"])
+
+    assert result.exit_code == 1
+    assert "the sandbox cannot start" in result.output
+    assert prepared == []
+    assert fake_msb["gateway"].boot_calls == []
+    assert fake_msb["gateway"].start_calls == []
+
+
+def test_start_stops_before_start_when_required_settings_are_missing(
+    tmp_path, fake_msb, monkeypatch
+):
+    existing_workspace_project(fake_msb, tmp_path, status="Stopped")
+    entry = fake_msb["list_output"]
+    fake_msb["list_outputs"] = [entry, "[]"]
+    _write_settings_config(tmp_path, ["alpha"])
+    _write_alpha_settings_definition(tmp_path)
+    monkeypatch.delenv("TEST_WEBAPP_PASSWORD", raising=False)
+
+    result = runner.invoke(app, ["start", "--workspace", str(tmp_path)])
+
+    assert result.exit_code == 1
+    assert "the sandbox cannot start" in result.output
+    assert fake_msb["gateway"].boot_calls == []
+    assert fake_msb["gateway"].start_calls == []
+    assert not [c for c in fake_msb["calls"] if c[0] == "start"]
+
+
+def test_commands_work_without_missing_setting_values(tmp_path, fake_msb, monkeypatch):
+    _write_settings_config(tmp_path, ["alpha"])
+    _write_alpha_settings_definition(tmp_path)
+    monkeypatch.delenv("TEST_WEBAPP_PASSWORD", raising=False)
+    existing_workspace_project(fake_msb, tmp_path, status="Running")
+
+    assert runner.invoke(app, ["ps", "--workspace", str(tmp_path)]).exit_code == 0
+    assert runner.invoke(app, ["stop", "--workspace", str(tmp_path)]).exit_code == 0
+    assert runner.invoke(app, ["rm", "-f", "--workspace", str(tmp_path)]).exit_code == 0
+    assert runner.invoke(app, ["build", "--workspace", str(tmp_path)]).exit_code == 0
+    assert (
+        runner.invoke(app, ["harness", "list", "--workspace", str(tmp_path)]).exit_code
+        == 0
+    )
+
+
 def _enable_docker(tmp_path: Path, size: str = "10G") -> None:
     """Write a config that opts into docker via a dedicated disk.
 

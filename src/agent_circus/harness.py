@@ -893,6 +893,58 @@ class SelectedHarnesses:
         ]
 
 
+def resolve_harness_settings(
+    config: HarnessesConfig,
+    harnesses: SelectedHarnesses,
+    environ: Mapping[str, str] | None = None,
+) -> tuple[dict[str, dict[str, str]], dict[str, list[SettingDefinition]]]:
+    """Resolve the values of the selected harness settings.
+
+    Values come from the merged configuration, then the definition
+    default. A setting with ``host_env`` takes its value from that host
+    environment variable only. An empty string counts as not set in all
+    places. Values are returned in plain dictionaries and are never
+    stored in the configuration, so a log or a ``repr`` cannot show a
+    secret.
+
+    :param config: Parsed ``[harnesses]`` configuration.
+    :param harnesses: The selected harnesses.
+    :param environ: Host environment mapping for secret values, defaults
+        to :data:`os.environ`.
+    :returns: Resolved values and missing required settings, both by
+        harness name. A harness with no values or no missing settings is
+        omitted from the matching mapping.
+    """
+    env = os.environ if environ is None else environ
+    values: dict[str, dict[str, str]] = {}
+    missing: dict[str, list[SettingDefinition]] = {}
+    for selected in harnesses.harnesses:
+        configured = config.settings.get(selected.name, {})
+        resolved: dict[str, str] = {}
+        missing_required: list[SettingDefinition] = []
+        for setting in selected.definition.settings:
+            value: str | None = None
+            if setting.host_env is not None:
+                host_value = env.get(setting.host_env)
+                if host_value:
+                    value = host_value
+            else:
+                configured_value = configured.get(setting.name)
+                if configured_value:
+                    value = configured_value
+                elif setting.default:
+                    value = setting.default
+            if value is not None:
+                resolved[setting.name] = value
+            elif setting.required:
+                missing_required.append(setting)
+        if resolved:
+            values[selected.name] = resolved
+        if missing_required:
+            missing[selected.name] = missing_required
+    return values, missing
+
+
 def _check_port_clashes(daemons: list[tuple[str, DaemonConfig]]) -> None:
     """Reject a port that two daemons use when a harness daemon is involved.
 
@@ -1060,19 +1112,20 @@ def select_harnesses(
 ) -> SelectedHarnesses:
     """Load and check the harnesses of a ``[harnesses]`` config.
 
-    Every enabled harness is loaded, every pin is checked against its
-    definition (also for harnesses that are not enabled), and the
-    effective versions are built. Command links, env keys, guest paths,
-    daemon names, and data store names must be unique over all selected
-    harnesses.
+    Every enabled harness is loaded, every pin and setting is checked
+    against its definition (also for harnesses that are not enabled),
+    and the effective versions are built. Setting values for a secret
+    are rejected without printing the value. Command links, env keys,
+    guest paths, daemon names, and data store names must be unique over
+    all selected harnesses.
 
     :param config: Parsed ``[harnesses]`` table.
     :param workspace: Workspace directory of the project.
     :param environ: Host environment mapping for the user config lookup.
     :returns: The selection, sorted by harness name.
     :raises HarnessError: When an enabled harness has no valid
-        definition, a pin names an unknown harness or version key, or
-        two harnesses clash.
+        definition, a pin or setting names an unknown harness or key, a
+        secret has a value in the configuration, or two harnesses clash.
     """
     definitions: dict[str, HarnessDefinition] = {}
     for name in config.enabled:
@@ -1100,6 +1153,35 @@ def select_harnesses(
                 f"harnesses.{name}.versions.{unknown[0]} is not a version key "
                 f"of {name}; known keys: {known}"
             )
+    for name, settings in config.settings.items():
+        try:
+            definition = find_harness(name, workspace, environ)
+        except HarnessError as error:
+            found = any(
+                os.path.lexists(folder / name)
+                for _source, folder in harness_locations(workspace, environ)
+            )
+            if not found:
+                raise HarnessError(
+                    f"harnesses.{name}.settings: no harness definition named {name!r}"
+                ) from None
+            raise HarnessError(f"harnesses.{name}.settings: {error}") from error
+        definitions_by_name = {setting.name: setting for setting in definition.settings}
+        unknown = sorted(key for key in settings if key not in definitions_by_name)
+        if unknown:
+            known = ", ".join(sorted(definitions_by_name)) or "none"
+            raise HarnessError(
+                f"harnesses.{name}.settings.{unknown[0]} is not a setting of "
+                f"{name}; known settings: {known}"
+            )
+        for key in settings:
+            host_env = definitions_by_name[key].host_env
+            if host_env is not None:
+                raise HarnessError(
+                    f"harnesses.{name}.settings.{key} is a secret. Remove it from "
+                    f"the configuration file and set the host variable {host_env} "
+                    "instead."
+                )
     selected = tuple(
         sorted(
             (
