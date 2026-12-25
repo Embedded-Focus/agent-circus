@@ -4,19 +4,29 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import json
 import logging
 import subprocess
 from pathlib import Path
 from types import SimpleNamespace
 from typing import ClassVar, cast
 
+import pytest
 from conftest import CallsGateway
 from harness_helpers import MINIMAL_HARNESS_TOML, write_definition
 from typer.testing import CliRunner
 
 import agent_circus.cli as cli_module
-from agent_circus.config import CONFIG_DIR_NAME, parse_config
-from agent_circus.harness import resolve_harness_settings, select_harnesses
+from agent_circus.config import (
+    CONFIG_DIR_NAME,
+    parse_config,
+    sandbox_name_for_workspace,
+)
+from agent_circus.harness import (
+    resolve_harness_settings,
+    select_harnesses,
+    with_harnesses,
+)
 from agent_circus.hooks import HARNESS_HOOK_PREFIX, build_run_script, is_hook_name
 from agent_circus.msb import MsbInvoker
 
@@ -237,8 +247,9 @@ def _run_ensure_hooks_with_settings(
     check_stdout: str = "startup due\n",
     hook_rcs: dict[str, int] | None = None,
 ):
-    config = parse_config(config_data)
-    selection = select_harnesses(config.harnesses, tmp_path)
+    parsed = parse_config(config_data)
+    selection = select_harnesses(parsed.harnesses, tmp_path)
+    config = with_harnesses(parsed, selection)
     values, missing = resolve_harness_settings(
         config.harnesses, selection, environ or {}
     )
@@ -247,12 +258,13 @@ def _run_ensure_hooks_with_settings(
         FakeInvoker.behavior["hook_rcs"] = hook_rcs
     invoker = cast(MsbInvoker, FakeInvoker(Path("/fake")))
     gateway = CallsGateway(invoker.run, FakeInvoker.behavior)
+    sandbox = sandbox_name_for_workspace(tmp_path)
     ok = asyncio.run(
         cli_module._ensure_hooks(
-            cli_module._guest_exec("sbx", invoker, gateway),
-            cli_module._guest_exec_pass_through("sbx", invoker, gateway),
+            cli_module._guest_exec(sandbox, invoker, gateway),
+            cli_module._guest_exec_pass_through(sandbox, invoker, gateway),
             config,
-            "sbx",
+            sandbox,
             tmp_path,
             selection,
             run_provision=True,
@@ -473,6 +485,140 @@ host_env = "ALPHA_SECRET"
     assert all(secret not in arg for call in FailingHookInvoker.calls for arg in call)
     hook_envs = [env for env in gateway.exec_envs if env and "CIRCUS_HOOK_B64" in env]
     assert any(env.get("HARNESS_SETTING_TOKEN") == secret for env in hook_envs)
+
+
+def _write_daemon_hook_harness(tmp_path: Path, daemons_toml: str) -> None:
+    _write_setting_harness(tmp_path, "alpha", daemons_toml)
+
+
+@pytest.mark.parametrize("proxy_port", [None, "8123"])
+def test_harness_daemon_url_matches_urls_output(
+    tmp_path, fake_msb, monkeypatch, proxy_port
+):
+    if proxy_port is None:
+        monkeypatch.delenv("AGENT_CIRCUS_PROXY_PORT", raising=False)
+    else:
+        monkeypatch.setenv("AGENT_CIRCUS_PROXY_PORT", proxy_port)
+    _write_daemon_hook_harness(
+        tmp_path,
+        """[[daemons]]
+name = "web-api"
+command = ["run"]
+port = 4096
+""",
+    )
+    config_data = {"harnesses": {"enabled": ["alpha"]}}
+    config_dir = tmp_path / CONFIG_DIR_NAME
+    config_dir.mkdir(exist_ok=True)
+    (config_dir / "config.toml").write_text('[harnesses]\nenabled = ["alpha"]\n')
+
+    ok, hook_calls, _behavior = _run_ensure_hooks_with_settings(tmp_path, config_data)
+
+    assert ok
+    ((command, env),) = hook_calls
+    url = env["HARNESS_DAEMON_URL_WEB_API"]
+    assert all(url not in arg for arg in command)
+    result = runner.invoke(
+        cli_module.app,
+        ["urls", "--workspace", str(tmp_path), "--format", "json"],
+    )
+    assert result.exit_code == 0
+    rows = json.loads(result.output.splitlines()[-1])
+    urls = {row["name"]: row["url"] for row in rows}
+    assert urls["web-api"] == url
+    port = int(proxy_port) if proxy_port is not None else 7700
+    name = sandbox_name_for_workspace(tmp_path)
+    assert url == f"http://web-api.{name}.localhost:{port}/"
+
+
+def test_harness_daemon_url_omits_unexposed_daemons(tmp_path):
+    _write_daemon_hook_harness(
+        tmp_path,
+        """[[daemons]]
+name = "noport"
+command = ["run"]
+
+[[daemons]]
+name = "hidden"
+command = ["run"]
+port = 4097
+expose = false
+
+[[daemons]]
+name = "shown"
+command = ["run"]
+port = 4098
+""",
+    )
+    ok, hook_calls, _behavior = _run_ensure_hooks_with_settings(
+        tmp_path, {"harnesses": {"enabled": ["alpha"]}}
+    )
+    assert ok
+    ((_command, env),) = hook_calls
+    assert "HARNESS_DAEMON_URL_SHOWN" in env
+    assert "HARNESS_DAEMON_URL_NOPORT" not in env
+    assert "HARNESS_DAEMON_URL_HIDDEN" not in env
+
+
+def test_project_daemon_entry_can_hide_harness_daemon_url(tmp_path):
+    _write_daemon_hook_harness(
+        tmp_path,
+        """[[daemons]]
+name = "web"
+command = ["run"]
+port = 4096
+""",
+    )
+    config_data = {
+        "harnesses": {"enabled": ["alpha"]},
+        "daemons": [
+            {
+                "name": "web",
+                "command": ["run"],
+                "port": 4096,
+                "expose": False,
+            }
+        ],
+    }
+    ok, hook_calls, _behavior = _run_ensure_hooks_with_settings(tmp_path, config_data)
+    assert ok
+    ((_command, env),) = hook_calls
+    assert "HARNESS_DAEMON_URL_WEB" not in env
+
+
+def test_project_daemon_entry_can_expose_portless_harness_daemon(tmp_path):
+    _write_daemon_hook_harness(
+        tmp_path,
+        """[[daemons]]
+name = "web"
+command = ["run"]
+""",
+    )
+    config_data = {
+        "harnesses": {"enabled": ["alpha"]},
+        "daemons": [
+            {"name": "web", "command": ["run"], "port": 4096},
+        ],
+    }
+    ok, hook_calls, _behavior = _run_ensure_hooks_with_settings(tmp_path, config_data)
+    assert ok
+    ((_command, env),) = hook_calls
+    name = sandbox_name_for_workspace(tmp_path)
+    assert env["HARNESS_DAEMON_URL_WEB"] == f"http://web.{name}.localhost:7700/"
+
+
+def test_project_only_daemon_gives_no_harness_daemon_url(tmp_path):
+    _write_daemon_hook_harness(tmp_path, "")
+    config_data = {
+        "harnesses": {"enabled": ["alpha"]},
+        "daemons": [
+            {"name": "only-project", "command": ["run"], "port": 5000},
+        ],
+    }
+    ok, hook_calls, _behavior = _run_ensure_hooks_with_settings(tmp_path, config_data)
+    assert ok
+    ((_command, env),) = hook_calls
+    assert not any(key.startswith("HARNESS_DAEMON_URL_") for key in env)
 
 
 def test_harness_hook_prefix_is_stable_constant():

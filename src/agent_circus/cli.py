@@ -4940,6 +4940,14 @@ async def _ensure_hooks(
             f"HARNESS_SETTING_{key.upper()}": value
             for key, value in values_by_harness.get(selected.name, {}).items()
         }
+        exposed = exposed_routes(config.daemons)
+        for daemon in selected.definition.daemons:
+            if daemon.name not in exposed:
+                continue
+            variable = f"HARNESS_DAEMON_URL_{daemon.name.upper().replace('-', '_')}"
+            literal_env[variable] = proxy_url(
+                daemon.name, name, resolve_proxy_port(None)
+            )
         if not await _run_hook(
             guest_exec,
             guest_exec_pass_through,
