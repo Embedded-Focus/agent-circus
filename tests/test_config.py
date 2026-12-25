@@ -708,7 +708,6 @@ def test_parse_config_1x_key_still_warns_only(caplog):
     "key",
     [
         "mcp_servers",
-        "data_stores",
         "ca_certs",
         "runtime",
         "llama_cpp",

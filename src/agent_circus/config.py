@@ -65,6 +65,7 @@ SUPPORTED_TOP_LEVEL_KEYS: frozenset[str] = frozenset(
         "tracing",
         "skills",
         "daemons",
+        "data_stores",
         "hooks",
         "uv",
         "harnesses",
@@ -80,7 +81,6 @@ MSB_TABLE_KEYS: frozenset[str] = frozenset({"binary", "sandbox", "network", "mou
 LEGACY_TOP_LEVEL_KEYS: frozenset[str] = frozenset(
     {
         "mcp_servers",
-        "data_stores",
         "ca_certs",
         "runtime",
         "llama_cpp",
@@ -161,6 +161,9 @@ DEFAULT_WORKTREE_MIRROR = True
 #: Suffix of the persistent docker volume name (see
 #: :func:`docker_volume_name_for_sandbox`).
 DOCKER_VOLUME_SUFFIX = "-docker"
+
+#: Infix of a data store volume name (see :func:`data_volume_name`).
+DATA_VOLUME_INFIX = ".data."
 
 #: vsock port the host SSH agent is exposed on (guest connects to CID 2).
 SSH_AGENT_VSOCK_PORT = 22022
@@ -403,6 +406,46 @@ class PortForward:
 #: paths, so it must stay filesystem- and shell-safe.
 DAEMON_NAME_PATTERN = re.compile(r"^[a-z0-9][a-z0-9-]{0,39}$")
 
+#: Reserved mount paths that are accepted only as exact paths. Their
+#: subfolders can be data stores.
+_DATA_STORE_RESERVED_EXACT: frozenset[str] = frozenset(
+    {
+        "/bin",
+        "/boot",
+        "/etc",
+        "/home",
+        "/lib",
+        "/lib64",
+        "/opt",
+        "/root",
+        "/sbin",
+        "/srv",
+        "/tmp",
+        "/var",
+        "/var/lib",
+        "/var/log",
+    }
+)
+
+#: Reserved mount paths that are rejected together with every path below
+#: them.
+_DATA_STORE_RESERVED_TREES: tuple[str, ...] = (
+    "/dev",
+    "/proc",
+    "/run",
+    "/sys",
+    "/usr",
+    "/opt/harnesses",
+    "/workspace",
+    "/workspaces",
+    "/var/lib/docker",
+    "/var/lib/agent-circus",
+)
+
+#: Characters that a data store mount path can contain. msb builds the
+#: disk id from the path and accepts only this portable subset.
+_DATA_STORE_MOUNT_PATH_PATTERN = re.compile(r"^[A-Za-z0-9/_-]+$")
+
 #: Valid environment variable names (POSIX shell identifiers).
 _ENV_NAME_PATTERN = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 
@@ -434,6 +477,20 @@ DEFAULT_INSTALLER_CPUS = 2
 #: then wants a pre-materialized rootfs artifact that only ``msb pull``
 #: produces), and the installer does not run docker.
 DEFAULT_INSTALLER_ROOT_DISK = "16G"
+
+
+@dataclass(frozen=True)
+class DataStoreConfig:
+    """A named disk volume mounted in the sandbox (``[[data_stores]]``).
+
+    :ivar name: Unique store name (see :data:`DAEMON_NAME_PATTERN`).
+    :ivar mount_path: Absolute normalized guest path of the store.
+    :ivar size: Size string such as ``"10G"``; must be at least 1G.
+    """
+
+    name: str
+    mount_path: str
+    size: str
 
 
 @dataclass(frozen=True)
@@ -652,6 +709,8 @@ class AgentCircusConfig:
         (``[[port_forwards]]``, agent-circus compatible).
     :ivar daemons: Long-running processes supervised in the sandbox
         (``[[daemons]]``).
+    :ivar data_stores: Named disk volumes mounted in the sandbox
+        (``[[data_stores]]``).
     :ivar hooks: Project hooks (``[hooks]``).
     :ivar env: Non-secret variables from ``[env]``; set at
         sandbox creation and passed with every exec, hook and daemon.
@@ -691,6 +750,7 @@ class AgentCircusConfig:
     additional_dirs: tuple[AdditionalDir, ...] = ()
     port_forwards: tuple[PortForward, ...] = ()
     daemons: tuple[DaemonConfig, ...] = ()
+    data_stores: tuple[DataStoreConfig, ...] = ()
     hooks: HooksConfig = field(default_factory=HooksConfig)
     env: dict[str, str] = field(default_factory=dict)
     env_passthrough: tuple[str, ...] = ()
@@ -1415,6 +1475,114 @@ def docker_volume_name_for_sandbox(sandbox_name: str) -> str:
     :returns: ``<sandbox name>-docker``.
     """
     return f"{sandbox_name}{DOCKER_VOLUME_SUFFIX}"
+
+
+def data_volume_name(sandbox_name: str, store: str) -> str:
+    """Derive the named volume of a data store.
+
+    :param sandbox_name: Internal sandbox name (``agents-<project>``).
+    :param store: Store name from the configuration.
+    :returns: ``<sandbox name>.data.<store>``.
+    """
+    return f"{sandbox_name}{DATA_VOLUME_INFIX}{store}"
+
+
+def guest_paths_overlap(first: str, second: str) -> bool:
+    """Tell whether two guest paths are equal or nested.
+
+    :param first: Normalized absolute guest path.
+    :param second: Normalized absolute guest path.
+    :returns: ``True`` when the paths are equal or one lies below the
+        other. Sibling paths such as ``/data`` and ``/data2`` do not
+        overlap.
+    """
+    first_path = PurePosixPath(first)
+    second_path = PurePosixPath(second)
+    return first_path.is_relative_to(second_path) or second_path.is_relative_to(
+        first_path
+    )
+
+
+def _parse_data_stores(raw: Any) -> tuple[DataStoreConfig, ...]:
+    """Parse the ``[[data_stores]]`` array.
+
+    Each entry needs a unique name matching :data:`DAEMON_NAME_PATTERN`,
+    an absolute normalized mount path, and a size of at least 1G. Mount
+    paths must not overlap each other or reserved guest paths.
+
+    :param raw: Raw array value or ``None``.
+    :returns: Tuple of parsed data stores in configuration order.
+    :raises ConfigurationError: If an entry is malformed, reserved, or
+        overlaps another store.
+    """
+    from .sandbox import parse_size_mib
+
+    if raw is None:
+        return ()
+    if not isinstance(raw, list):
+        raise ConfigurationError("data_stores must be a list of tables")
+    stores: list[DataStoreConfig] = []
+    names: set[str] = set()
+    for index, entry in enumerate(raw):
+        label = f"data_stores[{index}]"
+        if not isinstance(entry, dict):
+            raise ConfigurationError(f"{label} must be a table")
+        for key in ("services", "seed_from", "seed_mode"):
+            if key in entry:
+                raise ConfigurationError(
+                    f"{label}.{key} is from agent-circus 1.x and does not exist "
+                    "any more; see MIGRATING.md"
+                )
+        known_keys = ("name", "mount_path", "size")
+        unknown = sorted(key for key in entry if key not in known_keys)
+        if unknown:
+            raise ConfigurationError(
+                f"{label} has unknown key(s): {', '.join(unknown)}"
+            )
+        name = entry.get("name")
+        if not isinstance(name, str) or not DAEMON_NAME_PATTERN.fullmatch(name):
+            raise ConfigurationError(
+                f"{label}.name must match [a-z0-9][a-z0-9-]* (at most 40 characters)"
+            )
+        if name in names:
+            raise ConfigurationError(f"{label}.name {name!r} is used more than once")
+        names.add(name)
+        size = entry.get("size")
+        if size is None:
+            raise ConfigurationError(f'{label}.size is required, for example "10G"')
+        size_mib = parse_size_mib(size) if isinstance(size, str) else None
+        if size_mib is None or size_mib < 1024:
+            raise ConfigurationError(
+                f'{label}.size must be at least 1G, for example "10G"'
+            )
+        mount_path = entry.get("mount_path")
+        if (
+            not isinstance(mount_path, str)
+            or not mount_path.startswith("/")
+            or mount_path.endswith("/")
+            or any(part in ("", ".", "..") for part in mount_path.split("/")[1:])
+        ):
+            raise ConfigurationError(
+                f"{label}.mount_path must be a normalized absolute path"
+            )
+        if not _DATA_STORE_MOUNT_PATH_PATTERN.fullmatch(mount_path):
+            raise ConfigurationError(
+                f"{label}.mount_path {mount_path!r} can contain only letters, "
+                'digits, "/", "_", and "-", because msb refuses other characters'
+            )
+        if mount_path in _DATA_STORE_RESERVED_EXACT or any(
+            mount_path == root or mount_path.startswith(root + "/")
+            for root in _DATA_STORE_RESERVED_TREES
+        ):
+            raise ConfigurationError(f"{label}.mount_path {mount_path!r} is reserved")
+        for earlier in stores:
+            if guest_paths_overlap(mount_path, earlier.mount_path):
+                raise ConfigurationError(
+                    f"{label}.mount_path {mount_path!r} overlaps the store "
+                    f"{earlier.mount_path!r}"
+                )
+        stores.append(DataStoreConfig(name=name, mount_path=mount_path, size=size))
+    return tuple(stores)
 
 
 def _parse_project(raw: Any) -> ProjectConfig:
@@ -2560,6 +2728,7 @@ def parse_config(config: dict[str, Any]) -> AgentCircusConfig:
         additional_dirs=_parse_additional_dirs(config.get("additional_dirs")),
         port_forwards=_parse_port_forwards(config.get("port_forwards")),
         daemons=_parse_daemons(config.get("daemons")),
+        data_stores=_parse_data_stores(config.get("data_stores")),
         hooks=_parse_hooks(config.get("hooks")),
         env=_parse_env(config.get("env")),
         env_passthrough=_parse_env_passthrough(config.get("env_passthrough")),
