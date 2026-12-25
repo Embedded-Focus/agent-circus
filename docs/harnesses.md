@@ -157,7 +157,10 @@ The clash rules:
 
 ### Data Stores in a Harness
 
-A harness definition can declare data stores in `[[data_stores]]`. The entries use the same three required keys and rules as the project entries (see [Data Stores](configuration.md#data-stores)). This example definition declares one store:
+A harness definition can declare data stores in `[[data_stores]]`. The
+entries use the same three required keys and rules as the project
+entries (see [Data Stores](configuration.md#data-stores)). This example
+definition declares one store:
 
 ``` toml
 # .agent-circus/harnesses/myagent/harness.toml
@@ -176,9 +179,13 @@ size = "10G"
 
 The clash rules:
 
-- Two enabled harnesses must not declare a data store with the same name.
-- Store mount paths must not overlap. A mount path is equal, above, or below another path.
-- A project data store with the same name replaces the complete harness store. Add an entry with all three keys to change the size or mount path:
+- Two enabled harnesses must not declare a data store with the same
+  name.
+- Store mount paths must not overlap. A mount path is equal, above, or
+  below another path.
+- A project data store with the same name replaces the complete harness
+  store. Add an entry with all three keys to change the size or mount
+  path:
 
 ``` toml
 [[data_stores]]
