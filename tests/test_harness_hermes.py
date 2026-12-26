@@ -113,6 +113,11 @@ class HermesHook:
                 "fi\n"
             ),
         )
+        self.site_packages = (
+            self.prefix / ".venv" / "lib" / "python3.14" / "site-packages"
+        )
+        self.site_packages.mkdir(parents=True)
+        (self.site_packages / "package-a").write_text("", encoding="utf-8")
         self.bin_dir.mkdir()
         (self.bin_dir / "hermes").symlink_to(hermes)
 
@@ -192,6 +197,18 @@ class HermesHook:
             for call in self.hermes_calls()
             if call.args[:2] == ("webapp", "password")
         ]
+
+
+def _write_installs_copy(hook: HermesHook) -> Path:
+    """Write a file in the installed environment copy below the home.
+
+    :param hook: Temporary Hermes prefix and home.
+    :returns: Path of the marker file inside ``installs/``.
+    """
+    marker = hook.home / "installs" / "copy" / "marker"
+    marker.parent.mkdir(parents=True)
+    marker.write_text("old copy\n", encoding="utf-8")
+    return marker
 
 
 @pytest.fixture
@@ -360,3 +377,54 @@ def test_hermes_scripts_have_install_script_mode() -> None:
     expected = (BUILTIN_HARNESS_DIR / "pi" / "install.sh").stat().st_mode
     assert (HERMES_DIR / "install.sh").stat().st_mode == expected
     assert STARTUP_SCRIPT.stat().st_mode == expected
+
+
+def test_startup_first_run_removes_old_installs_copy(hook: HermesHook) -> None:
+    marker = _write_installs_copy(hook)
+
+    result = hook.run(_settings())
+
+    assert result.returncode == 0, result.stderr
+    assert not marker.exists()
+    assert not (hook.home / "installs").exists()
+
+
+def test_startup_same_packages_keeps_installs_copy(hook: HermesHook) -> None:
+    first = hook.run(_settings())
+    assert first.returncode == 0, first.stderr
+    marker = _write_installs_copy(hook)
+
+    hook.clear_log()
+    second = hook.run(_settings())
+
+    assert second.returncode == 0, second.stderr
+    assert marker.exists()
+
+
+def test_startup_new_package_removes_installs_copy(hook: HermesHook) -> None:
+    first = hook.run(_settings())
+    assert first.returncode == 0, first.stderr
+    marker = _write_installs_copy(hook)
+    (hook.site_packages / "package-b").write_text("", encoding="utf-8")
+
+    hook.clear_log()
+    second = hook.run(_settings())
+
+    assert second.returncode == 0, second.stderr
+    assert not marker.exists()
+
+
+def test_startup_installs_cleanup_keeps_other_home_files(hook: HermesHook) -> None:
+    hook.home.mkdir(parents=True)
+    config = hook.home / "config.yaml"
+    env_file = hook.home / ".env"
+    config.write_text("model: old\n", encoding="utf-8")
+    env_file.write_text("KEY=value\n", encoding="utf-8")
+    marker = _write_installs_copy(hook)
+
+    result = hook.run(_settings())
+
+    assert result.returncode == 0, result.stderr
+    assert not marker.exists()
+    assert config.read_text(encoding="utf-8") == "model: old\n"
+    assert env_file.read_text(encoding="utf-8") == "KEY=value\n"

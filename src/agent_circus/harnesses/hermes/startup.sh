@@ -12,6 +12,17 @@ state="$HERMES_HOME/.agent-circus-model"
 key_env=HERMES_CUSTOM_AGENT_CIRCUS_API_KEY
 mkdir -p "$HERMES_HOME"
 
+# Hermes installs a missing optional package into a copy of its environment
+# below installs/. It prefers that copy to the layer, also after an update, so
+# old packages would run with new code. Remove the copy when the packages of the
+# layer changed. Hermes installs the optional packages again when it needs them.
+packages="$(ls "$prefix"/.venv/lib/python3*/site-packages | sha256sum)"
+packages_state="$HERMES_HOME/.agent-circus-packages"
+if [ "$(cat "$packages_state" 2>/dev/null)" != "$packages" ]; then
+    rm -rf "$HERMES_HOME/installs"
+    printf '%s\n' "$packages" >"$packages_state"
+fi
+
 # "hermes config set" takes a value only as an argument, which every process
 # in the sandbox can read. Hermes itself stores secrets with this function.
 if [ -n "${HARNESS_SETTING_MODEL_API_KEY:-}" ]; then

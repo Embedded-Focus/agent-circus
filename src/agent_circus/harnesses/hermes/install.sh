@@ -58,8 +58,11 @@ from scripts.bundles.payload import seal_pm_runtime
 root, python = Path.cwd(), Path(sys.executable).resolve()
 stage_manager_runtime(python=python, destination=root / "pm-runtime", project=root / "pm")
 seal_pm_runtime(root, python)'
+# "messaging" has the packages for Telegram, Discord, and Slack. If a package is
+# missing at run time, Hermes copies the complete environment into its home.
 "$py" -m pm.build_env --source "$PWD" --python "$py" --cache "$work/uv" --out "$PWD/.venv" \
-    --no-install-project --sealed --extra web --extra mcp --extra pty --extra uvloop --record-selection
+    --no-install-project --sealed --extra web --extra mcp --extra pty --extra uvloop --extra messaging \
+    --record-selection
 
 mkdir -p "$work/bin"; ln -s "$pnpm" "$work/bin/pnpm"; ln -s "$node" "$work/bin/node"
 # This step needs more than 2 GB of memory. A lower heap limit of Node.js does

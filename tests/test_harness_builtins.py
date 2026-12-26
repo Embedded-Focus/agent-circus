@@ -278,7 +278,6 @@ def test_hermes_definition_declares_daemon_store_env_and_command() -> None:
                 "gateway",
                 "run",
                 "--no-supervise",
-                "--sessions-only",
                 "--listen",
                 "127.0.0.1:9120",
             ),
@@ -294,6 +293,11 @@ def test_hermes_definition_declares_daemon_store_env_and_command() -> None:
     )
     assert definition.env == {"HERMES_HOME": "/var/lib/hermes"}
     assert definition.commands == {"hermes": "libexec/hermes"}
+
+
+def test_hermes_install_script_adds_messaging_packages() -> None:
+    script = (HERMES_DIR / "install.sh").read_text(encoding="utf-8")
+    assert "--extra messaging" in script
 
 
 def test_hermes_definition_declares_settings() -> None:

@@ -23,10 +23,10 @@ mount_path = "/var/lib/hermes"
 size = "10G"
 
 # --no-supervise: Hermes sees s6 as PID 1 and expects the services of its own
-# Docker image. --sessions-only: no messaging platforms and no cron jobs.
+# Docker image. A messaging platform starts only after the user adds its token.
 [[daemons]]
 name = "hermes"
-command = ["hermes", "gateway", "run", "--no-supervise", "--sessions-only", "--listen", "127.0.0.1:9120"]
+command = ["hermes", "gateway", "run", "--no-supervise", "--listen", "127.0.0.1:9120"]
 port = 9120
 
 [hooks.startup]
