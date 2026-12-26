@@ -45,6 +45,7 @@ from .composite_index import (
 from .config import (
     ADDITIONAL_DIRS_GUEST_BASE,
     DATA_VOLUME_INFIX,
+    DEFAULT_INIT,
     DEFAULT_PORT_HOST,
     DEFAULT_PROXY_PORT,
     DEFAULT_WORKDIR,
@@ -230,6 +231,7 @@ from .projects import (
     ProjectIdentity,
     ProjectTarget,
     classify_project_sandbox,
+    find_sandbox_entry,
     project_name_from_sandbox_name,
     project_root_mount_sources,
     require_valid_project_sandbox,
@@ -347,6 +349,10 @@ STOP_POLL_INTERVAL = 0.5
 #: Seconds the best-effort guest ``sync`` before a stop may take. Short,
 #: so a stuck guest delays the stop by at most this.
 STOP_SYNC_TIMEOUT_S = 5.0
+
+#: Seconds the clean stop before a removal gets in addition to
+#: ``stop_timeout``. It covers the stop of the daemons and the sync.
+REMOVE_STOP_MARGIN_S = 30.0
 
 #: Seconds agent-circus waits for an autostarted daemon's port to open.
 DAEMON_READY_TIMEOUT = 30
@@ -1414,6 +1420,8 @@ def remove(
     failed = False
     for target in targets:
         sandbox_name = target.identity.sandbox_name
+        if force:
+            _stop_before_removal(invoker, _config, sandbox_name)
         try:
             run_async(create_gateway(_config.binary).remove(sandbox_name, force=force))
         except AgentCircusError as e:
@@ -5419,7 +5427,13 @@ def _exit_on_boot_error(error: MsbCommandError) -> NoReturn:
     raise typer.Exit(code=1) from error
 
 
-def _stop_sandbox(invoker: MsbInvoker, config: AgentCircusConfig, name: str) -> None:
+def _stop_sandbox(
+    invoker: MsbInvoker,
+    config: AgentCircusConfig,
+    name: str,
+    *,
+    time_limit: float | None = None,
+) -> None:
     """Stop the sandbox, working around msb's stop with an s6 init.
 
     With s6-overlay as PID 1, ``msb stop`` never completes (the guest
@@ -5434,7 +5448,10 @@ def _stop_sandbox(invoker: MsbInvoker, config: AgentCircusConfig, name: str) -> 
     :param invoker: Invoker bound to the resolved msb binary.
     :param config: Resolved agent-circus configuration.
     :param name: Sandbox name.
+    :param time_limit: Optional limit in seconds for the complete stop
+        flow. Without it, the stop waits for ``_run_stop_steps``.
     :raises MsbCommandError: If the plain or forced stop fails.
+    :raises TimeoutError: If *time_limit* expires before the flow ends.
     """
     gateway = create_gateway(config.binary)
     guest_exec = _guest_exec(name, invoker, gateway)
@@ -5453,7 +5470,56 @@ def _stop_sandbox(invoker: MsbInvoker, config: AgentCircusConfig, name: str) -> 
     async def force_stop() -> None:
         await gateway.stop(name, force=True)
 
-    run_async(_run_stop_steps(config, name, listed, plain_stop, force_stop, guest_exec))
+    stop_steps = _run_stop_steps(
+        config, name, listed, plain_stop, force_stop, guest_exec
+    )
+    if time_limit is None:
+        run_async(stop_steps)
+    else:
+        run_async(asyncio.wait_for(stop_steps, timeout=time_limit))
+
+
+def _stop_before_removal(
+    invoker: MsbInvoker, config: AgentCircusConfig, name: str
+) -> None:
+    """Stop a running sandbox cleanly before its removal.
+
+    A missing or non-running sandbox needs no stop. A failed or timed-out
+    stop logs a warning and returns, so the forced removal still runs.
+    The helper always probes PID 1 with the default init mode, because
+    ``rm -f <project>`` can remove a project of another workspace and
+    the loaded configuration may not match that project. Shortcoming:
+    ``stop_timeout`` still comes from the loaded configuration, not from
+    the project that is removed by name.
+
+    :param invoker: Invoker bound to the resolved msb binary.
+    :param config: Resolved agent-circus configuration.
+    :param name: Sandbox name.
+    """
+    try:
+        gateway = create_gateway(config.binary)
+        entry = find_sandbox_entry(gateway, name)
+        if entry is None or (entry.status or "").lower() != "running":
+            return
+        # The loaded configuration belongs to the current workspace, not
+        # to a project that rm -f removes by name. Probe PID 1 anyway, so
+        # a sandbox without s6 still gets the plain stop.
+        stop_config = replace(
+            config, sandbox=replace(config.sandbox, init=DEFAULT_INIT)
+        )
+        _stop_sandbox(
+            invoker,
+            stop_config,
+            name,
+            time_limit=config.sandbox.stop_timeout + REMOVE_STOP_MARGIN_S,
+        )
+    except (AgentCircusError, TimeoutError) as e:
+        logger.warning(
+            "Sandbox %s is removed without a clean stop. The last writes "
+            "can be lost: %s",
+            name,
+            e,
+        )
 
 
 async def _run_stop_steps(
@@ -6031,6 +6097,7 @@ def destroy(
         if not typer.confirm("Are you sure you want to continue?"):
             typer.echo("Aborted.")
             raise typer.Exit(code=0)
+    _stop_before_removal(invoker, config, name)
     try:
         run_async(create_gateway(config.binary).remove(name, force=True))
     except AgentCircusError as e:

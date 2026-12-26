@@ -248,7 +248,10 @@ running projects.
 `agent-circus stop` shuts the sandbox down cleanly: it asks the s6 init
 inside the sandbox to stop all services in order, and waits up to
 `stop_timeout` seconds (default 45) for msb to report the sandbox as
-stopped. Only then does it force the stop. **Do not use `msb stop` or
+stopped. Only then does it force the stop. `agent-circus rm -f` and
+`agent-circus destroy` stop a running sandbox in the same way before
+they remove it. If the clean stop fails or takes too long, they remove
+the sandbox by force. **Do not use `msb stop` or
 `msb restart` directly** for these sandboxes: msb 0.7.13 waits forever
 (status `draining`), because the init is PID 1 and msb does not reach
 it. If that happened to you, run

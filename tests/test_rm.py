@@ -1,6 +1,8 @@
 """Tests for the agent-circus remove (rm) command."""
 
+import asyncio
 import json
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from typing import ClassVar
@@ -54,6 +56,12 @@ class FakeInvoker:
                 else self.behavior.get("inspect_json", "")
             )
             return SimpleNamespace(returncode=0, stdout=stdout, stderr="")
+        if args[0] == "exec" and args[-2:] == ["cat", "/proc/1/comm"]:
+            return SimpleNamespace(
+                returncode=0,
+                stdout=self.behavior.get("pid1", "init.krun\n"),
+                stderr="",
+            )
         if self.behavior.get("fail_for") and any(
             fail in args for fail in self.behavior["fail_for"]
         ):
@@ -63,10 +71,19 @@ class FakeInvoker:
                 stderr=self.behavior.get("stderr", ""),
             )
         stdout = self.behavior.get("stdout", "[]")
-        if args[0] == "list" and "--running" in args:
-            # Like msb: --running lists only the running sandboxes.
-            entries = json.loads(stdout)
-            stdout = json.dumps([e for e in entries if e.get("status") == "Running"])
+        if args[0] == "list":
+            list_outputs = self.behavior.get("list_outputs")
+            if list_outputs:
+                if len(list_outputs) > 1:
+                    stdout = list_outputs.pop(0)
+                else:
+                    stdout = list_outputs[0]
+            if "--running" in args:
+                # Like msb: --running lists only the running sandboxes.
+                entries = json.loads(stdout)
+                stdout = json.dumps(
+                    [e for e in entries if e.get("status") == "Running"]
+                )
         return SimpleNamespace(returncode=0, stdout=stdout, stderr="")
 
 
@@ -105,6 +122,7 @@ def test_remove_defaults_to_workspace_project(tmp_path, fake_msb):
         ["inspect", name, "--format", "json"],
         ["volume", "list", "--format", "json"],
         ["inspect", name, "--format", "json"],
+        ["list", "--format", "json"],
         ["remove", "--force", name],
     ]
     project = name.removeprefix("agents-")
@@ -362,6 +380,160 @@ def test_remove_with_force_skips_the_running_check(tmp_path, fake_msb):
     assert result.exit_code == 0
     assert ["remove", "--force", name] in fake_msb["calls"]
     assert ["list", "--running", "--format", "json"] not in fake_msb["calls"]
+
+
+def test_remove_force_stops_running_s6_sandbox_before_removal(tmp_path, fake_msb):
+    name = sandbox_name_for_workspace(tmp_path)
+    running = running_list_output([name], [])
+    stopped = running_list_output([], [name])
+    fake_msb["stdout"] = running
+    fake_msb["inspect_json"] = inspect_output(tmp_path)
+    fake_msb["pid1"] = "s6-svscan\n"
+    fake_msb["list_outputs"] = [running, running, stopped]
+
+    result = runner.invoke(app, ["rm", "-f", "--workspace", str(tmp_path)])
+
+    assert result.exit_code == 0
+    calls = fake_msb["calls"]
+    stop_all = [
+        i
+        for i, c in enumerate(calls)
+        if c[0] == "exec" and "s6-svc -wD" in c[-1] and "kill -TERM 1" not in c[-1]
+    ]
+    sync = [i for i, c in enumerate(calls) if c[0] == "exec" and c[-1:] == ["sync"]]
+    kill = [i for i, c in enumerate(calls) if c[-3:] == ["sh", "-c", "kill -TERM 1"]]
+    remove = [i for i, c in enumerate(calls) if c == ["remove", "--force", name]]
+    assert stop_all and sync and kill and remove
+    assert stop_all[0] < sync[0] < kill[0] < remove[0]
+
+
+def test_remove_force_runs_no_guest_stop_for_stopped_sandbox(tmp_path, fake_msb):
+    name = existing_workspace_project(fake_msb, tmp_path)
+
+    result = runner.invoke(app, ["rm", "-f", "--workspace", str(tmp_path)])
+
+    assert result.exit_code == 0
+    calls = fake_msb["calls"]
+    assert ["remove", "--force", name] in calls
+    assert not [c for c in calls if c[0] in ("exec", "stop")]
+
+
+def test_remove_force_stops_only_running_of_two_projects(tmp_path, fake_msb):
+    running = "agents-running"
+    stopped = "agents-stopped"
+    combined = running_list_output([running], [stopped])
+    both_stopped = running_list_output([], [running, stopped])
+    fake_msb["stdout"] = combined
+    fake_msb["inspect_outputs"] = {
+        running: inspect_output(Path("/somewhere/running")),
+        stopped: inspect_output(Path("/elsewhere/stopped")),
+    }
+    fake_msb["pid1"] = "s6-svscan\n"
+    fake_msb["list_outputs"] = [combined, combined, combined, both_stopped]
+
+    result = runner.invoke(
+        app,
+        ["rm", "-f", "--workspace", str(tmp_path), "running", "stopped"],
+    )
+
+    assert result.exit_code == 0
+    calls = fake_msb["calls"]
+    assert ["remove", "--force", running] in calls
+    assert ["remove", "--force", stopped] in calls
+    stop_all = [
+        c
+        for c in calls
+        if c[0] == "exec" and "s6-svc -wD" in c[-1] and "kill -TERM 1" not in c[-1]
+    ]
+    sync = [c for c in calls if c[0] == "exec" and c[-1:] == ["sync"]]
+    kill = [c for c in calls if c[-3:] == ["sh", "-c", "kill -TERM 1"]]
+    assert len(stop_all) == 1
+    assert len(sync) == 1
+    assert len(kill) == 1
+    assert calls.index(stop_all[0]) < calls.index(["remove", "--force", running])
+    assert calls.index(stop_all[0]) < calls.index(["remove", "--force", stopped])
+
+
+def test_remove_force_plain_stops_running_sandbox_without_s6(tmp_path, fake_msb):
+    name = sandbox_name_for_workspace(tmp_path)
+    fake_msb["stdout"] = running_list_output([name], [])
+    fake_msb["inspect_json"] = inspect_output(tmp_path)
+
+    result = runner.invoke(app, ["rm", "-f", "--workspace", str(tmp_path)])
+
+    assert result.exit_code == 0
+    calls = fake_msb["calls"]
+    assert ["stop", name] in calls
+    assert ["remove", "--force", name] in calls
+    assert calls.index(["stop", name]) < calls.index(["remove", "--force", name])
+    assert not any(c[-3:] == ["sh", "-c", "kill -TERM 1"] for c in calls)
+
+
+def test_remove_force_runs_s6_steps_with_init_none_in_config(tmp_path, fake_msb):
+    config_dir = tmp_path / ".agent-circus"
+    config_dir.mkdir()
+    (config_dir / "config.toml").write_bytes(b'[msb.sandbox]\ninit = "none"\n')
+    name = sandbox_name_for_workspace(tmp_path)
+    running = running_list_output([name], [])
+    stopped = running_list_output([], [name])
+    fake_msb["stdout"] = running
+    fake_msb["inspect_json"] = inspect_output(tmp_path)
+    fake_msb["pid1"] = "s6-svscan\n"
+    fake_msb["list_outputs"] = [running, running, stopped]
+
+    result = runner.invoke(app, ["rm", "-f", "--workspace", str(tmp_path)])
+
+    assert result.exit_code == 0
+    calls = fake_msb["calls"]
+    assert any(
+        c[0] == "exec" and "s6-svc -wD" in c[-1] and "kill -TERM 1" not in c[-1]
+        for c in calls
+    )
+    assert any(c[0] == "exec" and c[-1:] == ["sync"] for c in calls)
+    assert any(c[-3:] == ["sh", "-c", "kill -TERM 1"] for c in calls)
+
+
+def test_remove_force_warns_when_plain_stop_fails(tmp_path, fake_msb):
+    name = sandbox_name_for_workspace(tmp_path)
+    fake_msb["stdout"] = running_list_output([name], [])
+    fake_msb["inspect_json"] = inspect_output(tmp_path)
+    fake_msb["fail_for"] = ["stop"]
+    fake_msb["stderr"] = "stop failed"
+
+    result = runner.invoke(app, ["rm", "-f", "--workspace", str(tmp_path)])
+
+    assert result.exit_code == 0
+    assert ["remove", "--force", name] in fake_msb["calls"]
+    assert f"Sandbox {name} is removed without a clean stop" in result.output
+    assert "the last writes can be lost" in result.output.lower()
+
+
+def test_remove_force_warns_when_stop_hangs(tmp_path, fake_msb, monkeypatch):
+    name = sandbox_name_for_workspace(tmp_path)
+    fake_msb["stdout"] = running_list_output([name], [])
+    fake_msb["inspect_json"] = inspect_output(tmp_path)
+    fake_msb["pid1"] = "s6-svscan\n"
+    monkeypatch.setattr(cli_module, "REMOVE_STOP_MARGIN_S", 0.05)
+    original_load_config = cli_module.load_config
+
+    def fast_stop_config(workspace):
+        config = original_load_config(workspace)
+        return replace(config, sandbox=replace(config.sandbox, stop_timeout=0.05))
+
+    monkeypatch.setattr(cli_module, "load_config", fast_stop_config)
+    gateway = fake_msb["gateway"]
+
+    async def hang(*args, **kwargs):
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(gateway, "exec", hang)
+
+    result = runner.invoke(app, ["rm", "-f", "--workspace", str(tmp_path)])
+
+    assert result.exit_code == 0
+    assert ["remove", "--force", name] in fake_msb["calls"]
+    assert f"Sandbox {name} is removed without a clean stop" in result.output
+    assert "the last writes can be lost" in result.output.lower()
 
 
 def inspect_with_named_volumes(tmp_path: Path, volumes: list[str]) -> str:

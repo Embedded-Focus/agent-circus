@@ -2163,6 +2163,63 @@ def test_destroy_forces_removal_with_confirmation(tmp_path, fake_msb):
     assert f"✓ Destroyed project {name.removeprefix('agents-')}" in result.output
 
 
+def test_destroy_stops_running_s6_sandbox_before_removal(tmp_path, fake_msb):
+    name = existing_workspace_project(fake_msb, tmp_path, status="Running")
+    running = json.dumps([{"name": name, "status": "Running"}])
+    stopped = json.dumps([{"name": name, "status": "Stopped"}])
+    fake_msb["pid1"] = "s6-svscan\n"
+    fake_msb["list_outputs"] = [running, running, stopped]
+
+    result = runner.invoke(app, ["destroy", "-f", "--workspace", str(tmp_path)])
+
+    assert result.exit_code == 0
+    calls = fake_msb["calls"]
+    stop_all = [
+        i
+        for i, c in enumerate(calls)
+        if c[0] == "exec" and "s6-svc -wD" in c[-1] and "kill -TERM 1" not in c[-1]
+    ]
+    sync = [i for i, c in enumerate(calls) if c[0] == "exec" and c[-1:] == ["sync"]]
+    kill = [i for i, c in enumerate(calls) if c[-3:] == ["sh", "-c", "kill -TERM 1"]]
+    remove = [i for i, c in enumerate(calls) if c == ["remove", "--force", name]]
+    assert stop_all and sync and kill and remove
+    assert stop_all[0] < sync[0] < kill[0] < remove[0]
+
+
+def test_destroy_aborted_prompt_runs_no_clean_stop(tmp_path, fake_msb):
+    existing_workspace_project(fake_msb, tmp_path, status="Running")
+    fake_msb["pid1"] = "s6-svscan\n"
+
+    result = runner.invoke(app, ["destroy", "--workspace", str(tmp_path)], input="n\n")
+
+    assert result.exit_code == 0
+    assert "Aborted." in result.output
+    calls = fake_msb["calls"]
+    assert not [c for c in calls if c[0] in ("exec", "stop", "remove")]
+
+
+def test_stop_does_not_use_a_time_limit(tmp_path, fake_msb, monkeypatch):
+    existing_workspace_project(fake_msb, tmp_path, status="Running")
+    name = sandbox_name_for_workspace(tmp_path)
+    fake_msb["pid1"] = "s6-svscan\n"
+    fake_msb["list_outputs"] = [
+        json.dumps([{"name": name, "status": "Running"}]),
+        json.dumps([{"name": name, "status": "Stopped"}]),
+    ]
+
+    async def fail_wait_for(*args, **kwargs):
+        raise AssertionError("stop must not use asyncio.wait_for")
+
+    monkeypatch.setattr(cli_module.asyncio, "wait_for", fail_wait_for)
+
+    result = runner.invoke(app, ["stop", "--workspace", str(tmp_path)])
+
+    assert result.exit_code == 0
+    calls = fake_msb["calls"]
+    assert any(c[-3:] == ["sh", "-c", "kill -TERM 1"] for c in calls)
+    assert ["stop", name] not in calls
+
+
 def test_destroy_aborts_without_confirmation(tmp_path, fake_msb):
     existing_workspace_project(fake_msb, tmp_path)
     result = runner.invoke(app, ["destroy", "--workspace", str(tmp_path)], input="n\n")
