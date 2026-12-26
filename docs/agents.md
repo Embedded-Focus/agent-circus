@@ -179,7 +179,14 @@ For access from a browser on the tailnet, replace the harness daemon
 with a project `[[daemons]]` entry. The project entry must contain the
 complete command. The gateway must listen on `0.0.0.0:9120` so that the
 port forward can reach it. Add a `[[port_forwards]]` entry and set
-`public_url` to the Tailscale address:
+`public_url` to the Tailscale address. This command prints the address
+on the host. It needs `jq`:
+
+``` shell
+echo "https://$(tailscale status --json | jq -r '.Self.DNSName' | sed 's/\.$//'):8443"
+```
+
+The complete configuration:
 
 ``` toml
 # .agent-circus/config.toml
