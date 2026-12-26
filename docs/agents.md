@@ -165,6 +165,10 @@ and its configuration there. `agent-circus rm` keeps the store.
 and [Move to a Larger Store](configuration.md#move-to-a-larger-store).
 Make a backup before you move to a new Hermes version.
 
+The startup hook removes the folder `installs/` in the home when a new
+harness version changes the Python packages. Hermes installs optional
+packages again when it needs them.
+
 #### Model Settings
 
 The startup hook writes the model settings at the first start. It writes
@@ -172,6 +176,37 @@ them again after a changed `model`, a changed `model_base_url`, or a
 first `HERMES_MODEL_API_KEY`. A model that you select in Hermes stays
 until then. A removed `HERMES_MODEL_API_KEY` does not delete the stored
 key.
+
+#### Messaging and Scheduled Jobs
+
+Hermes can answer in Telegram, Discord, and Slack. No platform starts
+before you add its token.
+
+1. Run `agent-circus exec -- hermes gateway setup` and follow the setup
+   prompts. See the
+   [Hermes messaging guide](https://hermesagent.com/docs/user-guide/messaging)
+   for the platforms.
+2. Run `agent-circus daemon restart hermes`.
+3. Write to the bot. The bot returns a code.
+4. Run `agent-circus exec -- hermes pairing approve telegram <code>` to
+   admit the user.
+
+Hermes stores the tokens in the data store `hermes-home`. The tokens
+survive `rm -f`, and each backup of the store contains them.
+
+By default, Hermes rejects unknown users. Warning: every person whom you
+admit can make the agent run commands in the sandbox and change the files
+of the project. Do not set `GATEWAY_ALLOW_ALL_USERS=true`.
+
+Each project needs its own bot. Telegram rejects two gateways with the same
+token.
+
+The bot answers and the scheduled jobs run only while the sandbox runs.
+Run `agent-circus exec -- hermes cron status` to see the scheduled jobs.
+
+Platforms that connect out, such as Email, Mattermost, and Matrix, are not
+tested. Platforms that need a public address (Teams, LINE, SMS, WhatsApp
+Cloud) or another program (Signal, WhatsApp) are not supported.
 
 #### Tailscale Access
 
@@ -200,7 +235,7 @@ public_url = "https://host.tailnet.ts.net:8443"
 
 [[daemons]]
 name = "hermes"
-command = ["hermes", "gateway", "run", "--no-supervise", "--sessions-only", "--listen", "0.0.0.0:9120"]
+command = ["hermes", "gateway", "run", "--no-supervise", "--listen", "0.0.0.0:9120"]
 port = 9120
 
 [[port_forwards]]
@@ -235,8 +270,6 @@ encryption.
 The harness has these limits:
 
 - No ACP.
-- No messaging platforms. The gateway runs with `--sessions-only`.
-- No cron jobs. The gateway runs with `--sessions-only`.
 - No browser tools.
 - No voice features. The install removes ffmpeg.
 - One address for the Webapp. It accepts chat connections from this
@@ -249,8 +282,8 @@ in the sandbox:
 
 - `hermes gateway install`: agent-circus already starts the gateway as
   the `hermes` daemon.
-- `hermes webapp`: it replaces the sessions-only gateway with a full
-  gateway.
+- `hermes webapp`: agent-circus already serves the Webapp through the
+  `hermes` daemon.
 - `hermes update`: it changes the sealed installation below
   `/opt/harnesses/hermes`. To change the Hermes version, set `hermes` in
   `[harnesses.hermes.versions]` and re-create the sandbox.
