@@ -1,0 +1,49 @@
+# Maki, which has ACP support built in. Not enabled by default.
+name = "maki"
+description = "Maki coding agent CLI"
+image_api = "1"
+
+[install]
+file = "install.sh"
+
+# The file sha256sums.txt holds the checksums of this version.
+[versions]
+maki = "0.8.2"
+
+[commands]
+maki = "bin/maki"
+
+# Read-write, so logins and token refreshes reach the host. Do not mount
+# the parent folder: it also holds sessions, trust decisions, and the
+# program that "maki rollback" restores on the host.
+[[config_mounts]]
+host = "~/.local/state/maki/auth"
+guest = "/root/.local/state/maki/auth"
+
+# Copied into the guest after each boot or start; guest edits are lost.
+# Not mounted: Maki runs init.lua and the servers in mcp.toml, so a guest
+# edit would later run on the host.
+[[config_copies]]
+host = "~/.config/maki/init.lua"
+guest = "/root/.config/maki/init.lua"
+
+[[config_copies]]
+host = "~/.config/maki/providers.toml"
+guest = "/root/.config/maki/providers.toml"
+
+[[config_copies]]
+host = "~/.config/maki/permissions.toml"
+guest = "/root/.config/maki/permissions.toml"
+
+[[config_copies]]
+host = "~/.config/maki/mcp.toml"
+guest = "/root/.config/maki/mcp.toml"
+
+# Maki also reads ~/.agents/skills, which already carries the read-only
+# system skill store mount and must not be listed here.
+[[skill_mounts]]
+host = "~/.config/maki/skills"
+guest = "/root/.config/maki/skills"
+
+[check]
+command = ["maki", "--version"]

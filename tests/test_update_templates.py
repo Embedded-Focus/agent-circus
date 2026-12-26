@@ -344,6 +344,18 @@ def test_harness_pins_cover_every_builtin_version_key() -> None:
                 assert commit_version == version
                 assert re.fullmatch(r"[0-9a-f]{40}", commit_sha)
                 continue
+            if pin.registry == "github-release":
+                lines = (folder / "sha256sums.txt").read_text().splitlines()
+                assert len(lines) == len(pin.assets)
+                names: list[str] = []
+                for line in lines:
+                    match = re.fullmatch(r"([0-9a-f]{64})  (\S+)", line)
+                    assert match is not None, line
+                    names.append(match.group(2))
+                assert sorted(names) == sorted(
+                    template.format(version=version) for template in pin.assets
+                )
+                continue
             if pin.registry == "pypi":
                 pyproject = tomllib.loads((folder / "pyproject.toml").read_text())
                 dependencies = pyproject["project"]["dependencies"]

@@ -283,6 +283,17 @@ HARNESS_PINS: list[HarnessPin] = [
         definition_dir=BUILTIN_HARNESS_DIR / "hermes",
     ),
     HarnessPin(
+        harness="maki",
+        version_key="maki",
+        package="tontinton/maki",
+        registry="github-release",
+        assets=(
+            "maki-v{version}-aarch64-unknown-linux-musl.tar.gz",
+            "maki-v{version}-x86_64-unknown-linux-musl.tar.gz",
+        ),
+        definition_dir=BUILTIN_HARNESS_DIR / "maki",
+    ),
+    HarnessPin(
         harness="mistral-vibe",
         version_key="mistral-vibe",
         package="mistral-vibe",

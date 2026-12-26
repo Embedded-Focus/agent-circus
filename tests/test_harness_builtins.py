@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
 import shlex
+import shutil
 import subprocess
+import tarfile
 import tomllib
 from pathlib import Path
 
@@ -55,11 +58,12 @@ BUILTIN_NAMES = sorted(
     if entry.is_dir() and (entry / "harness.toml").is_file()
 )
 
-OPT_IN_HARNESSES: frozenset[str] = frozenset({"hermes"})
+OPT_IN_HARNESSES: frozenset[str] = frozenset({"hermes", "maki"})
 
 NPM_HARNESSES = sorted(set(DEFAULT_HARNESSES) - {UV_HARNESS})
 
 HERMES_DIR = BUILTIN_HARNESS_DIR / "hermes"
+MAKI_DIR = BUILTIN_HARNESS_DIR / "maki"
 
 
 def _load(name: str):
@@ -320,6 +324,268 @@ def test_hermes_commit_file_matches_version() -> None:
     version, commit = lines[0].split()
     assert version == definition.versions["hermes"]
     assert re.fullmatch(r"[0-9a-f]{40}", commit)
+
+
+def test_maki_is_opt_in_not_default() -> None:
+    assert "maki" in OPT_IN_HARNESSES
+    assert "maki" not in DEFAULT_HARNESSES
+
+
+def test_maki_definition_declares_command_mount_copies_and_skill_mount() -> None:
+    definition = _load("maki")
+    assert definition.commands == {"maki": "bin/maki"}
+    assert definition.config_mounts == (
+        HostMapping(
+            "~/.local/state/maki/auth",
+            "/root/.local/state/maki/auth",
+        ),
+    )
+    assert definition.config_copies == (
+        HostMapping("~/.config/maki/init.lua", "/root/.config/maki/init.lua"),
+        HostMapping(
+            "~/.config/maki/providers.toml", "/root/.config/maki/providers.toml"
+        ),
+        HostMapping(
+            "~/.config/maki/permissions.toml", "/root/.config/maki/permissions.toml"
+        ),
+        HostMapping("~/.config/maki/mcp.toml", "/root/.config/maki/mcp.toml"),
+    )
+    assert definition.skill_mounts == (
+        HostMapping("~/.config/maki/skills", "/root/.config/maki/skills"),
+    )
+    all_mappings = (
+        *definition.config_mounts,
+        *definition.config_copies,
+        *definition.skill_mounts,
+    )
+    for mapping in all_mappings:
+        assert mapping.host not in ("~/.config/maki", "~/.local/state/maki")
+
+
+def test_maki_checksums_match_the_definition_version() -> None:
+    definition = _load("maki")
+    version = definition.versions["maki"]
+    lines = (MAKI_DIR / "sha256sums.txt").read_text(encoding="utf-8").splitlines()
+
+    assert len(lines) == 2
+    names: list[str] = []
+    for line in lines:
+        match = re.fullmatch(r"([0-9a-f]{64})  (\S+)", line)
+        assert match is not None, line
+        name = match.group(2)
+        assert version in name
+        names.append(name)
+    assert sorted(names) == sorted(
+        [
+            f"maki-v{version}-aarch64-unknown-linux-musl.tar.gz",
+            f"maki-v{version}-x86_64-unknown-linux-musl.tar.gz",
+        ]
+    )
+
+
+def _make_maki_archive(tmp_path: Path) -> tuple[Path, str]:
+    """Write a small release archive with a ``maki`` file.
+
+    :param tmp_path: Test folder that receives the archive.
+    :returns: The archive path and its sha256 hex digest.
+    """
+    source = tmp_path / "archive-source"
+    source.mkdir()
+    maki = source / "maki"
+    maki.write_text("#!/bin/sh\necho maki\n", encoding="utf-8")
+    maki.chmod(0o755)
+    archive = tmp_path / "stub-maki.tar.gz"
+    with tarfile.open(archive, "w:gz") as tar:
+        tar.add(maki, arcname="maki")
+    digest = hashlib.sha256(archive.read_bytes()).hexdigest()
+    return archive, digest
+
+
+def _write_curl_stub(bin_dir: Path) -> None:
+    """Write a ``curl`` stub that answers latest, sums, and archive calls.
+
+    :param bin_dir: Folder that goes first on ``PATH``.
+    """
+    script = """#!/bin/sh
+out=""
+url=""
+prev=""
+for arg in "$@"; do
+    case "$prev" in
+        -o) out="$arg" ;;
+    esac
+    case "$arg" in
+        http*) url="$arg" ;;
+    esac
+    prev="$arg"
+done
+case "$url" in
+    */latest) printf '%s\n' "$STUB_LATEST_URL" ;;
+    */sha256sums.txt) printf '%s' "$STUB_RELEASE_SUMS" >"$out" ;;
+    *.tar.gz) cp "$STUB_ARCHIVE_PATH" "$out" ;;
+    *) echo "unexpected curl call: $*" >&2; exit 1 ;;
+esac
+"""
+    path = bin_dir / "curl"
+    path.write_text(script, encoding="utf-8")
+    path.chmod(0o755)
+
+
+def _run_maki_install(
+    tmp_path: Path,
+    *,
+    version: str,
+    checksums: str,
+    archive: Path,
+    digest: str,
+    arch: str = "amd64",
+    release_sums: str = "",
+    latest_url: str = "https://github.com/tontinton/maki/releases/tag/v1.2.3",
+) -> tuple[subprocess.CompletedProcess[str], Path]:
+    """Run Maki's ``install.sh`` with stub ``curl`` and no network.
+
+    :param tmp_path: Test folder for the definition copy and prefix.
+    :param version: Value of ``HARNESS_VERSION_MAKI``.
+    :param checksums: Text of the local ``sha256sums.txt`` file.
+    :param archive: Archive file that the stub ``curl`` writes.
+    :param digest: sha256 digest used in *release_sums*.
+    :param arch: Value of ``HARNESS_ARCH``.
+    :param release_sums: Text of the release's ``sha256sums.txt``.
+    :param latest_url: Effective URL that the stub returns for ``latest``.
+    :returns: The completed process and the prefix path.
+    """
+    definition = tmp_path / "maki-definition"
+    definition.mkdir()
+    shutil.copy2(MAKI_DIR / "install.sh", definition / "install.sh")
+    (definition / "sha256sums.txt").write_text(checksums, encoding="utf-8")
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    _write_curl_stub(bin_dir)
+    prefix = tmp_path / "prefix"
+    env = os.environ.copy()
+    env.update(
+        {
+            "PATH": f"{bin_dir}{os.pathsep}{env.get('PATH', '')}",
+            "HARNESS_NAME": "maki",
+            "HARNESS_PREFIX": str(prefix),
+            "HARNESS_ARCH": arch,
+            "HARNESS_VERSION_MAKI": version,
+            "STUB_ARCHIVE_PATH": str(archive),
+            "STUB_DIGEST": digest,
+            "STUB_RELEASE_SUMS": release_sums,
+            "STUB_LATEST_URL": latest_url,
+        }
+    )
+    result = subprocess.run(
+        ["sh", str(definition / "install.sh")],
+        cwd=definition,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    return result, prefix
+
+
+def test_maki_install_script_accepts_the_right_checksum(tmp_path: Path) -> None:
+    archive, digest = _make_maki_archive(tmp_path)
+    version = _load("maki").versions["maki"]
+    asset = f"maki-v{version}-x86_64-unknown-linux-musl.tar.gz"
+
+    result, prefix = _run_maki_install(
+        tmp_path,
+        version=version,
+        checksums=f"{digest}  {asset}\n",
+        archive=archive,
+        digest=digest,
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert (prefix / "bin" / "maki").is_file()
+    assert json.loads((prefix / ".harness" / "versions.json").read_text()) == {
+        "maki": version
+    }
+
+
+def test_maki_install_script_rejects_a_wrong_checksum(tmp_path: Path) -> None:
+    archive, digest = _make_maki_archive(tmp_path)
+    version = _load("maki").versions["maki"]
+    asset = f"maki-v{version}-x86_64-unknown-linux-musl.tar.gz"
+
+    result, prefix = _run_maki_install(
+        tmp_path,
+        version=version,
+        checksums=f"{'0' * 64}  {asset}\n",
+        archive=archive,
+        digest=digest,
+    )
+
+    assert result.returncode != 0
+    assert not prefix.exists()
+
+
+def test_maki_install_script_warns_and_uses_release_list_for_unknown_version(
+    tmp_path: Path,
+) -> None:
+    archive, digest = _make_maki_archive(tmp_path)
+    version = "9.9.9"
+    asset = f"maki-v{version}-x86_64-unknown-linux-musl.tar.gz"
+
+    result, prefix = _run_maki_install(
+        tmp_path,
+        version=version,
+        checksums="",
+        archive=archive,
+        digest=digest,
+        release_sums=f"{digest}  {asset}\n",
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert (
+        f"warning: no known checksum for Maki {version}; using the list of the release"
+    ) in result.stderr
+    assert json.loads((prefix / ".harness" / "versions.json").read_text()) == {
+        "maki": version
+    }
+
+
+def test_maki_install_script_latest_reads_the_redirected_version(
+    tmp_path: Path,
+) -> None:
+    archive, digest = _make_maki_archive(tmp_path)
+    asset = "maki-v1.2.3-x86_64-unknown-linux-musl.tar.gz"
+
+    result, prefix = _run_maki_install(
+        tmp_path,
+        version="latest",
+        checksums="",
+        archive=archive,
+        digest=digest,
+        release_sums=f"{digest}  {asset}\n",
+        latest_url="https://github.com/tontinton/maki/releases/tag/v1.2.3",
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert json.loads((prefix / ".harness" / "versions.json").read_text()) == {
+        "maki": "1.2.3"
+    }
+
+
+def test_maki_install_script_rejects_unknown_architecture(tmp_path: Path) -> None:
+    archive, digest = _make_maki_archive(tmp_path)
+
+    result, prefix = _run_maki_install(
+        tmp_path,
+        version="0.8.2",
+        checksums="",
+        archive=archive,
+        digest=digest,
+        arch="riscv64",
+    )
+
+    assert result.returncode == 1
+    assert "unsupported architecture: riscv64" in result.stderr
+    assert not prefix.exists()
 
 
 def test_builtin_harnesses_have_no_clash(tmp_path: Path) -> None:
