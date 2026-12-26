@@ -214,15 +214,16 @@ daemons and no hooks by default.
 ## Harness Settings
 
 Set values for settings that a harness declares in
-`[harnesses.<name>.settings]`. `<name>` is the harness name. The built-in
-`hermes` harness is available but not a default. To use it, add `hermes`
-to `[harnesses] enabled`.
+`[harnesses.<name>.settings]`. `<name>` is the harness name:
 
 ``` toml
 [harnesses.hermes.settings]
 model = "my-model"
 public_url = "https://box.example.ts.net:8443"
 ```
+
+The built-in `hermes` harness is available but not a default. To use it,
+add `hermes` to `[harnesses] enabled`.
 
 A setting with `host_env` in the harness definition is a secret. Do not
 set it in a configuration file; set the host variable that the harness

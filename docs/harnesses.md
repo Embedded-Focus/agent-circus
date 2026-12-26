@@ -43,9 +43,9 @@ and layer state.
 ## Selection and Version Pins
 
 The `[harnesses]` table selects the harnesses and pins their versions.
-By default the five default harnesses are enabled. Hermes Agent is
-built-in, but it is not a default, so you must add `hermes` to `enabled`
-to install it. The keys:
+By default, `pi`, `opencode`, `claude-code`, `codex`, and
+`mistral-vibe` are enabled. Hermes Agent is built-in, but it is not a
+default, so you must add `hermes` to `enabled` to install it. The keys:
 
 ``` toml
 [harnesses]

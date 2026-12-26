@@ -138,12 +138,18 @@ agent-circus up
 agent-circus exec -- hermes
 ```
 
-The Webapp runs as the `hermes` daemon on guest port 9120. Start the
-central proxy, then read the Webapp address:
+The Webapp runs as the `hermes` daemon on guest port 9120. Read the
+Webapp address in the first terminal:
+
+``` shell
+agent-circus urls
+```
+
+Start the central proxy in a second terminal and keep it running. See
+[Using the proxy](networking.md#using-the-proxy):
 
 ``` shell
 agent-circus proxy
-agent-circus urls
 ```
 
 Open the URL in the `URL` column for `hermes`. Sign in as user `admin`
@@ -226,8 +232,8 @@ The harness has these limits:
 - No cron jobs. The gateway runs with `--sessions-only`.
 - No browser tools.
 - No voice features. The install removes ffmpeg.
-- One address for the Webapp. The Webapp accepts chat connections from
-  one address only.
+- One address for the Webapp. It accepts chat connections from this
+  address only.
 
 The first install takes some minutes and adds about 1 GB to the image.
 
