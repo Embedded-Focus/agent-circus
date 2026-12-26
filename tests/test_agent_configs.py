@@ -1,8 +1,8 @@
 """Tests for agent harness config handling in agent-circus.
 
 Covers the host config-dir bind mounts (claude-code, codex), the one-way
-config file copies (claude-code, pi, opencode), the Claude Code folder
-trust merge, and the corresponding mount-drift warning.
+config file copies (claude-code, pi, opencode), the Claude Code and Maki
+folder trust commands, and the corresponding mount-drift warning.
 """
 
 import asyncio
@@ -23,6 +23,7 @@ import agent_circus.cli as cli_module
 from agent_circus.cli import (
     _ensure_agent_config_copies,
     _ensure_claude_trust,
+    _ensure_maki_trust,
     _warn_on_agent_config_mount_drift,
     app,
 )
@@ -32,7 +33,10 @@ from agent_circus.config import (
     HarnessesConfig,
 )
 from agent_circus.exceptions import MsbCommandError
-from agent_circus.exec_ import build_write_claude_trust_args
+from agent_circus.exec_ import (
+    build_write_claude_trust_args,
+    write_maki_trust_command,
+)
 from agent_circus.harness import (
     missing_harness_config_dir,
     resolve_agent_config_mounts,
@@ -580,6 +584,42 @@ def test_up_runs_trust_helpers_with_default_selection(
     assert _calls_contain(calls, "app-server-daemon")
 
 
+def test_up_skips_maki_trust_when_maki_is_not_selected(
+    tmp_path: Path, isolated_home, fake_msb
+):
+    """A selection without maki does not run any guest trust command."""
+    workspace = isolated_home / "project"
+    workspace.mkdir()
+    _write_project_config(workspace, ["claude-code", "codex", "opencode", "pi"])
+
+    result = runner.invoke(app, ["up", "--workspace", str(workspace)])
+
+    assert result.exit_code == 0
+    assert not _calls_contain(fake_msb["calls"], "maki trust add")
+
+
+def test_up_runs_maki_trust_when_maki_is_selected(
+    tmp_path: Path, isolated_home, fake_msb
+):
+    """A selection with maki trusts the guest work directories."""
+    (isolated_home / ".local" / "state" / "maki" / "auth").mkdir(parents=True)
+    workspace = isolated_home / "project"
+    workspace.mkdir()
+    _write_project_config(workspace, ["maki"])
+
+    result = runner.invoke(app, ["up", "--workspace", str(workspace)])
+
+    assert result.exit_code == 0
+    calls = fake_msb["calls"]
+    trust_calls = [
+        call
+        for call in calls
+        if call[0] == "exec" and any("maki trust add" in arg for arg in call)
+    ]
+    assert len(trust_calls) == 1
+    assert "/workspace" in trust_calls[0]
+
+
 def test_up_reports_broken_harness_definition_before_side_effects(
     tmp_path: Path, isolated_home, fake_msb
 ):
@@ -718,3 +758,116 @@ def test_ensure_claude_trust_warns_on_failure(caplog):
 
     assert "Could not pre-trust" in caplog.text
     assert "node: not found" in caplog.text
+
+
+def test_write_maki_trust_command_rejects_empty_dirs() -> None:
+    with pytest.raises(ValueError, match="at least one directory"):
+        write_maki_trust_command([])
+
+
+def test_write_maki_trust_command_deduplicates_and_keeps_special_paths() -> None:
+    dirs = ["/workspace", "/tmp/a b", "/tmp/a'b\"c", "/workspace"]
+
+    command = write_maki_trust_command(dirs)
+
+    assert command[:2] == ["sh", "-c"]
+    assert command[2].splitlines() == [
+        "rc=0",
+        "for dir do",
+        '    maki trust add "$dir" --yes >/dev/null || rc=1',
+        "done",
+        'exit "$rc"',
+    ]
+    assert command[3] == "sh"
+    assert command[4:] == ["/workspace", "/tmp/a b", "/tmp/a'b\"c"]
+
+
+def test_write_maki_trust_command_continues_after_one_folder_fails(
+    tmp_path: Path,
+) -> None:
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    log = tmp_path / "maki.log"
+    stub = bin_dir / "maki"
+    stub.write_text(
+        "#!/bin/sh\n"
+        'printf \'%s\\n\' "$3" >> "$MAKI_LOG"\n'
+        'if [ "$3" = "/tmp/bad folder" ]; then\n'
+        '    echo "cannot trust" >&2\n'
+        "    exit 1\n"
+        "fi\n"
+        "exit 0\n",
+        encoding="utf-8",
+    )
+    stub.chmod(0o755)
+    dirs = [
+        "/workspace",
+        "/tmp/a b",
+        "/tmp/a'b\"c",
+        "/tmp/bad folder",
+        "/workspaces/lib",
+    ]
+    env = {
+        "PATH": f"{bin_dir}:/usr/bin:/bin",
+        "MAKI_LOG": str(log),
+    }
+
+    result = subprocess.run(
+        write_maki_trust_command(dirs),
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+    assert result.returncode == 1
+    assert "cannot trust" in result.stderr
+    assert log.read_text(encoding="utf-8").splitlines() == dirs
+
+
+def test_ensure_maki_trust_trusts_workdir_and_additional_dirs() -> None:
+    config = AgentCircusConfig(
+        additional_dirs=(
+            AdditionalDir(path="/host/lib", name="a b"),
+            AdditionalDir(path="/host/quote", name="a'b\"c"),
+        )
+    )
+    invoker = RecordingInvoker()
+    guest_exec = cli_module._guest_exec(
+        "agents-demo", cast(MsbInvoker, invoker), CallsGateway(invoker.run)
+    )
+
+    asyncio.run(_ensure_maki_trust(guest_exec, config, "agents-demo", Path("/host/ws")))
+
+    expected_dirs = ["/workspace", "/workspaces/a b", "/workspaces/a'b\"c"]
+    assert invoker.calls == [
+        ["exec", "agents-demo", "--", *write_maki_trust_command(expected_dirs)]
+    ]
+
+
+def test_ensure_maki_trust_warns_once_on_failure(caplog) -> None:
+    class FailingInvoker:
+        def run(self, args, **kwargs):
+            return SimpleNamespace(returncode=1, stdout="", stderr="maki: not found")
+
+    invoker = FailingInvoker()
+    with caplog.at_level(logging.WARNING):
+        guest_exec = cli_module._guest_exec(
+            "agents-demo",
+            cast(MsbInvoker, invoker),
+            CallsGateway(invoker.run),
+        )
+        asyncio.run(
+            _ensure_maki_trust(
+                guest_exec,
+                AgentCircusConfig(),
+                "agents-demo",
+                Path("/host/ws"),
+            )
+        )
+
+    warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
+    assert len(warnings) == 1
+    assert "Could not pre-trust" in caplog.text
+    assert "Maki" in caplog.text
+    assert "maki: not found" in caplog.text

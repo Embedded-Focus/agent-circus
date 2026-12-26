@@ -207,6 +207,32 @@ def write_claude_trust_command(dirs: Sequence[str]) -> list[str]:
     return ["node", "-e", script]
 
 
+def write_maki_trust_command(dirs: Sequence[str]) -> list[str]:
+    """Return the guest command pre-trusting dirs for Maki.
+
+    Runs ``maki trust add <dir> --yes`` for each directory. A failed
+    directory sets the exit code to 1 but does not stop the remaining
+    directories. Duplicates are removed. Each directory is passed as a
+    separate shell positional argument, so paths with spaces and quotes
+    arrive intact.
+
+    :param dirs: Guest directories to trust (non-empty).
+    :returns: Command list for
+        :meth:`agent_circus.msb_sdk.MsbGateway.exec`.
+    :raises ValueError: If *dirs* is empty.
+    """
+    if not dirs:
+        raise ValueError("at least one directory is required")
+    script = (
+        "rc=0\n"
+        "for dir do\n"
+        '    maki trust add "$dir" --yes >/dev/null || rc=1\n'
+        "done\n"
+        'exit "$rc"'
+    )
+    return ["sh", "-c", script, "sh", *dict.fromkeys(dirs)]
+
+
 def build_repair_codex_daemon_args(name: str) -> list[str]:
     """Build argv for an ``msb exec`` repairing the codex daemon install.
 

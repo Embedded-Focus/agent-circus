@@ -130,6 +130,7 @@ from .exec_ import (
     write_claude_trust_command,
     write_gitconfig_command,
     write_hosts_command,
+    write_maki_trust_command,
     write_trust_command,
 )
 from .gitconfig import (
@@ -2701,6 +2702,8 @@ async def _provision_reused_sandbox(
     await _ensure_host_entries(guest_exec, config, name)
     if harnesses.is_selected("claude-code"):
         await _ensure_claude_trust(guest_exec, config, name, workspace)
+    if harnesses.is_selected("maki"):
+        await _ensure_maki_trust(guest_exec, config, name, workspace)
     if harnesses.is_selected("codex"):
         await _repair_codex_daemon(guest_exec, name)
     await _ensure_ssh_files(guest_exec, invoker, gateway, config, name)
@@ -2771,6 +2774,8 @@ async def _provision_after_start(
     await _ensure_host_entries(guest_exec, config, name)
     if harnesses.is_selected("claude-code"):
         await _ensure_claude_trust(guest_exec, config, name, workspace)
+    if harnesses.is_selected("maki"):
+        await _ensure_maki_trust(guest_exec, config, name, workspace)
     if harnesses.is_selected("codex"):
         await _repair_codex_daemon(guest_exec, name)
     await _ensure_ssh_files(guest_exec, invoker, gateway, config, name)
@@ -2814,6 +2819,8 @@ async def _provision_after_boot(
     await _ensure_host_entries(guest_exec, config, name)
     if harnesses.is_selected("claude-code"):
         await _ensure_claude_trust(guest_exec, config, name, workspace)
+    if harnesses.is_selected("maki"):
+        await _ensure_maki_trust(guest_exec, config, name, workspace)
     if harnesses.is_selected("codex"):
         await _repair_codex_daemon(guest_exec, name)
     await _ensure_ssh_files(guest_exec, invoker, gateway, config, name)
@@ -3528,6 +3535,42 @@ async def _ensure_claude_trust(
         logger.warning(
             "Could not pre-trust the work directories for Claude Code in %s; "
             "Claude Code may ask to trust the folder (%s)",
+            name,
+            e,
+        )
+
+
+async def _ensure_maki_trust(
+    guest_exec: GuestExec, config: AgentCircusConfig, name: str, workspace: Path
+) -> None:
+    """Pre-trust the mounted work directories for Maki.
+
+    Runs ``maki trust add <dir> --yes`` for each guest work directory so
+    Maki loads the project ``.maki`` files over ACP without a trust
+    prompt. Failures are non-fatal: Maki then skips the project files of
+    an untrusted folder, as before.
+
+    :param guest_exec: Async runner for one captured guest command.
+    :param config: Resolved agent-circus configuration.
+    :param name: Sandbox name.
+    :param workspace: Workspace directory (absolute host path).
+    """
+    try:
+        result = await guest_exec(
+            write_maki_trust_command(_trusted_guest_dirs(config, workspace)),
+            check=False,
+        )
+        if result.exit_code == 0:
+            return
+        raise MsbCommandError(
+            (result.stderr or result.stdout).strip(),
+            returncode=result.exit_code,
+            stderr=result.stderr,
+        )
+    except MsbCommandError as e:
+        logger.warning(
+            "Could not pre-trust the work directories for Maki in %s; Maki "
+            "skips the .maki files of an untrusted folder (%s)",
             name,
             e,
         )
@@ -5950,6 +5993,8 @@ def start(
         pass_through = _guest_exec_pass_through(name, invoker, gateway)
         if harnesses.is_selected("claude-code"):
             await _ensure_claude_trust(guest_exec, config, name, workspace)
+        if harnesses.is_selected("maki"):
+            await _ensure_maki_trust(guest_exec, config, name, workspace)
         await _ensure_host_entries(guest_exec, config, name)
         await _ensure_ssh_files(guest_exec, invoker, gateway, config, name)
         await _ensure_git_config(guest_exec, invoker, gateway, config, name)

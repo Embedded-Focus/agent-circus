@@ -1367,6 +1367,26 @@ def test_start_reapplies_claude_trust_after_config_copy(
     assert copy_index < trust_index
 
 
+def test_start_runs_maki_trust_when_maki_is_selected(tmp_path, fake_msb, monkeypatch):
+    """The start command trusts the work folders when maki is selected."""
+    existing_workspace_project(fake_msb, tmp_path, status="Running")
+    home = tmp_path / "home"
+    (home / ".local" / "state" / "maki" / "auth").mkdir(parents=True)
+    monkeypatch.setenv("HOME", str(home))
+    config_dir = tmp_path / ".agent-circus"
+    config_dir.mkdir()
+    (config_dir / "config.toml").write_bytes(b'[harnesses]\nenabled = ["maki"]\n')
+    result = runner.invoke(app, ["start", "--workspace", str(tmp_path)])
+    assert result.exit_code == 0
+    trust_calls = [
+        call
+        for call in fake_msb["calls"]
+        if call[0] == "exec" and any("maki trust add" in arg for arg in call)
+    ]
+    assert len(trust_calls) == 1
+    assert "/workspace" in trust_calls[0]
+
+
 def test_up_copies_symlinked_gitconfig_target(tmp_path, fake_msb, monkeypatch):
     home = _enable_git(tmp_path)
     monkeypatch.setenv("HOME", home)
