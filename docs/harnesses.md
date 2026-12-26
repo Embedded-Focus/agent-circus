@@ -26,7 +26,7 @@ licenses of some agents require.
 
 ## The Built-in Harnesses
 
-Five definitions ship with agent-circus:
+Six definitions ship with agent-circus:
 
 | Harness | What it brings |
 | --- | --- |
@@ -35,14 +35,17 @@ Five definitions ship with agent-circus:
 | `claude-code` | [Claude Code](https://github.com/anthropics/claude-code) (Anthropic) and the `claude-agent-acp` ACP adapter |
 | `codex` | [Codex](https://github.com/openai/codex) (OpenAI) and the `codex-acp` ACP adapter |
 | `mistral-vibe` | [Mistral Vibe](https://github.com/mistralai/mistral-vibe) (Mistral AI), which has ACP support built in |
+| `hermes` | [Hermes Agent](https://github.com/NousResearch/hermes-agent) (Nous Research), the CLI and Webapp with a persistent home. It is built-in but not a default. Add `hermes` to `[harnesses] enabled` to install it. |
 
-`agent-circus harness list` shows the five with their source, versions,
+`agent-circus harness list` shows the six with their source, versions,
 and layer state.
 
 ## Selection and Version Pins
 
 The `[harnesses]` table selects the harnesses and pins their versions.
-By default all five built-ins are enabled. The keys:
+By default the five default harnesses are enabled. Hermes Agent is
+built-in, but it is not a default, so you must add `hermes` to `enabled`
+to install it. The keys:
 
 ``` toml
 [harnesses]
@@ -411,7 +414,7 @@ printf '{"myagent": "%s", "myagent-acp": "%s"}\n' \
 
 Add the definition folder files (`package.json`, `package-lock.json`)
 for the two npm packages, list `myagent` under `[harnesses] enabled`
-(the default selection covers only the five built-ins), then run
+(the default selection covers only the five default harnesses), then run
 `agent-circus up`:
 
 ``` toml

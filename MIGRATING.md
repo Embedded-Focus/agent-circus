@@ -22,8 +22,8 @@ and composes both into the image of each sandbox. This section moves a
 - **No Podman or Docker on the host.** agent-circus talks to the
   registry and to msb itself. You can uninstall them.
 - **The first `up` takes about a minute.** It pulls the base image and
-  installs the five harnesses. Later boots reuse the cached layers and
-  take about 2 seconds, as before.
+  installs the five default harnesses. Later boots reuse the cached layers
+  and take about 2 seconds, as before.
 - **Version updates are yours to make.** 2.x shipped the agent versions
   inside the image. 3.0 installs them from definitions, so you pin a
   version or refresh it (see below).

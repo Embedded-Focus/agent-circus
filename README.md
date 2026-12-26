@@ -134,10 +134,11 @@ uvx agent-circus up
 `uvx` is part of uv. It downloads agent-circus and runs it without a
 permanent installation.
 
-The first `up` downloads the base image, installs the five harnesses in
-a short-lived installer sandbox, and composes the sandbox image. This
-takes about a minute. Later boots reuse the cached layers and take
-about 2 seconds. When the sandbox runs, `up` ends with this line:
+The first `up` downloads the base image, installs the five default
+harnesses in a short-lived installer sandbox, and composes the sandbox
+image. This takes about a minute. Later boots reuse the cached layers
+and take about 2 seconds. When the sandbox runs, `up` ends with this
+line:
 
 ``` console
 [INFO] Booting sandbox agents-demo from localhost/agent-circus:3f9a1c2b7d4e...

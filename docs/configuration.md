@@ -95,8 +95,9 @@ base = "ghcr.io/embedded-focus/agent-circus-base:1"  # the published base
 
 [harnesses]
 # enabled = ["pi", "opencode", "claude-code", "codex",
-#            "mistral-vibe"]      # default: all five
-                                  # built-in harnesses; see "Harnesses"
+#            "mistral-vibe"]      # default: these five harnesses;
+                                  # hermes is available but not a
+                                  # default; see "Harnesses"
 
 [harnesses.codex.versions]
 # codex = "0.176.0"                     # pin a version key of the harness
@@ -213,7 +214,9 @@ daemons and no hooks by default.
 ## Harness Settings
 
 Set values for settings that a harness declares in
-`[harnesses.<name>.settings]`. `<name>` is the harness name:
+`[harnesses.<name>.settings]`. `<name>` is the harness name. The built-in
+`hermes` harness is available but not a default. To use it, add `hermes`
+to `[harnesses] enabled`.
 
 ``` toml
 [harnesses.hermes.settings]

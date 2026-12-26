@@ -26,9 +26,10 @@ agent-circus exec -- codex
 mounted at the same absolute path as on the host, so file paths agree
 between your editor and the agent.
 
-agent-circus installs the harnesses from definitions; the five built-ins
-and their versions are described in
-[Harnesses](harnesses.md#the-built-in-harnesses). They bring:
+agent-circus installs the harnesses from definitions. The built-in
+harnesses and their versions are described in
+[Harnesses](harnesses.md#the-built-in-harnesses). The five default
+harnesses bring:
 
 - [Pi](https://pi.dev/) (Earendil Works), the default interactive harness,
   with the `pi-acp` ACP adapter
@@ -39,6 +40,9 @@ and their versions are described in
   ACP adapter
 - [Mistral Vibe](https://github.com/mistralai/mistral-vibe) (Mistral AI),
   which has ACP support built in
+
+Hermes Agent is built-in but not a default. See
+[Hermes Agent](#hermes-agent) to enable it.
 
 Editors and IDEs connect to the agents through the
 [Agent Client Protocol](https://agentclientprotocol.com/) (ACP). In ACP mode,
@@ -96,6 +100,147 @@ key, you can export `MISTRAL_API_KEY` on the host and add
 `"re:^MISTRAL_API_KEY$"` to your existing top-level `env_passthrough`
 list. The pattern skips the variable when it is unset. See
 [Secrets](configuration.md#secrets).
+
+### Hermes Agent
+
+[Hermes Agent](https://github.com/NousResearch/hermes-agent) is a
+built-in harness that is not a default. Enable it with the five default
+harnesses in the project configuration. Hermes needs an
+OpenAI-compatible model server, a model name, and a Webapp password.
+The `HERMES_MODEL_API_KEY` host variable is optional.
+
+``` toml
+# .agent-circus/config.toml
+[harnesses]
+enabled = ["pi", "opencode", "claude-code", "codex", "mistral-vibe", "hermes"]
+
+[harnesses.hermes.settings]
+model_base_url = "http://host:8000/v1"
+model = "my-model"
+```
+
+Set `HERMES_WEBAPP_PASSWORD` in every shell that starts the sandbox.
+Set `HERMES_MODEL_API_KEY` too when the model server needs a key:
+
+``` shell
+export HERMES_WEBAPP_PASSWORD='...'
+export HERMES_MODEL_API_KEY='...'
+```
+
+`HERMES_WEBAPP_PASSWORD` is the password of the Webapp user `admin`.
+agent-circus stops the start when `HERMES_WEBAPP_PASSWORD` is missing.
+`model_base_url` and `model` are also required.
+
+Boot the sandbox and start the Hermes CLI:
+
+``` shell
+agent-circus up
+agent-circus exec -- hermes
+```
+
+The Webapp runs as the `hermes` daemon on guest port 9120. Start the
+central proxy, then read the Webapp address:
+
+``` shell
+agent-circus proxy
+agent-circus urls
+```
+
+Open the URL in the `URL` column for `hermes`. Sign in as user `admin`
+with the password in `HERMES_WEBAPP_PASSWORD`.
+
+#### Home and Backups
+
+The Hermes home is the data store `hermes-home` at `/var/lib/hermes`
+with a default size of 10G. Hermes keeps memories, skills, sessions,
+and its configuration there. `agent-circus rm` keeps the store.
+`agent-circus rm --data` deletes it. See
+[Back Up and Restore a Store](configuration.md#back-up-and-restore-a-store)
+and [Move to a Larger Store](configuration.md#move-to-a-larger-store).
+Make a backup before you move to a new Hermes version.
+
+#### Model Settings
+
+The startup hook writes the model settings at the first start. It writes
+them again after a changed `model`, a changed `model_base_url`, or a
+first `HERMES_MODEL_API_KEY`. A model that you select in Hermes stays
+until then. A removed `HERMES_MODEL_API_KEY` does not delete the stored
+key.
+
+#### Tailscale Access
+
+For access from a browser on the tailnet, replace the harness daemon
+with a project `[[daemons]]` entry. The project entry must contain the
+complete command. The gateway must listen on `0.0.0.0:9120` so that the
+port forward can reach it. Add a `[[port_forwards]]` entry and set
+`public_url` to the Tailscale address:
+
+``` toml
+# .agent-circus/config.toml
+[harnesses]
+enabled = ["pi", "opencode", "claude-code", "codex", "mistral-vibe", "hermes"]
+
+[harnesses.hermes.settings]
+model_base_url = "http://host:8000/v1"
+model = "my-model"
+public_url = "https://host.tailnet.ts.net:8443"
+
+[[daemons]]
+name = "hermes"
+command = ["hermes", "gateway", "run", "--no-supervise", "--sessions-only", "--listen", "0.0.0.0:9120"]
+port = 9120
+
+[[port_forwards]]
+container_port = 9120
+host_port = 9120
+host = "127.0.0.1"
+```
+
+Run `agent-circus rm -f && agent-circus up` after the configuration
+change. A port forward applies at sandbox creation only. The data store
+`hermes-home` stays across `rm -f`.
+
+Publish the forwarded port with Tailscale:
+
+``` shell
+tailscale serve --bg --https=8443 http://127.0.0.1:9120
+```
+
+Open `https://host.tailnet.ts.net:8443/` and sign in as user `admin`.
+The address in `public_url` must match the browser address. The Webapp
+accepts chat connections from one address only.
+
+All users share the one `admin` account and a shell in the sandbox.
+
+Do not use `tailscale funnel` for this port. It publishes the Webapp on
+the internet. Do not set `host = "0.0.0.0"` in the `[[port_forwards]]`
+entry. That opens port 9120 for the whole local network without
+encryption.
+
+#### Limits
+
+The harness has these limits:
+
+- No ACP.
+- No messaging platforms. The gateway runs with `--sessions-only`.
+- No cron jobs. The gateway runs with `--sessions-only`.
+- No browser tools.
+- No voice features. The install removes ffmpeg.
+- One address for the Webapp. The Webapp accepts chat connections from
+  one address only.
+
+The first install takes some minutes and adds about 1 GB to the image.
+
+Do not run `hermes gateway install`, `hermes webapp`, or `hermes update`
+in the sandbox:
+
+- `hermes gateway install`: agent-circus already starts the gateway as
+  the `hermes` daemon.
+- `hermes webapp`: it replaces the sessions-only gateway with a full
+  gateway.
+- `hermes update`: it changes the sealed installation below
+  `/opt/harnesses/hermes`. To change the Hermes version, set `hermes` in
+  `[harnesses.hermes.versions]` and re-create the sandbox.
 
 ### Skills
 
