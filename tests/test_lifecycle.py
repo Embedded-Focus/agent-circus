@@ -1387,6 +1387,55 @@ def test_start_runs_maki_trust_when_maki_is_selected(tmp_path, fake_msb, monkeyp
     assert "/workspace" in trust_calls[0]
 
 
+def _select_only_maki(workspace: Path) -> None:
+    """Write a project config that selects only the Maki harness."""
+    config_dir = workspace / ".agent-circus"
+    config_dir.mkdir(parents=True)
+    (config_dir / "config.toml").write_bytes(b'[harnesses]\nenabled = ["maki"]\n')
+
+
+def test_up_reuses_running_sandbox_with_maki_trust(tmp_path, fake_msb, monkeypatch):
+    """The reused-sandbox path runs the Maki trust command once."""
+    existing_workspace_project(fake_msb, tmp_path, status="Running")
+    home = tmp_path / "home"
+    (home / ".local" / "state" / "maki" / "auth").mkdir(parents=True)
+    monkeypatch.setenv("HOME", str(home))
+    _select_only_maki(tmp_path)
+
+    result = runner.invoke(app, ["up", "--workspace", str(tmp_path)])
+
+    assert result.exit_code == 0
+    trust_calls = [
+        call
+        for call in fake_msb["calls"]
+        if call[0] == "exec" and any("maki trust add" in arg for arg in call)
+    ]
+    assert len(trust_calls) == 1
+    assert "/workspace" in trust_calls[0]
+    assert not [call for call in fake_msb["calls"] if call[0] in ("run", "start")]
+
+
+def test_up_starts_stopped_sandbox_with_maki_trust(tmp_path, fake_msb, monkeypatch):
+    """The stopped-sandbox path runs the Maki trust command once."""
+    name = existing_workspace_project(fake_msb, tmp_path, status="Stopped")
+    home = tmp_path / "home"
+    (home / ".local" / "state" / "maki" / "auth").mkdir(parents=True)
+    monkeypatch.setenv("HOME", str(home))
+    _select_only_maki(tmp_path)
+
+    result = runner.invoke(app, ["up", "--workspace", str(tmp_path)])
+
+    assert result.exit_code == 0
+    assert ["start", name] in fake_msb["calls"]
+    trust_calls = [
+        call
+        for call in fake_msb["calls"]
+        if call[0] == "exec" and any("maki trust add" in arg for arg in call)
+    ]
+    assert len(trust_calls) == 1
+    assert "/workspace" in trust_calls[0]
+
+
 def test_up_copies_symlinked_gitconfig_target(tmp_path, fake_msb, monkeypatch):
     home = _enable_git(tmp_path)
     monkeypatch.setenv("HOME", home)

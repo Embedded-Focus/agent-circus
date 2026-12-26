@@ -437,7 +437,6 @@ def _run_maki_install(
     version: str,
     checksums: str,
     archive: Path,
-    digest: str,
     arch: str = "amd64",
     release_sums: str = "",
     latest_url: str = "https://github.com/tontinton/maki/releases/tag/v1.2.3",
@@ -448,7 +447,6 @@ def _run_maki_install(
     :param version: Value of ``HARNESS_VERSION_MAKI``.
     :param checksums: Text of the local ``sha256sums.txt`` file.
     :param archive: Archive file that the stub ``curl`` writes.
-    :param digest: sha256 digest used in *release_sums*.
     :param arch: Value of ``HARNESS_ARCH``.
     :param release_sums: Text of the release's ``sha256sums.txt``.
     :param latest_url: Effective URL that the stub returns for ``latest``.
@@ -471,7 +469,6 @@ def _run_maki_install(
             "HARNESS_ARCH": arch,
             "HARNESS_VERSION_MAKI": version,
             "STUB_ARCHIVE_PATH": str(archive),
-            "STUB_DIGEST": digest,
             "STUB_RELEASE_SUMS": release_sums,
             "STUB_LATEST_URL": latest_url,
         }
@@ -497,7 +494,6 @@ def test_maki_install_script_accepts_the_right_checksum(tmp_path: Path) -> None:
         version=version,
         checksums=f"{digest}  {asset}\n",
         archive=archive,
-        digest=digest,
     )
 
     assert result.returncode == 0, result.stderr
@@ -508,7 +504,7 @@ def test_maki_install_script_accepts_the_right_checksum(tmp_path: Path) -> None:
 
 
 def test_maki_install_script_rejects_a_wrong_checksum(tmp_path: Path) -> None:
-    archive, digest = _make_maki_archive(tmp_path)
+    archive, _digest = _make_maki_archive(tmp_path)
     version = _load("maki").versions["maki"]
     asset = f"maki-v{version}-x86_64-unknown-linux-musl.tar.gz"
 
@@ -517,7 +513,6 @@ def test_maki_install_script_rejects_a_wrong_checksum(tmp_path: Path) -> None:
         version=version,
         checksums=f"{'0' * 64}  {asset}\n",
         archive=archive,
-        digest=digest,
     )
 
     assert result.returncode != 0
@@ -536,7 +531,6 @@ def test_maki_install_script_warns_and_uses_release_list_for_unknown_version(
         version=version,
         checksums="",
         archive=archive,
-        digest=digest,
         release_sums=f"{digest}  {asset}\n",
     )
 
@@ -560,7 +554,6 @@ def test_maki_install_script_latest_reads_the_redirected_version(
         version="latest",
         checksums="",
         archive=archive,
-        digest=digest,
         release_sums=f"{digest}  {asset}\n",
         latest_url="https://github.com/tontinton/maki/releases/tag/v1.2.3",
     )
@@ -572,14 +565,13 @@ def test_maki_install_script_latest_reads_the_redirected_version(
 
 
 def test_maki_install_script_rejects_unknown_architecture(tmp_path: Path) -> None:
-    archive, digest = _make_maki_archive(tmp_path)
+    archive, _digest = _make_maki_archive(tmp_path)
 
     result, prefix = _run_maki_install(
         tmp_path,
         version="0.8.2",
         checksums="",
         archive=archive,
-        digest=digest,
         arch="riscv64",
     )
 

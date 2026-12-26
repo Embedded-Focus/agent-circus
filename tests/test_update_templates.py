@@ -1670,6 +1670,9 @@ def test_apply_and_refresh_restores_a_failed_github_release_edit(
 
     def failing_write_text(self, data, *args, **kwargs):
         if self.name == "sha256sums.txt" and data == new_checksums:
+            # Write the new checksums first, then fail, so the restore must
+            # bring the file back from the snapshot.
+            original_write_text(self, data, *args, **kwargs)
             raise OSError("disk full")
         return original_write_text(self, data, *args, **kwargs)
 
