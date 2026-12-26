@@ -403,21 +403,28 @@ For example:
     => /home/you/projects/my-project/README.md
 - /home/you/projects/my-project/README.md
     => /workspace/README.md"
-  (let ((cwd (agent-shell-cwd))
-        (guest-path rpo/agent-shell-circus-workspace-path))
-    (if (string-prefix-p cwd path)
-        ;; Local -> sandbox
-        (string-replace cwd guest-path path)
-      ;; Sandbox -> local
-      (if agent-shell-text-file-capabilities
-          (if-let* ((_ (string-prefix-p guest-path path))
-                    (local-path (expand-file-name
-                                 (string-replace guest-path cwd path))))
-              (or
-               (and (file-in-directory-p local-path cwd) local-path)
-               (error "Resolves to path outside of working directory: %s" path))
-            (error "Unexpected path outside of workspace folder: %s" path))
-        (error "Refuse to resolve to local filesystem with text file capabilities disabled: %s" path)))))
+  (let* ((cwd (file-name-as-directory (expand-file-name (agent-shell-cwd))))
+         (guest-path rpo/agent-shell-circus-workspace-path)
+         ;; The agent chooses PATH. Collapse ".." before the prefix tests,
+         ;; or a path such as CWD/../../.bashrc leaves the project.
+         (path (expand-file-name path)))
+    (cond
+     ;; Local -> sandbox
+     ((string= (file-name-as-directory path) cwd)
+      guest-path)
+     ((string-prefix-p cwd path)
+      (concat guest-path (string-remove-prefix cwd path)))
+     ;; Sandbox -> local
+     ((not agent-shell-text-file-capabilities)
+      (error "Refuse to resolve to local filesystem with text file capabilities disabled: %s" path))
+     ((string-prefix-p guest-path path)
+      (let ((local-path (concat cwd (string-remove-prefix guest-path path))))
+        ;; This test follows symlinks, so a link cannot leave the project.
+        (if (file-in-directory-p local-path cwd)
+            local-path
+          (error "Resolves to path outside of working directory: %s" path))))
+     (t
+      (error "Unexpected path outside of workspace folder: %s" path)))))
 
 (defun rpo/agent-shell-circus-runner (_buffer)
   "Return the agent-circus exec command prefix for any agent.
