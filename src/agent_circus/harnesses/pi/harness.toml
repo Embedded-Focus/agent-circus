@@ -8,7 +8,7 @@ file = "install.sh"
 
 # Default versions. Keep them equal to the dependencies in package.json.
 [versions]
-pi = "1.11.0"
+pi = "1.12.0"
 pi-acp = "0.0.36"
 
 [commands]
