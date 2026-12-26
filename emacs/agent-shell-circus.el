@@ -1,6 +1,6 @@
 ;;; agent-shell-circus.el --- agent-shell integration for agent-circus -*- lexical-binding: t; -*-
 
-;; Version: 0.3.0
+;; Version: 0.4.0
 ;; Package-Requires: ((emacs "28.1"))
 ;; Keywords: agents, acp, agent-shell
 
@@ -18,6 +18,11 @@
 ;; prefix only; the per-agent defaults of agent-shell name the same
 ;; harnesses that ship in the sandbox image (opencode acp, pi-acp,
 ;; claude-agent-acp, codex-acp, vibe-acp).
+;;
+;; Maki is the exception: agent-shell does not know it, so this file adds
+;; it to `agent-shell-agent-configs'. Enable the `maki' harness in the
+;; agent-circus configuration, then run `agent-shell-circus-start-maki'
+;; or select Maki in the agent list of `agent-shell'.
 ;;
 ;; agent-circus mounts the project at /workspace inside the sandbox. If you
 ;; change the mount in `[msb.mounts]', change
@@ -224,11 +229,41 @@ doubled command makes the guest harness reject its arguments."
         "--log-file" "/tmp/agent-circus.log"
         "exec" "--acp" "--"))
 
+(defun agent-shell-circus-make-maki-config ()
+  "Return the agent-shell configuration for Maki.
+
+agent-shell has no built-in support for Maki. The `maki' harness must
+be enabled in the agent-circus configuration."
+  (agent-shell-make-agent-config
+   :identifier 'maki
+   :mode-line-name "Maki"
+   :buffer-name "Maki"
+   :shell-prompt "Maki> "
+   :shell-prompt-regexp "Maki> "
+   :welcome-function #'agent-shell-welcome-message
+   :client-maker (lambda (buffer)
+                   (agent-shell--make-acp-client
+                    :command "maki"
+                    :command-params '("acp")
+                    :context-buffer buffer))
+   :install-instructions "Enable `maki' in the agent-circus configuration."))
+
+(defun agent-shell-circus-start-maki ()
+  "Start a new Maki session in the project sandbox."
+  (interactive)
+  (agent-shell--dwim :config (agent-shell-circus-make-maki-config)
+                     :new-shell t))
+
 (with-eval-after-load 'agent-shell
   (setq acp-logging-enabled t)
   (setq agent-shell-command-prefix #'rpo/agent-shell-circus-runner)
   (setq agent-shell-path-resolver-function #'rpo/agent-shell-circus-resolve-path)
   (setq agent-shell-file-completion-enabled t)
+  ;; A function value computes the agent list itself and cannot take an
+  ;; entry; it must add `agent-shell-circus-make-maki-config' on its own.
+  (unless (functionp agent-shell-agent-configs)
+    (add-to-list 'agent-shell-agent-configs
+                 #'agent-shell-circus-make-maki-config t))
 
   ;; Bindings avoid upstream agent-shell-mode-map keys (C-c C-c/C-m/C-v/
   ;; C-t/C-o/C-s) and the compose-buffer keys (C-c C-p/C-k/C-h), as well

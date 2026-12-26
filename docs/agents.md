@@ -340,7 +340,11 @@ agent-circus exec --acp -- pi-acp
 agent-circus exec --acp -- opencode acp
 agent-circus exec --acp -- claude-agent-acp
 agent-circus exec --acp -- codex-acp
+agent-circus exec --acp -- maki acp
 ```
+
+Maki is not a default harness. Before you use the last command, add
+`maki` to `[harnesses] enabled` and configure a model provider for Maki.
 
 In ACP mode, agent-circus streams the session between your editor and the
 sandbox without a pseudo-terminal. Standard output carries only ACP
@@ -366,11 +370,11 @@ mount in the sandbox. The same code is available as a package in
 [`emacs/agent-shell-circus.el`](../emacs/agent-shell-circus.el); put it on
 your `load-path` and add `(require 'agent-shell-circus)` to your init file.
 
-The sandbox carries Pi, OpenCode, Claude Code, Codex, and Mistral Vibe. agent-shell
-knows the harness command for every agent it supports (for example
-`'("opencode" "acp")` for OpenCode); these defaults name the harnesses
-that ship in the sandbox image, so the runner returns the exec prefix
-only. API keys do not go into this configuration; agent-circus reads them
+By default, the sandbox carries Pi, OpenCode, Claude Code, Codex, and
+Mistral Vibe. agent-shell knows the harness command for every agent it
+supports (for example `'("opencode" "acp")` for OpenCode); these defaults
+name the harnesses that ship in the sandbox image, so the runner returns
+the exec prefix only. API keys do not go into this configuration; agent-circus reads them
 from `env_passthrough` on the host. The workspace guest path is fixed at
 `/workspace` and cannot be remounted elsewhere.
 The runner writes the agent-circus log to `/tmp/agent-circus.log`; see
@@ -380,6 +384,11 @@ For Mistral Vibe, [sign in once](#signing-in-to-mistral-vibe) and follow
 the optional authentication setup in the sample file. Then run
 `M-x agent-shell-mistral-start-vibe` to launch `vibe-acp` in the sandbox
 with your saved login.
+
+agent-shell has no built-in support for Maki, so the sample adds it to the
+agent list. Add `maki` to `[harnesses] enabled` and re-create the sandbox.
+Then run `M-x agent-shell-circus-start-maki`, or select Maki in the agent
+list of `M-x agent-shell`.
 
 ``` emacs-lisp
 (defvar rpo/agent-shell-circus-workspace-path "/workspace/"
@@ -424,13 +433,40 @@ doubled command makes the guest harness reject its arguments."
         "--log-file" "/tmp/agent-circus.log"
         "exec" "--acp" "--"))
 
+(defun agent-shell-circus-make-maki-config ()
+  "Return the agent-shell configuration for Maki.
+
+agent-shell has no built-in support for Maki. The `maki' harness must
+be enabled in the agent-circus configuration."
+  (agent-shell-make-agent-config
+   :identifier 'maki
+   :mode-line-name "Maki"
+   :buffer-name "Maki"
+   :shell-prompt "Maki> "
+   :shell-prompt-regexp "Maki> "
+   :welcome-function #'agent-shell-welcome-message
+   :client-maker (lambda (buffer)
+                   (agent-shell--make-acp-client
+                    :command "maki"
+                    :command-params '("acp")
+                    :context-buffer buffer))
+   :install-instructions "Enable `maki' in the agent-circus configuration."))
+
+(defun agent-shell-circus-start-maki ()
+  "Start a new Maki session in the project sandbox."
+  (interactive)
+  (agent-shell--dwim :config (agent-shell-circus-make-maki-config)
+                     :new-shell t))
+
 (use-package agent-shell
   :ensure t
   :config
   (setq acp-logging-enabled t)
   (setq agent-shell-command-prefix #'rpo/agent-shell-circus-runner)
   (setq agent-shell-path-resolver-function #'rpo/agent-shell-circus-resolve-path)
-  (setq agent-shell-file-completion-enabled t))
+  (setq agent-shell-file-completion-enabled t)
+  (add-to-list 'agent-shell-agent-configs
+               #'agent-shell-circus-make-maki-config t))
 ```
 
 Start the sandbox before the first session, or keep it running. `exec`
