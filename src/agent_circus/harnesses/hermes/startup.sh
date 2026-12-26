@@ -1,6 +1,6 @@
 #!/bin/sh
-# Proof of the Hermes startup hook, the basis for harnesses/hermes/startup.sh.
-# agent-circus runs it at each start of the sandbox, before the gateway.
+# Write the harness settings into the Hermes home. agent-circus runs this hook
+# at each start of the sandbox, before the gateway.
 set -eu
 umask 077
 

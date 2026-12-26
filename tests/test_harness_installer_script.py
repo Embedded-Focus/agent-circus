@@ -13,6 +13,7 @@ from harness_helpers import MINIMAL_HARNESS_TOML, builtin_selection, write_defin
 from agent_circus.harness import (
     BUILTIN_HARNESS_DIR,
     HarnessSource,
+    SelectedHarness,
     load_harness_definition,
 )
 from agent_circus.harness_installer import (
@@ -43,8 +44,6 @@ def test_install_script_passes_sh_syntax_check(builtins, name: str) -> None:
         definition = load_harness_definition(
             BUILTIN_HARNESS_DIR / name, HarnessSource.BUILT_IN
         )
-        from agent_circus.harness import SelectedHarness
-
         selected = SelectedHarness(
             definition=definition, versions=dict(definition.versions)
         )
@@ -80,8 +79,6 @@ def test_install_script_quotes_values(
     definition = load_harness_definition(
         tmp_path / "builtin" / "sample", HarnessSource.BUILT_IN
     )
-    from agent_circus.harness import SelectedHarness
-
     selected = SelectedHarness(
         definition=definition, versions=dict(definition.versions)
     )
@@ -117,8 +114,6 @@ def test_install_script_quotes_target_with_space(
     definition = load_harness_definition(
         tmp_path / "builtin" / "sample", HarnessSource.BUILT_IN
     )
-    from agent_circus.harness import SelectedHarness
-
     selected = SelectedHarness(
         definition=definition, versions=dict(definition.versions)
     )
@@ -204,8 +199,6 @@ def test_install_script_without_check_has_no_check_line(
     definition = load_harness_definition(
         tmp_path / "builtin" / "sample", HarnessSource.BUILT_IN
     )
-    from agent_circus.harness import SelectedHarness
-
     selected = SelectedHarness(
         definition=definition, versions=dict(definition.versions)
     )

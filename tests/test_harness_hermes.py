@@ -21,14 +21,14 @@ PUBLIC_URL = "https://box.example.ts.net:8443"
 def _settings(
     *,
     model: str = "model-a",
-    public_url: str = f"{PUBLIC_URL}/",
+    public_url: str | None = f"{PUBLIC_URL}/",
     password: str = "webapp-password",
     api_key: str | None = None,
 ) -> dict[str, str]:
     """Build the harness setting environment for one hook run.
 
     :param model: Value of ``HARNESS_SETTING_MODEL``.
-    :param public_url: Value of ``HARNESS_SETTING_PUBLIC_URL``.
+    :param public_url: Optional value of ``HARNESS_SETTING_PUBLIC_URL``.
     :param password: Value of ``HARNESS_SETTING_WEBAPP_PASSWORD``.
     :param api_key: Optional ``HARNESS_SETTING_MODEL_API_KEY``.
     :returns: Environment variable mapping for the hook.
@@ -36,9 +36,10 @@ def _settings(
     settings = {
         "HARNESS_SETTING_MODEL_BASE_URL": BASE_URL,
         "HARNESS_SETTING_MODEL": model,
-        "HARNESS_SETTING_PUBLIC_URL": public_url,
         "HARNESS_SETTING_WEBAPP_PASSWORD": password,
     }
+    if public_url is not None:
+        settings["HARNESS_SETTING_PUBLIC_URL"] = public_url
     if api_key is not None:
         settings["HARNESS_SETTING_MODEL_API_KEY"] = api_key
     return settings
@@ -263,6 +264,29 @@ def test_startup_public_url_wins_over_daemon_url(hook: HermesHook) -> None:
     config = hook.config_sets()
     assert ("webapp.public_url", PUBLIC_URL) in config
     assert ("webapp.public_url", "http://daemon.example:9120") not in config
+
+
+def test_startup_daemon_url_used_without_public_url_setting(
+    hook: HermesHook,
+) -> None:
+    result = hook.run(
+        _settings(public_url=None),
+        extra_env={"HARNESS_DAEMON_URL_HERMES": "http://daemon.example:9120/"},
+    )
+
+    assert result.returncode == 0, result.stderr
+    config = hook.config_sets()
+    assert ("webapp.public_url", "http://daemon.example:9120") in config
+
+
+def test_startup_without_public_url_writes_no_webapp_public_url(
+    hook: HermesHook,
+) -> None:
+    result = hook.run(_settings(public_url=None))
+
+    assert result.returncode == 0, result.stderr
+    config = hook.config_sets()
+    assert not any(key == "webapp.public_url" for key, _ in config)
 
 
 def test_startup_api_key_sets_key_env_and_survives_missing_host_variable(

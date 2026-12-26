@@ -17,11 +17,12 @@ updates the matching ``package.json`` ``dependencies`` entry (npm) or
 ``pyproject.toml`` ``dependencies`` entry (PyPI) and regenerates the
 lockfile with ``npm install --package-lock-only --ignore-scripts
 --no-audit --no-fund`` in the definition folder (npm) or ``uv lock``
-(PyPI). A GitHub harness pin instead writes the version and commit to
-the ``commit`` file. The ``commit`` file holds one line:
-``<version> <commit>``. A GitHub pin has no lockfile. Those commands run
-no package code. Without ``npm`` or ``uv`` on ``PATH``, ``--apply`` stops
-before a harness change that needs the missing tool. The updater applies
+(PyPI). Those commands run no package code. A GitHub harness pin instead
+writes the version and commit to the ``commit`` file. The ``commit``
+file holds one line:
+``<version> <commit>``. A GitHub pin has no lockfile. Without ``npm`` or
+``uv`` on ``PATH``, ``--apply`` stops before a harness change that needs
+the missing tool. The updater applies
 one harness folder at a time; a failed version edit or lockfile refresh
 restores that folder's files and stops, so a retry applies the change
 again and the folders after the failure are untouched. The restore also

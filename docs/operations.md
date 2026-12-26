@@ -67,12 +67,13 @@ for each outdated harness, its `harness.toml` `[versions]`, its
 manifest, and its lockfile. An npm harness gets `package.json` and a
 `package-lock.json` regenerated with `npm install --package-lock-only
 --ignore-scripts --no-audit --no-fund`; the PyPI-based `mistral-vibe`
-gets `pyproject.toml` and a `uv.lock` regenerated with `uv lock`. A
-GitHub release harness gets the release commit in the file `commit`.
-That file has one line: the version, a space, and the commit. A GitHub
-pin has no lockfile, and `--apply` calls neither npm nor uv for it. The
-latest release tag must be a version tag such as `v1.1.1`. A date tag
-such as `v2026.9.24` fails the pin. Those commands run no package code.
+gets `pyproject.toml` and a `uv.lock` regenerated with `uv lock`.
+Those commands run no package code. A GitHub release harness gets the
+release commit in the file `commit`. That file has one line: the
+version, a space, and the commit. A GitHub pin has no lockfile, and
+`--apply` calls neither npm nor uv for it. The latest release tag must
+be a version tag such as `v1.1.1`. A date tag such as `v2026.9.24`
+fails the pin.
 The updater applies one harness folder at a time; a failed version edit
 or lockfile refresh restores that definition's files and stops, so a
 retry applies the change again and the folders after the failure are
