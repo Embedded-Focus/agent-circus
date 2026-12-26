@@ -20,9 +20,12 @@ lockfile with ``npm install --package-lock-only --ignore-scripts
 (PyPI). Those commands run no package code. A GitHub harness pin instead
 writes the version and commit to the ``commit`` file. The ``commit``
 file holds one line:
-``<version> <commit>``. A GitHub pin has no lockfile. Without ``npm`` or
-``uv`` on ``PATH``, ``--apply`` stops before a harness change that needs
-the missing tool. The updater applies
+``<version> <commit>``. A GitHub release pin writes the version and the
+``sha256sums.txt`` file for the release assets in
+:attr:`HarnessPin.assets`; the checksums come from the release's own
+``sha256sums.txt``. GitHub and GitHub release pins have no lockfile.
+Without ``npm`` or ``uv`` on ``PATH``, ``--apply`` stops before a harness
+change that needs the missing tool. The updater applies
 one harness folder at a time; a failed version edit or lockfile refresh
 restores that folder's files and stops, so a retry applies the change
 again and the folders after the failure are untouched. The restore also
@@ -132,19 +135,22 @@ class HarnessPin:
         ``harness.toml``.
     :param package: Package name of the version key, in the harness
         ``package.json`` ``dependencies`` (npm) or ``pyproject.toml``
-        ``dependencies`` (PyPI). For ``"github"`` this is the repository
-        as ``"owner/repo"``.
+        ``dependencies`` (PyPI). For ``"github"`` and
+        ``"github-release"`` this is the repository as ``"owner/repo"``.
     :param definition_dir: Folder that holds ``harness.toml``, the
         manifest files, and the lockfile.
     :param registry: Where the package is resolved: ``"npm"``, ``"pypi"``,
-        or ``"github"``.
+        ``"github"``, or ``"github-release"``.
+    :param assets: Release asset file name templates for
+        ``"github-release"``; each template can contain ``{version}``.
     """
 
     harness: str
     version_key: str
     package: str
     definition_dir: Path
-    registry: Literal["npm", "pypi", "github"] = "npm"
+    registry: Literal["npm", "pypi", "github", "github-release"] = "npm"
+    assets: tuple[str, ...] = ()
 
     @property
     def name(self) -> str:
@@ -462,25 +468,35 @@ def _set_pyproject_dependency(text: str, package: str, new_version: str) -> str:
 
 
 def apply_harness_version(
-    pin: HarnessPin, new_version: str, commit: str | None = None
+    pin: HarnessPin,
+    new_version: str,
+    commit: str | None = None,
+    checksums: str | None = None,
 ) -> list[Path]:
     """Write a new harness version to ``harness.toml`` and its manifest.
 
     The lockfile is not touched here; :func:`refresh_harness_lockfile`
     regenerates it after all file edits. The second file is
     ``package.json`` for an npm harness, ``pyproject.toml`` for a PyPI
-    harness, and ``commit`` for a GitHub harness. A GitHub pin writes one
-    line to ``commit``: the version, a space, and the commit.
+    harness, ``commit`` for a GitHub harness, and ``sha256sums.txt`` for
+    a GitHub release harness. A GitHub pin writes one line to ``commit``:
+    the version, a space, and the commit. A GitHub release pin writes
+    *checksums* to ``sha256sums.txt``.
 
     :param pin: Harness pin to update.
     :param new_version: Replacement version string.
-    :param commit: Commit SHA for a GitHub pin; ignored for npm and PyPI.
+    :param commit: Commit SHA for a GitHub pin; ignored for npm, PyPI,
+        and GitHub release pins.
+    :param checksums: ``sha256sums.txt`` text for a GitHub release pin;
+        ignored for npm, PyPI, and GitHub pins.
     :returns: The two changed file paths.
-    :raises ValueError: If a file or key is missing, or a GitHub pin has
-        no commit.
+    :raises ValueError: If a file or key is missing, a GitHub pin has no
+        commit, or a GitHub release pin has no checksums.
     """
     if pin.registry == "github" and not commit:
         raise ValueError(f"GitHub pin {pin.name!r} needs a commit")
+    if pin.registry == "github-release" and not checksums:
+        raise ValueError(f"GitHub release pin {pin.name!r} needs checksums")
     toml_path = pin.definition_dir / "harness.toml"
     toml_path.write_text(
         _set_versions_table_value(
@@ -493,6 +509,11 @@ def apply_harness_version(
         commit_path = pin.definition_dir / "commit"
         commit_path.write_text(f"{new_version} {commit}\n", encoding="utf-8")
         return [toml_path, commit_path]
+    if pin.registry == "github-release":
+        assert checksums is not None
+        sums_path = pin.definition_dir / "sha256sums.txt"
+        sums_path.write_text(checksums, encoding="utf-8")
+        return [toml_path, sums_path]
     if pin.registry == "pypi":
         manifest_path = pin.definition_dir / "pyproject.toml"
         manifest_path.write_text(
@@ -515,12 +536,14 @@ def apply_harness_version(
 #: Files of a harness definition folder that ``--apply`` touches, per
 #: registry: the version file, the manifest, and the lockfile. A GitHub
 #: harness has the ``commit`` file instead of a manifest and a lockfile.
+#: A GitHub release harness has the ``sha256sums.txt`` file instead.
 #: The updater snapshots and restores them, so a failed edit or refresh
 #: leaves the folder as it was.
 HARNESS_FOLDER_FILES: dict[str, tuple[str, ...]] = {
     "npm": ("harness.toml", "package.json", "package-lock.json"),
     "pypi": ("harness.toml", "pyproject.toml", "uv.lock"),
     "github": ("harness.toml", "commit"),
+    "github-release": ("harness.toml", "sha256sums.txt"),
 }
 
 
@@ -556,7 +579,8 @@ def snapshot_harness_folder(folder: Path, registry: str) -> dict[Path, bytes | N
     untouched.
 
     :param folder: Definition folder.
-    :param registry: ``"npm"``, ``"pypi"``, or ``"github"``.
+    :param registry: ``"npm"``, ``"pypi"``, ``"github"``, or
+        ``"github-release"``.
     :returns: File path -> content, or ``None`` for a missing file.
     """
     snapshot: dict[Path, bytes | None] = {}
@@ -592,12 +616,13 @@ def apply_and_refresh_folder(
     half-edited folder whose lockfile no longer matches its manifest.
     The restore covers file I/O errors too: a missing or unreadable
     manifest raises :class:`OSError` mid-edit, after ``harness.toml``
-    was already rewritten. A GitHub folder has no lockfile, so the
-    refresh is skipped.
+    was already rewritten. A GitHub or GitHub release folder has no
+    lockfile, so the refresh is skipped.
 
     :param results: Report produced by :func:`build_report`.
     :param folder: Definition folder.
-    :param registry: ``"npm"``, ``"pypi"``, or ``"github"``.
+    :param registry: ``"npm"``, ``"pypi"``, ``"github"``, or
+        ``"github-release"``.
     :returns: The changed file paths; empty when the folder failed and
         was restored.
     :raises ValueError: If a version edit or a lockfile refresh fails,
@@ -608,7 +633,7 @@ def apply_and_refresh_folder(
     snapshot = snapshot_harness_folder(folder, registry)
     try:
         changed_files = apply_harness_folder(results, folder)
-        if registry != "github":
+        if registry not in ("github", "github-release"):
             refresh_harness_lockfile(folder, registry)
     except (ValueError, OSError):
         restore_harness_folder(snapshot)
@@ -628,6 +653,22 @@ def fetch_latest_tag(gh: Github, repo: str) -> str:
     return gh.get_repo(repo).get_latest_release().tag_name
 
 
+def _fetch_latest_version_tag(gh: Github, repo: str) -> str:
+    """Return the latest release tag after checking its version shape.
+
+    :param gh: Authenticated or anonymous GitHub client.
+    :param repo: Repository as ``"owner/repo"``.
+    :returns: Latest release tag, for example ``v1.1.1``.
+    :raises ValueError: If the latest release tag is not a version tag.
+    :raises GithubException: If the repository or its latest release
+        cannot be resolved.
+    """
+    tag = fetch_latest_tag(gh, repo)
+    if not isinstance(tag, str) or re.fullmatch(r"v\d{1,3}\.\d+\.\d+", tag) is None:
+        raise ValueError(f"The latest release {tag!r} of {repo} is not a version tag")
+    return tag
+
+
 def fetch_latest_github_release(gh: Github, repo: str) -> tuple[str, str]:
     """Return the latest GitHub release version and commit for *repo*.
 
@@ -642,11 +683,54 @@ def fetch_latest_github_release(gh: Github, repo: str) -> tuple[str, str]:
     :raises GithubException: If the repository, its latest release, or
         the tag commit cannot be resolved.
     """
-    tag = fetch_latest_tag(gh, repo)
-    if not isinstance(tag, str) or re.fullmatch(r"v\d{1,3}\.\d+\.\d+", tag) is None:
-        raise ValueError(f"The latest release {tag!r} of {repo} is not a version tag")
+    tag = _fetch_latest_version_tag(gh, repo)
     commit = gh.get_repo(repo).get_commit(tag).sha
     return normalize_tag(tag, "v"), commit
+
+
+def fetch_latest_github_checksums(gh: Github, pin: HarnessPin) -> tuple[str, str]:
+    """Return the latest release version and ``sha256sums.txt`` for *pin*.
+
+    Reads the release tag, downloads the release's ``sha256sums.txt``,
+    and keeps one line for each asset of *pin*. Each asset template is
+    formatted with the version. The returned lines are sorted by file
+    name and use the sha256sum format (``<64 hex digits>  <file name>``).
+
+    :param gh: Authenticated or anonymous GitHub client.
+    :param pin: GitHub release harness pin to resolve.
+    :returns: A tuple ``(version, checksums)``. The version has no ``v``
+        prefix; *checksums* ends with a newline.
+    :raises ValueError: If the latest release tag is not a version tag,
+        or an asset has no checksum line in the release file.
+    :raises urllib.error.URLError: If the checksum download fails.
+    :raises GithubException: If the repository or its latest release
+        cannot be resolved.
+    """
+    tag = _fetch_latest_version_tag(gh, pin.package)
+    version = normalize_tag(tag, "v")
+    url = (
+        f"https://github.com/{pin.package}/releases/download/"
+        f"{urllib.parse.quote(tag)}/sha256sums.txt"
+    )
+    with urllib.request.urlopen(url, timeout=30) as response:
+        text = response.read().decode("utf-8")
+    sums: dict[str, str] = {}
+    for line in text.splitlines():
+        match = re.fullmatch(r"([0-9a-f]{64})\s+(.+)", line.strip())
+        if match is not None:
+            sums[match.group(2)] = match.group(1)
+    entries: list[tuple[str, str]] = []
+    for template in pin.assets:
+        name = template.format(version=version)
+        digest = sums.get(name)
+        if digest is None:
+            raise ValueError(
+                f"The release {tag!r} of {pin.package} has no checksum for {name}"
+            )
+        entries.append((name, digest))
+    entries.sort(key=lambda entry: entry[0])
+    checksums = "".join(f"{digest}  {name}\n" for name, digest in entries)
+    return version, checksums
 
 
 # Registry endpoint and anonymous token issuer for GHCR, keyed by registry
@@ -782,17 +866,24 @@ def fetch_latest_harness_version(pin: HarnessPin) -> str:
 
     This lookup covers npm and PyPI pins. A GitHub pin has no registry
     version lookup here; use :func:`fetch_latest_github_release` for it.
+    A GitHub release pin uses :func:`fetch_latest_github_checksums`.
 
     :param pin: Harness pin; :attr:`HarnessPin.registry` picks the lookup.
     :returns: Latest published version string.
-    :raises ValueError: If the pin uses the ``"github"`` registry or the
-        registry response does not contain a version.
+    :raises ValueError: If the pin uses the ``"github"`` or
+        ``"github-release"`` registry, or the registry response does not
+        contain a version.
     :raises urllib.error.URLError: If the registry request fails.
     """
     if pin.registry == "github":
         raise ValueError(
             f"Harness pin {pin.name!r} uses the GitHub registry; use "
             "fetch_latest_github_release instead"
+        )
+    if pin.registry == "github-release":
+        raise ValueError(
+            f"Harness pin {pin.name!r} uses the github-release registry; use "
+            "fetch_latest_github_checksums instead"
         )
     if pin.registry == "pypi":
         return fetch_latest_pypi_version(pin.package)
@@ -868,6 +959,8 @@ class PinResult:
     :param error: Error message from a failed lookup, if any.
     :param commit: Latest commit SHA for a GitHub harness pin, or
         ``None``.
+    :param checksums: ``sha256sums.txt`` text for a GitHub release
+        harness pin, or ``None``.
     """
 
     pin: VersionPin | HarnessPin
@@ -876,6 +969,7 @@ class PinResult:
     latest: str | None = None
     error: str | None = None
     commit: str | None = None
+    checksums: str | None = None
 
     @property
     def name(self) -> str:
@@ -916,9 +1010,12 @@ def build_report(gh: Github) -> list[PinResult]:
     for pin in HARNESS_PINS:
         current = read_current_harness_version(pin)
         commit: str | None = None
+        checksums: str | None = None
         try:
             if pin.registry == "github":
                 latest, commit = fetch_latest_github_release(gh, pin.package)
+            elif pin.registry == "github-release":
+                latest, checksums = fetch_latest_github_checksums(gh, pin)
             else:
                 latest = fetch_latest_harness_version(pin)
         except (GithubException, urllib.error.URLError, ValueError) as e:
@@ -933,6 +1030,7 @@ def build_report(gh: Github) -> list[PinResult]:
                 current=current,
                 latest=latest,
                 commit=commit,
+                checksums=checksums,
             )
         )
     return results
@@ -998,7 +1096,9 @@ def apply_harness_folder(results: list[PinResult], folder: Path) -> list[Path]:
         assert result.latest is not None
         if pin.definition_dir == folder:
             changed_files.extend(
-                apply_harness_version(pin, result.latest, result.commit)
+                apply_harness_version(
+                    pin, result.latest, result.commit, result.checksums
+                )
             )
     return changed_files
 
@@ -1049,7 +1149,8 @@ def ensure_lockfile_tools_available(results: list[PinResult]) -> None:
 
     Base image pins need neither tool. Only a harness update with a
     lockfile does, because it refreshes the harness lockfile: npm pins
-    need npm, PyPI pins need uv. GitHub pins need neither tool.
+    need npm, PyPI pins need uv. GitHub and GitHub release pins need
+    neither tool.
 
     :param results: Report produced by :func:`build_report`.
     :raises typer.Exit: With code 1 when a needed tool is missing and at

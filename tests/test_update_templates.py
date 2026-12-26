@@ -35,6 +35,7 @@ from update_templates import (
     ensure_lockfile_tools_available,
     fetch_latest_docker_digest,
     fetch_latest_github_asset_sha256,
+    fetch_latest_github_checksums,
     fetch_latest_github_release,
     fetch_latest_harness_version,
     fetch_latest_npm_version,
@@ -1469,3 +1470,284 @@ def test_build_report_catches_github_error_for_harness_pin(
     assert "Not Found" in harness_results[0].error
     assert harness_results[1].error is None
     assert harness_results[1].latest == "2.1.0"
+
+
+def _write_github_release_harness_definition(
+    tmp_path: Path, version: str, checksums: str = "0" * 64 + "  old.tar.gz\n"
+) -> Path:
+    """Write a minimal GitHub release harness definition for *tmp_path*.
+
+    :param tmp_path: Test folder that receives ``demo-harness/``.
+    :param version: Version pinned in ``harness.toml``.
+    :param checksums: Initial text of ``sha256sums.txt``.
+    :returns: The definition folder.
+    """
+    definition = tmp_path / "demo-harness"
+    definition.mkdir()
+    (definition / "harness.toml").write_text(
+        f'name = "demo-harness"\n# Default versions.\n[versions]\ndemo = "{version}"\n',
+        encoding="utf-8",
+    )
+    (definition / "sha256sums.txt").write_text(checksums, encoding="utf-8")
+    return definition
+
+
+def _github_release_pin(definition: Path) -> HarnessPin:
+    """Build a GitHub release harness pin for *definition*."""
+    return HarnessPin(
+        harness="demo-harness",
+        version_key="demo",
+        package="tontinton/maki",
+        registry="github-release",
+        assets=(
+            "maki-v{version}-x86_64-unknown-linux-musl.tar.gz",
+            "maki-v{version}-aarch64-unknown-linux-musl.tar.gz",
+        ),
+        definition_dir=definition,
+    )
+
+
+def _checksum_response(monkeypatch: pytest.MonkeyPatch, text: str) -> MagicMock:
+    """Patch ``urlopen`` to return *text*; returns the mock."""
+    response = MagicMock()
+    response.__enter__.return_value = response
+    response.read.return_value = text.encode("utf-8")
+    urlopen = MagicMock(return_value=response)
+    monkeypatch.setattr("update_templates.urllib.request.urlopen", urlopen)
+    return urlopen
+
+
+def test_fetch_latest_github_checksums_keeps_requested_assets_sorted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    gh = MagicMock()
+    gh.get_repo.return_value.get_latest_release.return_value.tag_name = "v1.2.3"
+    pin = _github_release_pin(tmp_path)
+    release_text = (
+        f"{'b' * 64}  maki-v1.2.3-x86_64-unknown-linux-musl.tar.gz\n"
+        f"{'c' * 64}  maki-v1.2.3-windows-x86_64.zip\n"
+        f"{'d' * 64}  maki-v1.2.3-aarch64-unknown-linux-musl.tar.gz\n"
+    )
+    urlopen = _checksum_response(monkeypatch, release_text)
+
+    version, checksums = fetch_latest_github_checksums(gh, pin)
+
+    assert version == "1.2.3"
+    assert checksums == (
+        f"{'d' * 64}  maki-v1.2.3-aarch64-unknown-linux-musl.tar.gz\n"
+        f"{'b' * 64}  maki-v1.2.3-x86_64-unknown-linux-musl.tar.gz\n"
+    )
+    assert urlopen.call_args.args[0] == (
+        "https://github.com/tontinton/maki/releases/download/v1.2.3/sha256sums.txt"
+    )
+
+
+def test_fetch_latest_github_checksums_rejects_a_missing_asset(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    gh = MagicMock()
+    gh.get_repo.return_value.get_latest_release.return_value.tag_name = "v1.2.3"
+    pin = _github_release_pin(tmp_path)
+    _checksum_response(
+        monkeypatch,
+        f"{'b' * 64}  maki-v1.2.3-x86_64-unknown-linux-musl.tar.gz\n",
+    )
+
+    with pytest.raises(
+        ValueError,
+        match=re.escape("maki-v1.2.3-aarch64-unknown-linux-musl.tar.gz"),
+    ) as excinfo:
+        fetch_latest_github_checksums(gh, pin)
+    assert "v1.2.3" in str(excinfo.value)
+
+
+def test_fetch_latest_github_checksums_rejects_a_date_tag(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    gh = MagicMock()
+    gh.get_repo.return_value.get_latest_release.return_value.tag_name = "v2026.9.24"
+    pin = _github_release_pin(tmp_path)
+    urlopen = MagicMock()
+    monkeypatch.setattr("update_templates.urllib.request.urlopen", urlopen)
+
+    with pytest.raises(
+        ValueError,
+        match=re.escape(
+            "The latest release 'v2026.9.24' of tontinton/maki is not a version tag"
+        ),
+    ):
+        fetch_latest_github_checksums(gh, pin)
+    urlopen.assert_not_called()
+
+
+def test_apply_github_release_harness_version_updates_toml_and_sha256sums(
+    tmp_path: Path,
+) -> None:
+    definition = _write_github_release_harness_definition(tmp_path, "1.0.0")
+    pin = _github_release_pin(definition)
+    checksums = f"{'a' * 64}  asset.tar.gz\n"
+
+    changed = apply_harness_version(pin, "1.1.0", checksums=checksums)
+
+    assert read_current_harness_version(pin) == "1.1.0"
+    assert (definition / "sha256sums.txt").read_text(encoding="utf-8") == checksums
+    assert sorted(changed) == sorted(
+        [definition / "harness.toml", definition / "sha256sums.txt"]
+    )
+
+
+def test_apply_github_release_harness_version_requires_checksums(
+    tmp_path: Path,
+) -> None:
+    original = f"{'0' * 64}  old.tar.gz\n"
+    definition = _write_github_release_harness_definition(tmp_path, "1.0.0", original)
+    pin = _github_release_pin(definition)
+
+    with pytest.raises(ValueError, match="checksums"):
+        apply_harness_version(pin, "1.1.0")
+
+    assert read_current_harness_version(pin) == "1.0.0"
+    assert (definition / "sha256sums.txt").read_text(encoding="utf-8") == original
+
+
+def test_apply_and_refresh_updates_github_release_pin_without_lockfile_tools(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    definition = _write_github_release_harness_definition(tmp_path, "1.0.0")
+    pin = _github_release_pin(definition)
+    checksums = f"{'a' * 64}  asset.tar.gz\n"
+    result = PinResult(
+        pin=pin,
+        kind="harness",
+        current="1.0.0",
+        latest="1.1.0",
+        checksums=checksums,
+    )
+    monkeypatch.setattr("update_templates.shutil.which", lambda name: None)
+
+    def must_not_run(argv, cwd=None, check=False):
+        raise AssertionError("lockfile refresh ran for a GitHub release pin")
+
+    monkeypatch.setattr("update_templates.subprocess.run", must_not_run)
+
+    ensure_lockfile_tools_available([result])
+    changed = apply_and_refresh([result])
+
+    assert read_current_harness_version(pin) == "1.1.0"
+    assert (definition / "sha256sums.txt").read_text(encoding="utf-8") == checksums
+    assert sorted(changed) == sorted(
+        [definition / "harness.toml", definition / "sha256sums.txt"]
+    )
+
+
+def test_apply_and_refresh_restores_a_failed_github_release_edit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    original = f"{'0' * 64}  old.tar.gz\n"
+    definition = _write_github_release_harness_definition(tmp_path, "1.0.0", original)
+    pin = _github_release_pin(definition)
+    new_checksums = f"{'a' * 64}  asset.tar.gz\n"
+    result = PinResult(
+        pin=pin,
+        kind="harness",
+        current="1.0.0",
+        latest="1.1.0",
+        checksums=new_checksums,
+    )
+    original_write_text = Path.write_text
+
+    def failing_write_text(self, data, *args, **kwargs):
+        if self.name == "sha256sums.txt" and data == new_checksums:
+            raise OSError("disk full")
+        return original_write_text(self, data, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "write_text", failing_write_text)
+
+    with pytest.raises(OSError, match="disk full"):
+        apply_and_refresh([result])
+
+    assert read_current_harness_version(pin) == "1.0.0"
+    assert (definition / "sha256sums.txt").read_text(encoding="utf-8") == original
+
+
+def test_build_report_fills_the_github_release_checksums(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    definition = _write_github_release_harness_definition(tmp_path, "1.0.0")
+    pin = _github_release_pin(definition)
+    monkeypatch.setattr("update_templates.HARNESS_PINS", [pin])
+    monkeypatch.setattr(
+        "update_templates.fetch_latest_version",
+        lambda gh, pin: read_current_version(pin.file.read_text(), pin),
+    )
+    gh = MagicMock()
+    gh.get_repo.return_value.get_latest_release.return_value.tag_name = "v1.1.1"
+    _checksum_response(
+        monkeypatch,
+        f"{'a' * 64}  maki-v1.1.1-aarch64-unknown-linux-musl.tar.gz\n"
+        f"{'b' * 64}  maki-v1.1.1-x86_64-unknown-linux-musl.tar.gz\n",
+    )
+
+    harness_results = build_report(gh)[len(BASE_IMAGE_PINS) :]
+
+    assert len(harness_results) == 1
+    assert harness_results[0].latest == "1.1.1"
+    assert harness_results[0].commit is None
+    assert harness_results[0].checksums == (
+        f"{'a' * 64}  maki-v1.1.1-aarch64-unknown-linux-musl.tar.gz\n"
+        f"{'b' * 64}  maki-v1.1.1-x86_64-unknown-linux-musl.tar.gz\n"
+    )
+
+
+@pytest.mark.parametrize("failure", ["missing_asset", "download_error"])
+def test_build_report_marks_a_failed_github_release_pin_and_continues(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str
+) -> None:
+    (tmp_path / "gh").mkdir()
+    (tmp_path / "npm").mkdir()
+    release_pin = _github_release_pin(
+        _write_github_release_harness_definition(tmp_path / "gh", "1.0.0")
+    )
+    npm_pin = HarnessPin(
+        harness="demo-harness",
+        version_key="demo",
+        package="demo-pkg",
+        definition_dir=_write_harness_definition(tmp_path / "npm", "2.0.0"),
+    )
+    monkeypatch.setattr("update_templates.HARNESS_PINS", [release_pin, npm_pin])
+    monkeypatch.setattr(
+        "update_templates.fetch_latest_version",
+        lambda gh, pin: read_current_version(pin.file.read_text(), pin),
+    )
+    monkeypatch.setattr(
+        "update_templates.fetch_latest_harness_version", lambda pin: "2.1.0"
+    )
+    gh = MagicMock()
+    gh.get_repo.return_value.get_latest_release.return_value.tag_name = "v1.1.1"
+    if failure == "download_error":
+
+        def failing_urlopen(url, timeout=None):
+            raise urllib.error.URLError("offline")
+
+        monkeypatch.setattr("update_templates.urllib.request.urlopen", failing_urlopen)
+    else:
+        _checksum_response(
+            monkeypatch,
+            f"{'a' * 64}  maki-v1.1.1-x86_64-unknown-linux-musl.tar.gz\n",
+        )
+
+    harness_results = build_report(gh)[len(BASE_IMAGE_PINS) :]
+
+    assert len(harness_results) == 2
+    assert harness_results[0].error is not None
+    assert harness_results[0].latest is None
+    assert harness_results[1].error is None
+    assert harness_results[1].latest == "2.1.0"
+
+
+def test_fetch_latest_harness_version_rejects_github_release_pins(
+    tmp_path: Path,
+) -> None:
+    pin = _github_release_pin(tmp_path)
+    with pytest.raises(ValueError, match="github-release"):
+        fetch_latest_harness_version(pin)
