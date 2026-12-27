@@ -202,7 +202,8 @@ Each project needs its own bot. Telegram rejects two gateways with the same
 token.
 
 The bot answers and the scheduled jobs run only while the sandbox runs.
-Run `agent-circus exec -- hermes cron status` to see the scheduled jobs.
+Run `agent-circus exec -- hermes cron list` to see the scheduled jobs. Run
+`agent-circus exec -- hermes cron status` to see if the scheduler runs.
 
 Platforms that connect out, such as Email, Mattermost, and Matrix, are not
 tested. Platforms that need a public address (Teams, LINE, SMS, WhatsApp
