@@ -39,7 +39,7 @@ dependencies = [
     "packaging>=24.0",
     "pygithub>=2.11.0",
     "tomli-w>=1.2.0",
-    "typer>=0.21.1",
+    "typer>=0.29.5",
 ]
 
 [project.urls]
@@ -73,8 +73,8 @@ dev = [
     "importlib-resources>=5.10",
     "pre-commit>=4.5.1",
     "pytest>=9.0",
-    "ruff>=0.17.7",
-    "ty>=1.4.0",
+    "ruff>=0.17.8",
+    "ty>=1.5.0",
 ]
 
 [tool.pytest.ini_options]
