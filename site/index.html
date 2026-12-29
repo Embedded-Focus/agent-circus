@@ -1,0 +1,262 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>agent-circus: run AI coding agents in micro-VMs</title>
+<meta name="description" content="agent-circus runs Claude Code, Codex, Pi, and other coding agents in a small virtual machine for each project. Open source, for Linux with KVM.">
+<meta name="theme-color" content="#ffffff" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#101c2e" media="(prefers-color-scheme: dark)">
+<script>
+  // Runs before the first paint, so that a saved choice does not flash.
+  try {
+    const saved = localStorage.getItem("theme");
+    if (saved === "light" || saved === "dark") document.documentElement.dataset.theme = saved;
+  } catch {}
+</script>
+<link rel="canonical" href="https://agent-circus.dev/">
+<link rel="icon" type="image/png" href="media/favicon.png">
+<link rel="preload" href="fonts/bricolage-grotesque-latin-700-normal.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="preload" href="fonts/figtree-latin-400-normal.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="stylesheet" href="style.css">
+<script src="site.js" defer></script>
+</head>
+<body>
+<a class="skip" href="#main">Skip to content</a>
+
+<header class="top wrap">
+  <a class="brand" href="/">agent-circus</a>
+  <nav aria-label="Main">
+    <a href="#show">Video</a>
+    <a href="#acts">Program</a>
+    <a href="#start">Get started</a>
+    <a href="https://github.com/Embedded-Focus/agent-circus/blob/main/docs/README.md">Docs</a>
+    <a href="https://github.com/Embedded-Focus/agent-circus">GitHub</a>
+  </nav>
+  <button type="button" class="theme" id="theme" hidden>
+    <svg class="moon" viewBox="0 0 24 24" width="22" height="22" aria-hidden="true"><path d="M20 14.5A8.5 8.5 0 0 1 9.5 4a8.5 8.5 0 1 0 10.5 10.5z"/></svg>
+    <svg class="sun" viewBox="0 0 24 24" width="22" height="22" aria-hidden="true"><circle cx="12" cy="12" r="4.2"/><path d="M12 2.5v2.5M12 19v2.5M2.5 12H5M19 12h2.5M5.3 5.3l1.8 1.8M16.9 16.9l1.8 1.8M5.3 18.7l1.8-1.8M16.9 7.1l1.8-1.8"/></svg>
+  </button>
+</header>
+
+<main id="main">
+  <section class="hero wrap">
+    <h1>
+      <span>Let the agents perform.</span>
+      <span>Keep them in the ring.</span>
+    </h1>
+    <img class="logo" src="media/logo.webp" width="720" height="802" alt="A red and white circus tent with three small robots in the ring">
+    <div class="pitch">
+      <p>agent-circus runs Claude Code, Codex, Pi, and other coding agents in a small virtual machine for each project. One command starts it.</p>
+      <div class="cmd">
+        <code>uvx agent-circus up</code>
+        <button type="button" data-copy="uvx agent-circus up">Copy</button>
+      </div>
+      <p class="needs"><strong>All you need is Linux with KVM and <a href="https://docs.astral.sh/uv/getting-started/installation/">uv</a>.</strong></p>
+      <p class="soon">macOS support is coming soon. Free and open source.</p>
+    </div>
+  </section>
+
+  <section class="show" id="show" aria-labelledby="show-h">
+    <h2 id="show-h">The main attraction</h2>
+    <p class="lede">An agent writes tests inside the sandbox. The new file appears on the host.</p>
+    <div class="stage" id="stage">
+      <!-- Placeholder: converted from assets/demo.gif. Replace demo.mp4 and
+           demo-poster.webp with the recording of workflow.tape for 3.1.0. -->
+      <video controls muted playsinline preload="none" width="1200" height="720" poster="media/demo-poster.webp"
+             aria-label="Terminal recording without sound, 39 seconds" aria-describedby="show-text">
+        <source src="media/demo.mp4" type="video/mp4">
+        <a href="media/demo.mp4">Download the video</a>
+      </video>
+      <div class="curtain left" aria-hidden="true"></div>
+      <div class="curtain right" aria-hidden="true"></div>
+    </div>
+    <p class="caption" id="show-text"><code>agent-circus up</code> boots the sandbox. <code>agent-circus exec</code> starts Pi, which writes tests for a small Python function and runs them. Back on the host, the test file is there. The wait for the agent is cut.</p>
+  </section>
+
+  <section class="why wrap" aria-labelledby="why-h">
+    <div class="why-text">
+      <h2 id="why-h">Why a ring?</h2>
+      <p>A coding agent runs shell commands with the rights of your user account. It can reach every file that you can reach.</p>
+      <p>agent-circus moves the agent into a virtual machine with its own Linux kernel. The agent gets your project and the things you choose to share.</p>
+    </div>
+    <div class="ringside">
+      <div class="ring">
+        <div class="sand">
+          <h3>In the ring</h3>
+          <ul>
+            <li>The coding agents</li>
+            <li>Their own Linux kernel</li>
+            <li>Tools your project needs</li>
+            <li>Docker, if you turn it on</li>
+          </ul>
+        </div>
+      </div>
+      <div class="gate">
+        <h3>Through the gate</h3>
+        <ul>
+          <li>Your project folder, with write access</li>
+          <li>The logins and settings of your agents</li>
+          <li>Folders and API keys that you list</li>
+        </ul>
+      </div>
+      <div class="outside">
+        <h3>Outside the tent</h3>
+        <ul>
+          <li>Your private SSH keys</li>
+          <li>Your other projects</li>
+          <li>The rest of your home folder</li>
+        </ul>
+      </div>
+    </div>
+  </section>
+
+  <section class="acts" id="acts" aria-labelledby="acts-h">
+    <div class="wrap">
+      <h2 id="acts-h">The program</h2>
+
+      <article class="act troupe">
+        <h3>The troupe</h3>
+        <ul class="names">
+          <li>Claude Code</li>
+          <li>Codex</li>
+          <li>OpenCode</li>
+          <li>Pi</li>
+          <li>Mistral Vibe</li>
+          <li class="open-spot"><a href="#join">+ your agent</a></li>
+        </ul>
+        <p>Five agents are ready after the first start, with your login and settings from the host. Hermes and Maki are built in too, and you can turn them on.</p>
+        <div class="join" id="join">
+          <div>
+            <h4>Your agent is missing? Let it join.</h4>
+            <p>The troupe is open to other command-line agents. This command creates a folder with a short definition file and an install script. Fill them in, add the name to your configuration, and your agent starts like all the others.</p>
+            <p><a href="https://github.com/Embedded-Focus/agent-circus/blob/main/docs/harnesses.md#a-minimal-user-harness">Add your own agent</a></p>
+          </div>
+          <pre tabindex="0"><code>uvx agent-circus harness new my-agent --project</code></pre>
+        </div>
+      </article>
+
+      <article class="act pair">
+        <div>
+          <h3>The ringmaster</h3>
+          <p>One dashboard in your browser shows all sandboxes, their services, and their use of CPU, memory, and disk. If you allow it, you can open a shell there too.</p>
+          <p><a href="https://github.com/Embedded-Focus/agent-circus/blob/main/docs/networking.md#dashboard">Read about the dashboard</a></p>
+        </div>
+        <figure><img class="for-light" src="media/dashboard-light.webp" width="944" height="376" loading="lazy" alt="Dashboard charts of CPU and memory use of one sandbox over ten minutes"><img class="for-dark" src="media/dashboard-dark.webp" width="944" height="376" loading="lazy" alt="Dashboard charts of CPU and memory use of one sandbox over ten minutes"></figure>
+      </article>
+
+      <article class="act pair flip">
+        <div>
+          <h3>Front-row seats</h3>
+          <p>Stay in your editor. It talks to the agent through the Agent Client Protocol (ACP), while the agent stays in its sandbox. A ready-made setup for Emacs is included.</p>
+          <p><a href="https://github.com/Embedded-Focus/agent-circus/blob/main/docs/agents.md#setting-up-editors-to-work-with-acp">Connect your editor</a></p>
+        </div>
+        <figure><img src="media/editor.webp" width="1026" height="420" loading="lazy" alt="Emacs with a Claude session and a Codex session side by side"></figure>
+      </article>
+
+      <article class="act backstage">
+        <h3>Backstage</h3>
+        <dl>
+          <div><dt>Git worktrees</dt><dd>Agents can work on several branches at the same time.</dd></div>
+          <div><dt>Signed commits</dt><dd>Agents sign with your SSH key. The private key stays on the host.</dd></div>
+          <div><dt>Docker inside</dt><dd>Give a sandbox its own Docker engine and disk with one setting.</dd></div>
+          <div><dt>Setup hooks</dt><dd>Install the tools of your project with a short script. You do not need your own image.</dd></div>
+        </dl>
+      </article>
+    </div>
+  </section>
+
+  <section class="start wrap" id="start" aria-labelledby="start-h">
+    <h2 id="start-h">Your first show</h2>
+    <div class="need">
+      <p class="need-intro">You need two things:</p>
+      <ul>
+        <li>
+          <h3>Linux with KVM</h3>
+          <p>KVM is the virtual machine feature of the Linux kernel. macOS support is coming soon.</p>
+        </li>
+        <li>
+          <h3><a href="https://docs.astral.sh/uv/getting-started/installation/">uv</a></h3>
+          <p>Its <code>uvx</code> command downloads and runs agent-circus in one step.</p>
+        </li>
+      </ul>
+      <p><strong>That is all.</strong> agent-circus brings the rest: the virtual machine engine, the sandbox image, and the agents. You do not need Docker or Podman.</p>
+      <p class="note">Your user account needs access to <code>/dev/kvm</code>, and the downloads take about 7 GB of disk space. <a href="https://github.com/Embedded-Focus/agent-circus/blob/main/README.md#requirements">Check your system</a></p>
+    </div>
+    <ol class="steps">
+      <li class="row">
+        <div>
+          <h3>Raise the tent</h3>
+          <p>Go to your project and start its sandbox. The first start takes about a minute, because it downloads the image and installs the agents. Later starts take about 2 seconds.</p>
+        </div>
+        <pre tabindex="0"><code>cd ~/src/my-project
+uvx agent-circus up</code></pre>
+      </li>
+      <li class="row">
+        <div>
+          <h3>Call an agent</h3>
+          <p>This starts Claude Code. For another agent, write <code>codex</code>, <code>opencode</code>, or <code>vibe</code> instead of <code>claude</code>. Without a name, Pi starts.</p>
+        </div>
+        <pre tabindex="0"><code>uvx agent-circus exec -- claude</code></pre>
+      </li>
+      <li class="row">
+        <div>
+          <h3>Take it down</h3>
+          <p>When you are done, remove the sandbox. Your project files stay.</p>
+        </div>
+        <pre tabindex="0"><code>uvx agent-circus rm -f</code></pre>
+      </li>
+    </ol>
+    <div class="row config">
+      <div>
+        <h3>Change what you need</h3>
+        <p>A project works without a configuration file. To change something, add a few lines to <code>.agent-circus/config.toml</code>.</p>
+        <p>This example passes an API key, selects two agents, adds memory and Docker, and installs a database client.</p>
+        <p><a href="https://github.com/Embedded-Focus/agent-circus/blob/main/docs/configuration.md">See all settings</a></p>
+        <p class="note">For developers: you can also use your own base image. Only to build one, you need Docker or Podman.</p>
+      </div>
+      <pre tabindex="0"><code>env_passthrough = ["OPENAI_API_KEY"]
+
+[harnesses]
+enabled = ["pi", "codex"]
+
+[msb.sandbox]
+memory = "8G"
+docker_disk = "10G"
+
+[hooks]
+provision = """
+set -eu
+apt-get update
+apt-get install -y postgresql-client
+"""</code></pre>
+    </div>
+  </section>
+
+  <section class="fine wrap" aria-labelledby="fine-h">
+    <h2 id="fine-h">The fine print</h2>
+    <p>A sandbox lowers the risk. It does not remove it. Know these limits before you start:</p>
+    <ul>
+      <li><strong>The network is open.</strong> By default, an agent can reach the internet and your local network.</li>
+      <li><strong>Shared means shared.</strong> An agent can change your project files, and it can read the agent logins in the sandbox.</li>
+      <li><strong>Agents share one sandbox per project.</strong> They run as root in the virtual machine, not on your host.</li>
+      <li><strong>The engine is young.</strong> agent-circus builds on <a href="https://microsandbox.dev/">Microsandbox</a>, which is beta software.</li>
+    </ul>
+    <p><a href="https://github.com/Embedded-Focus/agent-circus/blob/main/docs/operations.md#limitations">Read all limitations</a></p>
+  </section>
+</main>
+
+<footer>
+  <div class="wrap">
+    <p class="brand">agent-circus</p>
+    <nav aria-label="Footer">
+      <a href="https://github.com/Embedded-Focus/agent-circus">GitHub</a>
+      <a href="https://github.com/Embedded-Focus/agent-circus/blob/main/docs/README.md">Docs</a>
+      <a href="https://pypi.org/project/agent-circus/">PyPI</a>
+      <a href="https://github.com/Embedded-Focus/agent-circus/issues">Report a problem</a>
+      <a href="https://github.com/Embedded-Focus/agent-circus/blob/main/LICENSE">MIT license</a>
+    </nav>
+  </div>
+</footer>
+</body>
+</html>
