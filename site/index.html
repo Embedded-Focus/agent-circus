@@ -239,12 +239,20 @@ agent-circus up</code></pre>
     <div class="row config">
       <div>
         <h3>Change what you need</h3>
-        <p>A project works without a configuration file. To change something, add a few lines to <code>.agent-circus/config.toml</code>.</p>
-        <p>This example passes an API key, selects two agents, adds memory and Docker, and installs a database client.</p>
+        <p>A project works without a configuration file. To change something, tell your agent.</p>
+        <p>Our skill teaches it to write <code>.agent-circus/config.toml</code>. Install it once for all projects, and read the file before you use it.</p>
         <p><a href="https://github.com/Embedded-Focus/agent-circus/blob/main/docs/configuration.md">See all settings</a></p>
-        <p class="note">For developers: you can also use your own base image. Only to build one, you need Docker or Podman.</p>
+        <p class="note">For developers: only to build your own base image, you need Docker or Podman.</p>
       </div>
-      <pre tabindex="0"><code>env_passthrough = ["OPENAI_API_KEY"]
+      <div class="ask">
+        <h4>Install the skill</h4>
+        <pre tabindex="0"><code>agent-circus skills add \
+  Embedded-Focus/agent-circus \
+  --skill agent-circus-config -y</code></pre>
+        <h4>Ask your agent</h4>
+        <blockquote>Configure agent-circus: Pi and Codex, my OpenAI key, 8 GB of memory, Docker, and the PostgreSQL client.</blockquote>
+        <h4>Get the file</h4>
+        <pre tabindex="0"><code>env_passthrough = ["OPENAI_API_KEY"]
 
 [harnesses]
 enabled = ["pi", "codex"]
@@ -259,6 +267,7 @@ set -eu
 apt-get update
 apt-get install -y postgresql-client
 """</code></pre>
+      </div>
     </div>
   </section>
 
