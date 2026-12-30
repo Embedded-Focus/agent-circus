@@ -401,7 +401,7 @@ def test_run_reports_busy_lock(builtins, cache, tmp_path: Path) -> None:
     key = _key_for(cache, builtins, "pi")
     lock_path = harness_installer_lock_path(_installer_environ(tmp_path))
     lock_path.parent.mkdir(parents=True, exist_ok=True)
-    with open(lock_path, "a") as fd:
+    with open(lock_path, "a", encoding="utf-8") as fd:
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         invoker = FakeInvoker([])
         with pytest.raises(
@@ -531,7 +531,7 @@ def test_installer_lock_names_skills_by_default(tmp_path: Path) -> None:
 
     lock_path = tmp_path / "lock"
     # Hold the lock; the busy message must name the skills command.
-    with open(lock_path, "a") as fd:
+    with open(lock_path, "a", encoding="utf-8") as fd:
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         try:
             with installer_lock(lock_path):

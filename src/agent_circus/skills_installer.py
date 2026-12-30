@@ -79,7 +79,7 @@ def installer_lock(
     """
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
-        fd = open(path, "a")  # noqa: SIM115 - closed in the finally below
+        fd = open(path, "a", encoding="utf-8")  # ruff: ignore[open-file-without-context-manager] - closed in the finally below
     except OSError as e:
         raise InstallerError(f"cannot open the installer lock {path}: {e}") from e
     try:

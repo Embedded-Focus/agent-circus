@@ -117,7 +117,7 @@ def load_composite_index(path: Path) -> dict[str, CompositeEntry]:
         file.
     """
     try:
-        raw = path.read_text()
+        raw = path.read_text(encoding="utf-8")
     except OSError as error:
         logger.debug("No composite index at %s: %s", path, error)
         return {}
@@ -153,7 +153,7 @@ def _write_index(path: Path, entries: dict[str, CompositeEntry]) -> None:
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
         with tempfile.NamedTemporaryFile(
-            "w", dir=path.parent, prefix=".tmp-", delete=False
+            "w", encoding="utf-8", dir=path.parent, prefix=".tmp-", delete=False
         ) as tmp:
             tmp_name = tmp.name
             json.dump(document, tmp, indent=2)

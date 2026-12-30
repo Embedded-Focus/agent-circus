@@ -57,7 +57,11 @@ class CustomBuildHook(BuildHookInterface):
             return
 
         with tempfile.NamedTemporaryFile(
-            mode="w", prefix="agent-circus-build-info-", suffix=".py", delete=False
+            encoding="utf-8",
+            mode="w",
+            prefix="agent-circus-build-info-",
+            suffix=".py",
+            delete=False,
         ) as generated:
             generated.write(
                 '"""Build information generated when packaging Agent Circus."""\n\n'

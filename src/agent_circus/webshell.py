@@ -206,7 +206,7 @@ def load_or_create_shell_token(path: Path) -> str:
         path.unlink(missing_ok=True)
     if path.exists():
         try:
-            token = path.read_text().strip()
+            token = path.read_text(encoding="utf-8").strip()
         except OSError:
             token = ""
         if len(token) >= 32:
@@ -232,7 +232,7 @@ def read_shell_token(path: Path) -> str | None:
     if _token_file_unsafe(path) is not None:
         return None
     try:
-        token = path.read_text().strip()
+        token = path.read_text(encoding="utf-8").strip()
     except OSError:
         return None
     return token if len(token) >= 32 else None
