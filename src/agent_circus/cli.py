@@ -356,7 +356,7 @@ def main(
         # stderr before setup_logging has been called).
         config_logger.disabled = True
         try:
-            config = load_config(Path("."))
+            config = load_config(Path())
         except AgentCircusError:
             config = None
         finally:
@@ -384,7 +384,7 @@ def init(
             file_okay=False,
             resolve_path=True,
         ),
-    ] = Path("."),
+    ] = Path(),
     name: Annotated[
         str | None,
         typer.Option(
@@ -432,7 +432,7 @@ def version(
             file_okay=False,
             resolve_path=True,
         ),
-    ] = Path("."),
+    ] = Path(),
     msb_path: Annotated[
         bool,
         typer.Option(
@@ -481,7 +481,7 @@ def msb_(
             file_okay=False,
             resolve_path=True,
         ),
-    ] = Path("."),
+    ] = Path(),
 ) -> None:
     """Run the resolved msb binary with the given arguments.
 
@@ -534,7 +534,7 @@ def doctor(
             file_okay=False,
             resolve_path=True,
         ),
-    ] = Path("."),
+    ] = Path(),
     verbose: Annotated[
         bool,
         typer.Option(
@@ -605,7 +605,7 @@ def ps(
             file_okay=False,
             resolve_path=True,
         ),
-    ] = Path("."),
+    ] = Path(),
     show_all: Annotated[
         bool,
         typer.Option(
@@ -801,7 +801,7 @@ def volumes(
             file_okay=False,
             resolve_path=True,
         ),
-    ] = Path("."),
+    ] = Path(),
     format_: Annotated[
         str,
         typer.Option(
@@ -960,7 +960,7 @@ def remove(
             file_okay=False,
             resolve_path=True,
         ),
-    ] = Path("."),
+    ] = Path(),
     force: Annotated[
         bool,
         typer.Option(
@@ -1156,7 +1156,7 @@ def build(
             file_okay=False,
             resolve_path=True,
         ),
-    ] = Path("."),
+    ] = Path(),
     force: Annotated[
         bool,
         typer.Option(
@@ -1444,7 +1444,7 @@ def import_(
             file_okay=False,
             resolve_path=True,
         ),
-    ] = Path("."),
+    ] = Path(),
 ) -> None:
     """Import an existing docker-archive tar into the msb image cache."""
     _config, invoker = _resolve_invoker(workspace)
@@ -1613,7 +1613,7 @@ def up(
             file_okay=False,
             resolve_path=True,
         ),
-    ] = Path("."),
+    ] = Path(),
     build: Annotated[
         bool,
         typer.Option(
@@ -3849,7 +3849,7 @@ def stop(
             file_okay=False,
             resolve_path=True,
         ),
-    ] = Path("."),
+    ] = Path(),
 ) -> None:
     """Stop the workspace project sandbox."""
     config, invoker = _resolve_invoker(workspace)
@@ -3916,7 +3916,7 @@ def logs(
             file_okay=False,
             resolve_path=True,
         ),
-    ] = Path("."),
+    ] = Path(),
 ) -> None:
     """Show the logs of the workspace sandbox VM."""
     if list_sources:
@@ -4145,7 +4145,7 @@ def start(
             file_okay=False,
             resolve_path=True,
         ),
-    ] = Path("."),
+    ] = Path(),
 ) -> None:
     """Start the workspace project sandbox and verify dockerd readiness."""
     _fail_on_linked_worktree(workspace)
@@ -4242,7 +4242,7 @@ def destroy(
             file_okay=False,
             resolve_path=True,
         ),
-    ] = Path("."),
+    ] = Path(),
     force: Annotated[
         bool,
         typer.Option(
@@ -4327,7 +4327,7 @@ def exec_(
             file_okay=False,
             resolve_path=True,
         ),
-    ] = Path("."),
+    ] = Path(),
     acp: Annotated[
         bool,
         typer.Option(
@@ -4685,7 +4685,7 @@ def daemons_list(
             file_okay=False,
             resolve_path=True,
         ),
-    ] = Path("."),
+    ] = Path(),
 ) -> None:
     """List the configured daemons and their state in the workspace sandbox."""
     config, invoker = _resolve_invoker(workspace)
@@ -4778,7 +4778,7 @@ def urls(
             file_okay=False,
             resolve_path=True,
         ),
-    ] = Path("."),
+    ] = Path(),
     proxy_port: Annotated[
         int | None,
         typer.Option(
@@ -4905,7 +4905,7 @@ def dashboard(
             file_okay=False,
             resolve_path=True,
         ),
-    ] = Path("."),
+    ] = Path(),
 ) -> None:
     """Open the dashboard of the running agent-circus proxy."""
     try:
@@ -4983,7 +4983,7 @@ def hooks_list(
             file_okay=False,
             resolve_path=True,
         ),
-    ] = Path("."),
+    ] = Path(),
 ) -> None:
     """List the configured hooks and their state in the workspace sandbox."""
     config, invoker = _resolve_invoker(workspace)
@@ -5062,7 +5062,7 @@ def daemon_start(
             file_okay=False,
             resolve_path=True,
         ),
-    ] = Path("."),
+    ] = Path(),
 ) -> None:
     """Start a configured daemon in the workspace sandbox."""
     config, invoker = _resolve_invoker(workspace)
@@ -5095,7 +5095,7 @@ def daemon_stop(
             file_okay=False,
             resolve_path=True,
         ),
-    ] = Path("."),
+    ] = Path(),
 ) -> None:
     """Stop a configured daemon in the workspace sandbox."""
     config, invoker = _resolve_invoker(workspace)
@@ -5126,7 +5126,7 @@ def daemon_restart(
             file_okay=False,
             resolve_path=True,
         ),
-    ] = Path("."),
+    ] = Path(),
 ) -> None:
     """Restart a configured daemon in the workspace sandbox."""
     config, invoker = _resolve_invoker(workspace)
@@ -5167,7 +5167,7 @@ def daemon_logs(
             file_okay=False,
             resolve_path=True,
         ),
-    ] = Path("."),
+    ] = Path(),
 ) -> None:
     """Show the log output of a configured daemon."""
     config, invoker = _resolve_invoker(workspace)
@@ -5215,7 +5215,7 @@ def hook_run(
             file_okay=False,
             resolve_path=True,
         ),
-    ] = Path("."),
+    ] = Path(),
 ) -> None:
     """Run a project hook in the running workspace sandbox now."""
     config, invoker = _resolve_invoker(workspace)
@@ -5270,7 +5270,7 @@ def hook_logs(
             file_okay=False,
             resolve_path=True,
         ),
-    ] = Path("."),
+    ] = Path(),
 ) -> None:
     """Show the log of the last run of a project hook."""
     config, invoker = _resolve_invoker(workspace)
@@ -5317,7 +5317,7 @@ def proxy(
             file_okay=False,
             resolve_path=True,
         ),
-    ] = Path("."),
+    ] = Path(),
     shell: Annotated[
         bool,
         typer.Option(
