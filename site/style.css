@@ -86,14 +86,15 @@ h1 span { display: block; }
    stage on the screen; the recording is not scaled above its 1200 pixels. */
 .stage { position: relative; overflow: hidden; width: min(1334px, 100%, max(36rem, (100svh - 5rem) * 1.85)); margin: 2.4rem auto 1.8rem; border-top: 6px solid var(--rail); }
 .stage video { width: 90%; margin-inline: auto; background: #1e1e2e; }
+/* When open, each curtain reaches just over the edge of the video. If you change
+   the width of the video, change scaleX too, here and for small screens. */
 .curtain {
-  position: absolute; inset: 0 auto 0 0; width: 50.5%; transform: scaleX(.075); transform-origin: left;
+  position: absolute; inset: 0 auto 0 0; width: 50.5%; transform: scaleX(.102); transform-origin: left;
   background: repeating-linear-gradient(90deg, #9c0d24 0, #c0152f 4%, #c8213a 6.25%, #c0152f 8.5%, #9c0d24 12.5%);
-  transition: transform 1.6s cubic-bezier(.6, 0, .2, 1);
 }
 .curtain.right { inset: 0 0 0 auto; transform-origin: right; }
-/* Close at once, open slowly. */
-.stage.closed .curtain { transform: none; transition: none; }
+/* site.js moves the curtains from here to the open position above. */
+.stage.closed .curtain { transform: none; }
 .caption { font-size: 1rem; color: var(--soft); }
 
 .why { padding-block: 6rem; display: grid; gap: 3.5rem; }
@@ -164,7 +165,7 @@ footer a:hover { text-decoration: underline; }
   .show { padding-inline: 0; }
   .show > :not(.stage) { padding-inline: 1.25rem; }
   .stage video { width: 92%; }
-  .curtain { transform: scaleX(.06); }
+  .curtain { transform: scaleX(.082); }
 }
 @media (max-width: 620px) {
   .top nav { order: 1; width: 100%; }
@@ -177,13 +178,4 @@ footer a:hover { text-decoration: underline; }
 }
 @media (prefers-reduced-motion: reduce) {
   html { scroll-behavior: auto; }
-  /* A fade instead of movement: a full curtain lies over the open stage and
-     disappears. The side curtains below it never move. */
-  .curtain { transition: none; }
-  .stage::after {
-    content: ""; position: absolute; inset: 0; pointer-events: none; opacity: 0;
-    background: repeating-linear-gradient(90deg, #9c0d24 0, #c0152f 2%, #c8213a 3.125%, #c0152f 4.25%, #9c0d24 6.25%);
-    transition: opacity 1.2s ease;
-  }
-  .stage.closed::after { opacity: 1; transition: none; }
 }

@@ -5,16 +5,42 @@ const stage = document.getElementById("stage");
 
 // Open the curtains after the stage has been in view for a moment. The pause
 // lets visitors see the closed curtains, also when the stage is already on
-// the screen at page load. It starts again if they scroll past. With reduced
-// motion, the style sheet fades the curtains out instead of moving them.
-const CURTAIN_PAUSE_MS = 1000;
+// the screen at page load. It starts again if they scroll past.
+const CURTAIN_PAUSE_MS = 500;
+const CURTAIN_MOVE_MS = 1600;
+
+// Moves the curtains frame by frame instead of with a CSS transition. The
+// curtains are meant to move also when the system turns animations off: it is
+// one short movement, and nothing else on the page moves by itself.
+function slideCurtains() {
+  stage.classList.remove("closed");
+  const curtains = stage.querySelectorAll(".curtain");
+  // The style sheet knows the open width, which depends on the screen size.
+  const openScale = new DOMMatrix(getComputedStyle(curtains[0]).transform).a;
+  let start;
+  const step = (now) => {
+    start ??= now;
+    const t = Math.min((now - start) / CURTAIN_MOVE_MS, 1);
+    const eased = t < 0.5 ? 4 * t ** 3 : 1 - (2 - 2 * t) ** 3 / 2;
+    const scale = 1 + (openScale - 1) * eased;
+    for (const curtain of curtains) {
+      curtain.style.transform = t < 1 ? `scaleX(${scale})` : "";
+    }
+    if (t < 1) requestAnimationFrame(step);
+  };
+  for (const curtain of curtains) curtain.style.transform = "scaleX(1)";
+  requestAnimationFrame(step);
+}
 
 if (stage && "IntersectionObserver" in window) {
   let timer;
+  let opened = false;
   const open = () => {
+    if (opened) return;
+    opened = true;
     clearTimeout(timer);
     observer.disconnect();
-    stage.classList.remove("closed");
+    slideCurtains();
   };
   const observer = new IntersectionObserver(
     (entries) => {
