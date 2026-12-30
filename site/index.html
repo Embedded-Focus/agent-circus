@@ -58,13 +58,15 @@
     </h1>
     <img class="logo" src="media/logo.webp" width="720" height="802" alt="A red and white circus tent with three small robots in the ring">
     <div class="pitch">
-      <p>agent-circus runs Claude Code, Codex, Pi, and other coding agents in a small virtual machine for each project. One command starts it.</p>
+      <p><strong>A coding agent on your computer can read, change, and delete every file that you can.</strong></p>
+      <p>agent-circus gives the agents of each project their own small virtual machine. They get the project, their logins, and what you choose to share.</p>
       <div class="cmd">
-        <code>uvx agent-circus up</code>
-        <button type="button" data-copy="uvx agent-circus up">Copy</button>
+        <code tabindex="0">curl -fsSL https://agent-circus.dev/install.sh | sh</code>
+        <button type="button" data-copy="curl -fsSL https://agent-circus.dev/install.sh | sh">Copy</button>
       </div>
-      <p class="needs"><strong>All you need is Linux with KVM and <a href="https://docs.astral.sh/uv/getting-started/installation/">uv</a>.</strong></p>
-      <p class="soon">macOS support is coming soon. Free and open source.</p>
+      <p class="needs"><strong>All you need is a Linux computer with KVM.</strong></p>
+      <p class="about-script"><a href="#install">See what the script installs</a></p>
+      <p class="soon">macOS support is planned. Free and open source.</p>
     </div>
   </section>
 
@@ -82,14 +84,13 @@
       <div class="curtain left" aria-hidden="true"></div>
       <div class="curtain right" aria-hidden="true"></div>
     </div>
-    <p class="caption" id="show-text"><code>agent-circus up</code> boots the sandbox. <code>agent-circus exec</code> starts Pi, which writes tests for a small Python function and runs them. Back on the host, the test file is there. The wait for the agent is cut.</p>
+    <p class="caption" id="show-text"><code>agent-circus up</code> boots the sandbox, and <code>agent-circus exec</code> starts Pi. The wait for the agent is cut.</p>
   </section>
 
   <section class="why wrap" aria-labelledby="why-h">
     <div class="why-text">
       <h2 id="why-h">Why a ring?</h2>
-      <p>A coding agent runs shell commands with the rights of your user account. It can reach every file that you can reach.</p>
-      <p>agent-circus moves the agent into a virtual machine with its own Linux kernel. The agent gets your project and the things you choose to share.</p>
+      <p>Agents need freedom to work well. In the ring they can run any command, and the rest of your computer stays outside.</p>
     </div>
     <div class="ringside">
       <div class="ring">
@@ -140,10 +141,10 @@
         <div class="join" id="join">
           <div>
             <h4>Your agent is missing? Let it join.</h4>
-            <p>The troupe is open to other command-line agents. This command creates a folder with a short definition file and an install script. Fill them in, add the name to your configuration, and your agent starts like all the others.</p>
+            <p>This command creates a short definition file and an install script. Fill them in and add the name to your configuration.</p>
             <p><a href="https://github.com/Embedded-Focus/agent-circus/blob/main/docs/harnesses.md#a-minimal-user-harness">Add your own agent</a></p>
           </div>
-          <pre tabindex="0"><code>uvx agent-circus harness new my-agent --project</code></pre>
+          <pre tabindex="0"><code>agent-circus harness new my-agent --project</code></pre>
         </div>
       </article>
 
@@ -180,42 +181,59 @@
   <section class="start wrap" id="start" aria-labelledby="start-h">
     <h2 id="start-h">Your first show</h2>
     <div class="need">
-      <p class="need-intro">You need two things:</p>
-      <ul>
-        <li>
-          <h3>Linux with KVM</h3>
-          <p>KVM is the virtual machine feature of the Linux kernel. macOS support is coming soon.</p>
-        </li>
-        <li>
-          <h3><a href="https://docs.astral.sh/uv/getting-started/installation/">uv</a></h3>
-          <p>Its <code>uvx</code> command downloads and runs agent-circus in one step.</p>
-        </li>
-      </ul>
-      <p><strong>That is all.</strong> agent-circus brings the rest: the virtual machine engine, the sandbox image, and the agents. You do not need Docker or Podman.</p>
-      <p class="note">Your user account needs access to <code>/dev/kvm</code>, and the downloads take about 7 GB of disk space. <a href="https://github.com/Embedded-Focus/agent-circus/blob/main/README.md#requirements">Check your system</a></p>
+      <h3>You need a Linux computer with KVM</h3>
+      <p><strong>That is all.</strong> KVM is the virtual machine feature of the Linux kernel. You do not need Docker or Podman.</p>
+      <p class="note">Your user account needs access to <code>/dev/kvm</code>, and the downloads take about 7 GB of disk space. The script checks the access.</p>
     </div>
     <ol class="steps">
+      <li class="install" id="install">
+        <h3>Install agent-circus</h3>
+        <p>Run this command. If your shell does not find <code>agent-circus</code> afterwards, open a new terminal.</p>
+        <div class="cmd">
+          <code tabindex="0">curl -fsSL https://agent-circus.dev/install.sh | sh</code>
+          <button type="button" data-copy="curl -fsSL https://agent-circus.dev/install.sh | sh">Copy</button>
+        </div>
+        <div class="script-facts">
+          <div>
+            <h4>What it installs</h4>
+            <ul>
+              <li><strong>uv</strong>, a Python package manager, only if you do not have it. The script runs the <a href="https://docs.astral.sh/uv/getting-started/installation/">official installer</a>, which also adds uv to the <code>PATH</code> in your shell profile.</li>
+              <li><strong>Python</strong>, only if uv finds no version 3.11 or later. The Python of your system stays as it is.</li>
+              <li><strong>agent-circus</strong> from <a href="https://pypi.org/project/agent-circus/">PyPI</a>, with the Python packages it needs. One of them is <a href="https://microsandbox.dev/">Microsandbox</a>, the virtual machine engine.</li>
+            </ul>
+          </div>
+          <div>
+            <h4>What it leaves alone</h4>
+            <ul>
+              <li>It does not use <code>sudo</code>. Everything goes into your home directory.</li>
+              <li>It installs no system packages and no Docker.</li>
+              <li>It starts nothing. The sandbox image and the agents come later, with your first <code>agent-circus up</code>.</li>
+            </ul>
+          </div>
+        </div>
+        <p class="note">All of this takes up to about 300 MB. <a href="install.sh">Read the script</a> before you run it. To update, run it again. To remove agent-circus, run <code>uv tool uninstall agent-circus</code>.</p>
+      </li>
       <li class="row">
         <div>
           <h3>Raise the tent</h3>
-          <p>Go to your project and start its sandbox. The first start takes about a minute, because it downloads the image and installs the agents. Later starts take about 2 seconds.</p>
+          <p>Go to your project and start its sandbox. The first start takes about a minute, later ones about 2 seconds.</p>
         </div>
         <pre tabindex="0"><code>cd ~/src/my-project
-uvx agent-circus up</code></pre>
+agent-circus up</code></pre>
       </li>
       <li class="row">
         <div>
           <h3>Call an agent</h3>
           <p>This starts Claude Code. For another agent, write <code>codex</code>, <code>opencode</code>, or <code>vibe</code> instead of <code>claude</code>. Without a name, Pi starts.</p>
         </div>
-        <pre tabindex="0"><code>uvx agent-circus exec -- claude</code></pre>
+        <pre tabindex="0"><code>agent-circus exec -- claude</code></pre>
       </li>
       <li class="row">
         <div>
           <h3>Take it down</h3>
           <p>When you are done, remove the sandbox. Your project files stay.</p>
         </div>
-        <pre tabindex="0"><code>uvx agent-circus rm -f</code></pre>
+        <pre tabindex="0"><code>agent-circus rm -f</code></pre>
       </li>
     </ol>
     <div class="row config">

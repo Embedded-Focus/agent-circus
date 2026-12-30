@@ -76,7 +76,8 @@ h1 span { display: block; }
 .cmd button:hover { background: var(--accent-hover); }
 .cmd button:focus-visible { outline-color: var(--text); outline-offset: -5px; }
 .needs { margin-top: 1.1rem; font-size: 1.125rem; }
-.needs strong, .need strong { font-weight: 600; }
+.needs strong, .need strong, .pitch strong { font-weight: 600; }
+.pitch .about-script { margin-top: .15rem; font-size: 1rem; }
 .pitch .soon { margin-top: .15rem; color: var(--soft); font-size: 1rem; }
 
 .show { background: var(--band); padding: 5rem 1.25rem; text-align: center; }
@@ -98,8 +99,7 @@ h1 span { display: block; }
 .caption { font-size: 1rem; color: var(--soft); }
 
 .why { padding-block: 6rem; display: grid; gap: 3.5rem; }
-.why-text { display: grid; grid-template-columns: 1fr 1.4fr; gap: 1rem 3.5rem; }
-.why-text h2 { grid-row: 1 / 3; }
+.why-text { display: grid; grid-template-columns: 1fr 1.4fr; gap: 1rem 3.5rem; align-items: center; }
 .why-text p { margin: 0; }
 .ringside { display: grid; grid-template-columns: 1fr minmax(0, 380px) 1fr; gap: 2.5rem; align-items: center; }
 .ring { grid-column: 2; grid-row: 1; aspect-ratio: 1; border-radius: 50%; padding: 3.5%; background: repeating-conic-gradient(var(--ring) 0 5deg, var(--ring-gap) 5deg 10deg); }
@@ -128,16 +128,21 @@ h4 { margin: 0 0 .3rem; font-size: 1.125rem; font-weight: 600; }
 
 .start { padding-block: 6rem 3rem; }
 /* One reading path: each row explains on the left and shows the code on the right. */
-.need { margin-top: .8rem; }
-.need ul { display: grid; grid-template-columns: 1fr 1.15fr; gap: 1.4rem 4rem; margin-block: 1.4rem 1.6rem; }
-.need li { padding-top: 1rem; border-top: 4px solid var(--accent); }
+.need { margin-top: 1.4rem; padding-top: 1rem; border-top: 4px solid var(--accent); }
+.need p { margin-bottom: .7rem; }
 .need h3 { font: 700 clamp(1.5rem, 3.2vw, 2.1rem)/1.25 Bricolage, sans-serif; letter-spacing: -.02em; margin-bottom: .3rem; }
 .note { font-size: 1rem; color: var(--soft); }
+.install { padding-block: 2rem; border-top: 1px solid var(--line); }
+.install h3 { margin-bottom: .4rem; }
+.install .cmd { margin-top: 1.1rem; }
+.script-facts { display: grid; grid-template-columns: 1.25fr 1fr; gap: 1.6rem 3.5rem; margin-block: 1.8rem 1.4rem; }
+.script-facts li { padding-block: .55rem; border-top: 1px solid var(--line); }
+.script-facts strong { font-weight: 600; }
 .row { display: grid; grid-template-columns: 1fr 1.15fr; gap: 1rem 4rem; align-items: start; padding-block: 2rem; border-top: 1px solid var(--line); }
 .row > * { min-width: 0; }
 .row h3 { margin-bottom: .4rem; }
 .steps { counter-reset: step; margin-top: 2.4rem; }
-.steps li { counter-increment: step; }
+.steps > li { counter-increment: step; }
 .steps h3::before { content: counter(step) ". "; }
 pre { background: var(--band); border: 1px solid var(--line); border-radius: 8px; padding: 1rem 1.2rem; overflow-x: auto; line-height: 1.55; }
 
@@ -151,11 +156,10 @@ footer a { text-decoration: none; padding-block: .3rem; }
 footer a:hover { text-decoration: underline; }
 
 @media (max-width: 860px) {
-  .hero, .why-text, .row, .join, .need ul, .pair, .flip, .backstage dl, .fine ul { grid-template-columns: minmax(0, 1fr); }
+  .hero, .why-text, .row, .join, .script-facts, .pair, .flip, .backstage dl, .fine ul { grid-template-columns: minmax(0, 1fr); }
   .hero { padding-block: 1.5rem 4rem; background: none; }
   .logo { grid-column: 1; grid-row: auto; max-width: 220px; }
   .pitch { grid-row: 2; }
-  .why-text h2 { grid-row: auto; }
   .pair { gap: 1.6rem; }
   .flip figure { order: 0; }
   .ringside { grid-template-columns: minmax(0, 1fr); gap: 2rem; }
@@ -173,8 +177,10 @@ footer a:hover { text-decoration: underline; }
 @media (max-width: 480px) {
   .top nav { gap: .2rem .95rem; font-size: 1rem; }
   .sand { font-size: 1rem; line-height: 1.45; padding: 4%; }
-  .cmd code { font-size: .95rem; padding-inline: .8rem; }
-  .cmd button { min-width: 5.2rem; padding-inline: .6rem; }
+  /* Show the whole install command: it wraps, and the button goes below it. */
+  .cmd { flex-direction: column; width: 100%; }
+  .cmd code { font-size: .9rem; padding-inline: .8rem; white-space: normal; overflow-wrap: anywhere; }
+  .cmd button { padding-block: .6rem; }
 }
 @media (prefers-reduced-motion: reduce) {
   html { scroll-behavior: auto; }
