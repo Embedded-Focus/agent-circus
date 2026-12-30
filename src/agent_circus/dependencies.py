@@ -251,7 +251,9 @@ def activate(root: Path, active: str | None, previous: str) -> None:
     :param active: New selection, or null for bundled/default recipes.
     :param previous: Materialized previous selection.
     """
-    with tempfile.NamedTemporaryFile(mode="w", dir=root, delete=False) as stream:
+    with tempfile.NamedTemporaryFile(
+        encoding="utf-8", mode="w", dir=root, delete=False
+    ) as stream:
         path = Path(stream.name)
         json.dump({"active": active, "previous": previous}, stream)
     try:

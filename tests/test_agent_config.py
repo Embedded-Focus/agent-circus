@@ -53,7 +53,7 @@ def opencode_handler(tmp_path: Path) -> OpenCodeConfigHandler:
 
 def _write_json(path: Path, data: Any) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    with open(path, "w") as f:
+    with open(path, "w", encoding="utf-8") as f:
         json.dump(data, f)
 
 
