@@ -244,7 +244,7 @@ async def _close_sink_best_effort(sink: Any) -> None:
         return
     try:
         await sink.close()
-    except Exception as e:  # noqa: BLE001 - the guest side is ending anyway
+    except Exception as e:  # ruff: ignore[catch-exception-or-base-exception] - the guest side is ending anyway
         logger.debug("ACP stdin sink close failed: %s", e)
 
 
@@ -255,7 +255,7 @@ async def _kill_best_effort(handle: Any) -> None:
     """
     try:
         await handle.kill()
-    except Exception as e:  # noqa: BLE001 - the guest may have ended already
+    except Exception as e:  # ruff: ignore[catch-exception-or-base-exception] - the guest may have ended already
         logger.debug("ACP stream kill failed (already ended?): %s", e)
 
 
@@ -561,7 +561,7 @@ class ShellSession:
         self._terminated = True
         try:
             await self._handle.kill()
-        except Exception as e:  # noqa: BLE001 - the browser side is gone anyway
+        except Exception as e:  # ruff: ignore[catch-exception-or-base-exception] - the browser side is gone anyway
             logger.debug("Shell session kill failed (already ended?): %s", e)
 
 

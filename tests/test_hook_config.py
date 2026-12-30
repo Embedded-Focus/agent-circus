@@ -178,7 +178,7 @@ def test_parse_hooks_exactly_max_inline_script_accepted():
 
 def test_load_hook_script_returns_inline_script():
     hook = HookConfig(name="startup", script="uv sync")
-    assert load_hook_script(hook, Path(".")) == "uv sync"
+    assert load_hook_script(hook, Path()) == "uv sync"
 
 
 def test_load_hook_script_reads_relative_file(tmp_path):

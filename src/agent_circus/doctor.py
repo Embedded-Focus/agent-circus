@@ -1001,7 +1001,7 @@ async def _fetch_runtime_facts(context: DoctorContext) -> None:
         return
     try:
         context.gateway = MsbSdkGateway(context.binary)
-    except Exception as e:  # noqa: BLE001 - a broken runtime is a finding
+    except Exception as e:  # ruff: ignore[catch-exception-or-base-exception] - a broken runtime is a finding
         context.list_error = safe_error_detail(e)
         return
     try:
@@ -1009,7 +1009,7 @@ async def _fetch_runtime_facts(context: DoctorContext) -> None:
     except AgentCircusError as e:
         context.list_error = safe_error_detail(e)
         return
-    except Exception as e:  # noqa: BLE001 - a broken runtime is a finding
+    except Exception as e:  # ruff: ignore[catch-exception-or-base-exception] - a broken runtime is a finding
         context.list_error = safe_error_detail(e)
         return
     if context.identity is None:
@@ -1028,7 +1028,7 @@ async def _fetch_runtime_facts(context: DoctorContext) -> None:
     except AgentCircusError as e:
         context.inspect_error = safe_error_detail(e)
         return
-    except Exception as e:  # noqa: BLE001 - a broken runtime is a finding
+    except Exception as e:  # ruff: ignore[catch-exception-or-base-exception] - a broken runtime is a finding
         context.inspect_error = safe_error_detail(e)
         return
     # Classify the sandbox with the shared ownership rule so doctor
@@ -1064,7 +1064,7 @@ async def _fetch_runtime_facts(context: DoctorContext) -> None:
         )
     except AgentCircusError as e:
         context.inspect_error = safe_error_detail(e)
-    except Exception as e:  # noqa: BLE001 - a broken binary is a finding
+    except Exception as e:  # ruff: ignore[catch-exception-or-base-exception] - a broken binary is a finding
         context.inspect_error = safe_error_detail(e)
 
 

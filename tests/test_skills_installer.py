@@ -363,7 +363,7 @@ def test_installer_fails_when_lock_is_held_elsewhere(installer) -> None:
         Path(os.environ["XDG_STATE_HOME"]) / "agent-circus/skills-installer.lock"
     )
     lock_path.parent.mkdir(parents=True, exist_ok=True)
-    with open(lock_path, "a") as fh:
+    with open(lock_path, "a", encoding="utf-8") as fh:
         fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
         with pytest.raises(InstallerError) as excinfo:
             run_skills_installer(

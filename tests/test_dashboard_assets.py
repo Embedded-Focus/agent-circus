@@ -78,7 +78,9 @@ def _run_node_test(script: str, *module_paths: Path) -> str:
     :returns: The stdout of the script.
     :raises AssertionError: If Node exits non-zero.
     """
-    with tempfile.NamedTemporaryFile("w", suffix=".js", delete=False) as fh:
+    with tempfile.NamedTemporaryFile(
+        "w", encoding="utf-8", suffix=".js", delete=False
+    ) as fh:
         fh.write(script)
         path = fh.name
     try:

@@ -514,7 +514,7 @@ class LayerCache:
         tmp_name: str | None = None
         try:
             with tempfile.NamedTemporaryFile(
-                "w", dir=self._root, prefix=".tmp-", delete=False
+                "w", encoding="utf-8", dir=self._root, prefix=".tmp-", delete=False
             ) as tmp:
                 tmp_name = tmp.name
                 json.dump(document, tmp, indent=2, sort_keys=True)
