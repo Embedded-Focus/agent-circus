@@ -122,7 +122,7 @@ class ClaudeCodeConfigHandler:
     def read(self) -> dict[str, Any]:
         if not self.host_config_path.is_file():
             return {}
-        with open(self.host_config_path) as f:
+        with open(self.host_config_path, encoding="utf-8") as f:
             return json.load(f)
 
     def merge(self, base: dict[str, Any], additions: dict[str, Any]) -> dict[str, Any]:
@@ -147,7 +147,7 @@ class ClaudeCodeConfigHandler:
 
     def write(self, config: dict[str, Any], output_path: Path) -> None:
         output_path.parent.mkdir(parents=True, exist_ok=True)
-        with open(output_path, "w") as f:
+        with open(output_path, "w", encoding="utf-8") as f:
             json.dump(config, f, indent=2)
             f.write("\n")
 
@@ -165,7 +165,7 @@ class OpenCodeConfigHandler:
     def read(self) -> dict[str, Any]:
         if not self.host_config_path.is_file():
             return {}
-        with open(self.host_config_path) as f:
+        with open(self.host_config_path, encoding="utf-8") as f:
             return json.load(f)
 
     def merge(self, base: dict[str, Any], additions: dict[str, Any]) -> dict[str, Any]:
@@ -175,7 +175,7 @@ class OpenCodeConfigHandler:
 
     def write(self, config: dict[str, Any], output_path: Path) -> None:
         output_path.parent.mkdir(parents=True, exist_ok=True)
-        with open(output_path, "w") as f:
+        with open(output_path, "w", encoding="utf-8") as f:
             json.dump(config, f, indent=2)
             f.write("\n")
 
@@ -306,7 +306,7 @@ class PiConfigHandler:
     def read(self) -> dict[str, Any]:
         if not self.host_config_path.is_file():
             return {}
-        with open(self.host_config_path) as f:
+        with open(self.host_config_path, encoding="utf-8") as f:
             return json.load(f)
 
     def merge(self, base: dict[str, Any], additions: dict[str, Any]) -> dict[str, Any]:
@@ -316,7 +316,7 @@ class PiConfigHandler:
 
     def write(self, config: dict[str, Any], output_path: Path) -> None:
         output_path.parent.mkdir(parents=True, exist_ok=True)
-        with open(output_path, "w") as f:
+        with open(output_path, "w", encoding="utf-8") as f:
             json.dump(config, f, indent=2)
             f.write("\n")
 

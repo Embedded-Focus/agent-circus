@@ -542,7 +542,7 @@ def write_hook_script(content: str, dest: Path) -> None:
     if not content.startswith("#!"):
         content = "#!/usr/bin/env bash\n" + content
     dest.parent.mkdir(parents=True, exist_ok=True)
-    dest.write_text(content)
+    dest.write_text(content, encoding="utf-8")
     dest.chmod(0o755)
 
 
@@ -1285,7 +1285,7 @@ def parse_hosts_file(path: str = "/etc/hosts") -> list[tuple[str, list[str]]]:
     """
     entries: list[tuple[str, list[str]]] = []
     try:
-        with open(path) as f:
+        with open(path, encoding="utf-8") as f:
             for line in f:
                 line = line.split("#", 1)[0].strip()
                 if not line:
