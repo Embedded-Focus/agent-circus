@@ -4,5 +4,9 @@
   "dependencies": {
     "@earendil-works/pi-coding-agent": "1.12.0",
     "pi-acp": "0.0.36"
+  },
+  "overrides": {
+    "minimatch": "^11.0.25",
+    "zod": "^4.6.6"
   }
 }
