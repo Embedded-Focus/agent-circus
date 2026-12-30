@@ -2,14 +2,14 @@
 // and the colors follow the system setting.
 
 const stage = document.getElementById("stage");
-const calm = matchMedia("(prefers-reduced-motion: reduce)").matches;
 
 // Open the curtains after the stage has been in view for a moment. The pause
 // lets visitors see the closed curtains, also when the stage is already on
-// the screen at page load. It starts again if they scroll past.
+// the screen at page load. It starts again if they scroll past. With reduced
+// motion, the style sheet fades the curtains out instead of moving them.
 const CURTAIN_PAUSE_MS = 1000;
 
-if (stage && !calm && "IntersectionObserver" in window) {
+if (stage && "IntersectionObserver" in window) {
   let timer;
   const open = () => {
     clearTimeout(timer);

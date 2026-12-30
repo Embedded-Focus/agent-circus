@@ -177,5 +177,13 @@ footer a:hover { text-decoration: underline; }
 }
 @media (prefers-reduced-motion: reduce) {
   html { scroll-behavior: auto; }
+  /* A fade instead of movement: a full curtain lies over the open stage and
+     disappears. The side curtains below it never move. */
   .curtain { transition: none; }
+  .stage::after {
+    content: ""; position: absolute; inset: 0; pointer-events: none; opacity: 0;
+    background: repeating-linear-gradient(90deg, #9c0d24 0, #c0152f 2%, #c8213a 3.125%, #c0152f 4.25%, #9c0d24 6.25%);
+    transition: opacity 1.2s ease;
+  }
+  .stage.closed::after { opacity: 1; transition: none; }
 }
