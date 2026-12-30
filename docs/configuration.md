@@ -18,6 +18,21 @@ commented-out samples. Pass `--force` to replace an existing file.
 agent-circus init
 ```
 
+A coding agent can also write this file for you. The
+`agent-circus-config` skill explains the configuration to the agent. The
+first command makes the skill available in all sandboxes. The second
+command installs it for the agents on your host and needs Node.js:
+
+``` shell
+agent-circus skills add Embedded-Focus/agent-circus --skill agent-circus-config -y
+npx skills add Embedded-Focus/agent-circus --skill agent-circus-config
+```
+
+Then describe what your project needs, for example "Configure
+agent-circus for this project. I use Codex, and the tests need Docker."
+Read the file before you start a sandbox with it, because it decides
+what the agents can access.
+
 agent-circus applies its own `[msb]` table, plus the top-level tables
 `[project]`, `[image]`, `[agent]`, `[tracing]`, `[skills]`,
 `[[daemons]]`, `[[data_stores]]`, `[hooks]`, `[env]`, `logging`,
