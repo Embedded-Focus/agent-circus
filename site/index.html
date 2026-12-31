@@ -245,10 +245,11 @@ agent-circus up</code></pre>
         <p class="note">For developers: only to build your own base image, you need Docker or Podman.</p>
       </div>
       <div class="ask">
-        <h4>Install the skill</h4>
+        <h4>Install the skill (from <code>develop</code> branch)</h4>
         <pre tabindex="0"><code>agent-circus skills add \
-  Embedded-Focus/agent-circus \
-  --skill agent-circus-config -y</code></pre>
+'Embedded-Focus/agent-circus#develop' \
+--skill agent-circus-config -y
+</code></pre>
         <h4>Ask your agent</h4>
         <blockquote>Configure agent-circus: Pi and Codex, my OpenAI key, 8 GB of memory, Docker, and the PostgreSQL client.</blockquote>
         <h4>Get the file</h4>
