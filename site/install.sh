@@ -3,18 +3,27 @@
 #
 #   curl -fsSL https://agent-circus.dev/install.sh | sh
 #
+# To install the development version, the latest state of the develop branch:
+#
+#   curl -fsSL https://agent-circus.dev/install.sh | sh -s -- --develop
+#
 # What it does:
 #   1. Installs uv with the official installer, if you do not have uv yet.
 #      That installer also adds uv to the PATH in your shell profile.
-#   2. Runs "uv tool install --upgrade agent-circus". uv downloads Python
-#      only if it finds no Python 3.11 or later.
+#   2. Installs or updates agent-circus with "uv tool install", from PyPI or,
+#      with --develop, from GitHub. uv downloads Python only if it finds no
+#      Python 3.11 or later.
 #   3. Checks if your account can use KVM, and tells you what to do if not.
 #
 # It does not use sudo, install system packages, or start anything.
-# Run it again to update. To remove agent-circus:
+# Run it again to update. Without --develop, it goes back to the latest stable
+# version. To remove agent-circus:
 #   uv tool uninstall agent-circus
 
 set -eu
+
+# An archive and not a git+https URL, because uv needs Git for the latter.
+DEVELOP_URL=https://github.com/Embedded-Focus/agent-circus/archive/refs/heads/develop.tar.gz
 
 say() { printf '%s\n' "$*"; }
 fail() { printf 'Error: %s\n' "$*" >&2; exit 1; }
@@ -64,6 +73,18 @@ check_kvm() {
 }
 
 main() {
+    package=agent-circus
+    source=PyPI
+    for arg in "$@"; do
+        case $arg in
+            --develop)
+                package="agent-circus @ $DEVELOP_URL"
+                source="the develop branch on GitHub"
+                ;;
+            *) fail "Unknown option: $arg. The only option is --develop." ;;
+        esac
+    done
+
     [ "$(uname -s)" = Linux ] || fail "agent-circus needs Linux. macOS support is planned."
     case $(uname -m) in
         x86_64 | amd64 | aarch64 | arm64) ;;
@@ -74,11 +95,13 @@ main() {
         say "Using uv: $uv"
     else
         install_uv
-        uv=$(find_uv) || fail "uv is installed, but this script cannot find it. Open a new terminal and run: uv tool install agent-circus"
+        uv=$(find_uv) || fail "uv is installed, but this script cannot find it. Open a new terminal and run: uv tool install '$package'"
     fi
 
-    say "Installing agent-circus from PyPI"
-    "$uv" tool install --upgrade agent-circus </dev/null || fail "Could not install agent-circus."
+    say "Installing agent-circus from $source"
+    # --upgrade alone keeps an installed development version: it does not go
+    # back to PyPI, and new commits can have the same version number.
+    "$uv" tool install --upgrade --reinstall-package agent-circus "$package" </dev/null || fail "Could not install agent-circus."
 
     say ""
     say "agent-circus is installed."

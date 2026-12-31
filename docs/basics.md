@@ -52,6 +52,19 @@ uv tool install agent-circus==3.1.0rc1
 uvx agent-circus@3.1.0rc1 version
 ```
 
+### Installing the Development Version
+
+The development version is the latest state of the `develop` branch. It
+has features that are not released yet, and it can be unstable. To
+install it, run the install script with the `--develop` option:
+
+``` shell
+curl -fsSL https://agent-circus.dev/install.sh | sh -s -- --develop
+```
+
+To update the development version, run the same command again. To go back
+to the latest stable version, run the script without the option.
+
 ## How It Works
 
 agent-circus manages one project per workspace, and one project maps to

@@ -150,6 +150,9 @@ with `uv tool install agent-circus`, or write `uvx agent-circus` instead
 of `agent-circus` to run it without a permanent installation. All ways
 manage the same sandboxes.
 
+To try features that are not released yet, see
+[Installing the Development Version](docs/basics.md#installing-the-development-version).
+
 ### Start a Sandbox
 
 Go to your project directory and boot the sandbox. The project does
