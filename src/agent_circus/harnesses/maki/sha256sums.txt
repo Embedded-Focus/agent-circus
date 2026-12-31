@@ -1,2 +1,2 @@
-1ba0c30ac1c5cfcd2f0d6397f17ca6956bdff04b3b643a2feb430a7fd760a56a  maki-v0.8.2-aarch64-unknown-linux-musl.tar.gz
-e7c82eb8221cdc910661a38992b036f0e608b31984b81eabf32b7f40522432d5  maki-v0.8.2-x86_64-unknown-linux-musl.tar.gz
+c86f7148e7f2150f076ccf019aab8156432ce55875c464c25d0c3d6200c74520  maki-v0.8.3-aarch64-unknown-linux-musl.tar.gz
+85922f11a5a2b320dde80bab2cd069316b700e57c5854770e28d75e75a4e2bbe  maki-v0.8.3-x86_64-unknown-linux-musl.tar.gz

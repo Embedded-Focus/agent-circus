@@ -8,7 +8,7 @@ file = "install.sh"
 
 # The file "commit" holds the expected commit of this version.
 [versions]
-hermes = "1.1.1"
+hermes = "1.1.2"
 
 [commands]
 hermes = "libexec/hermes"

@@ -2,7 +2,7 @@
 name = "agent-circus-harness-mistral-vibe"
 version = "0"
 requires-python = ">=3.12"
-dependencies = ["mistral-vibe==3.2.9"]
+dependencies = ["mistral-vibe==3.2.10"]
 
 [tool.uv]
 # mistral-vibe pins older versions of these packages that have known
