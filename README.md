@@ -101,7 +101,6 @@ You need these on the host:
 
 - Linux with KVM, the virtual machine feature of the Linux kernel
 - Read and write access to `/dev/kvm` for your account
-- [uv](https://docs.astral.sh/uv/getting-started/installation/)
 - About 7 GB of free disk space for the base image and the harness
   layers
 
@@ -121,6 +120,36 @@ You do not need a separate msb installation. The `microsandbox` Python
 package bundles the `msb` binary, and agent-circus finds it there. Git
 on the host is optional, but some workflows need it.
 
+### Install agent-circus
+
+Run the install script:
+
+``` shell
+curl -fsSL https://agent-circus.dev/install.sh | sh
+```
+
+The script installs these programs in your home directory:
+
+- [uv](https://docs.astral.sh/uv/), a Python package manager, if you do
+  not have it. The script uses the official installer of uv, which also
+  adds uv to the `PATH` in your shell profile.
+- Python, if uv finds no version 3.11 or later.
+- agent-circus and the Python packages that it needs, from
+  [PyPI](https://pypi.org/project/agent-circus/).
+
+The script does not use `sudo`, and it installs no system packages. At
+the end, it tells you if your account cannot use `/dev/kvm`. You can
+[read the script](site/install.sh) before you run it.
+
+If your shell does not find `agent-circus` afterwards, open a new
+terminal. To update agent-circus, run the script again. To remove it, run
+`uv tool uninstall agent-circus`.
+
+If you already have uv, you do not need the script. Install the command
+with `uv tool install agent-circus`, or write `uvx agent-circus` instead
+of `agent-circus` to run it without a permanent installation. All ways
+manage the same sandboxes.
+
 ### Start a Sandbox
 
 Go to your project directory and boot the sandbox. The project does
@@ -128,11 +157,8 @@ not need a configuration file.
 
 ``` shell
 cd ~/src/demo
-uvx agent-circus up
+agent-circus up
 ```
-
-`uvx` is part of uv. It downloads agent-circus and runs it without a
-permanent installation.
 
 The first `up` downloads the base image, installs the five default
 harnesses in a short-lived installer sandbox, and composes the sandbox
@@ -146,7 +172,7 @@ line:
 ```
 
 The project name `demo` comes from the name of the project directory.
-Run `uvx agent-circus init` to write `.agent-circus/config.toml`. The
+Run `agent-circus init` to write `.agent-circus/config.toml`. The
 file fixes the project name and holds commented-out samples for other
 settings. The sandbox keeps its name when you rename the directory.
 
@@ -154,17 +180,12 @@ Then start Pi, the default agent harness. A harness is the CLI tool
 that drives an agent.
 
 ``` shell
-uvx agent-circus exec
+agent-circus exec
 ```
 
 The agent works in the same path as on the host, in this example
 `/home/user/src/demo`. Your project files stay on the host, and you see
 the changes of the agent there at once.
-
-For a permanent `agent-circus` command, install it with
-`uv tool install agent-circus`. Both ways manage the same sandboxes.
-This section uses `uvx`. The pages in `docs/` write `agent-circus`
-for both ways.
 
 ### Connect Pi to a Model Provider
 
@@ -191,9 +212,9 @@ Codex, or OpenCode instead of Pi, see [Running Agents](docs/agents.md#running-ag
 ### Stop and Remove the Sandbox
 
 ``` shell
-uvx agent-circus stop
-uvx agent-circus start
-uvx agent-circus rm -f
+agent-circus stop
+agent-circus start
+agent-circus rm -f
 ```
 
 `stop` shuts the sandbox down and keeps its state. `start` boots it
@@ -202,7 +223,7 @@ in all three cases.
 
 ### Find Problems
 
-If something does not work, run `uvx agent-circus doctor` in the project
+If something does not work, run `agent-circus doctor` in the project
 directory. It checks the host, the configuration, and the sandbox, and
 it changes nothing. Each check that fails or warns shows a remedy.
 

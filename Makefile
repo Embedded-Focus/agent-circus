@@ -1,7 +1,7 @@
 .DEFAULT_GOAL := help
 DOTENV        := .env
 
-.PHONY: help test lint format check-format type-check check audit pre-commit update-templates update-templates-dryrun sops-edit sops-decrypt sops-encrypt sops-updatekeys
+.PHONY: help test lint format check-format type-check check audit pre-commit update-templates update-templates-dryrun sops-edit sops-decrypt sops-encrypt sops-updatekeys deploy-site
 
 help: ## Show this help
 	@grep -E '^[a-zA-Z_-]+:.*?## .*$$' $(MAKEFILE_LIST) | sort | awk 'BEGIN {FS = ":.*?## "}; {printf "\033[36m%-24s\033[0m %s\n", $$1, $$2}'
@@ -46,3 +46,11 @@ sops-encrypt: ## Encrypt a file in-place with SOPS
 
 sops-updatekeys: ## Update SOPS encryption keys
 	sops updatekeys --yes $(DOTENV)
+
+# --checksum: git does not keep file times, so compare the contents instead.
+# --chmod: the web server must be able to read the files, whatever the local umask.
+# --rsync-path: the host has no rsync of its own; the binary must be in /tmp.
+deploy-site: ## Upload the landing page to agent-circus.dev
+	rsync -avz --checksum --itemize-changes --delete \
+		--chmod=D755,F644 -e ssh --rsync-path="$(HOSTING_RSYNC)" \
+		site/ $(HOSTING_HOST):$(HOSTING_BASEDIR)
