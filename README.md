@@ -142,8 +142,8 @@ the end, it tells you if your account cannot use `/dev/kvm`. You can
 [read the script](site/install.sh) before you run it.
 
 If your shell does not find `agent-circus` afterwards, open a new
-terminal. To update agent-circus, run the script again. To remove it, run
-`uv tool uninstall agent-circus`.
+terminal. To update agent-circus, run the script again. To remove it, see
+[Removing agent-circus](docs/basics.md#removing-agent-circus).
 
 If you already have uv, you do not need the script. Install the command
 with `uv tool install agent-circus`, or write `uvx agent-circus` instead

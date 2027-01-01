@@ -65,6 +65,23 @@ curl -fsSL https://agent-circus.dev/install.sh | sh -s -- --develop
 To update the development version, run the same command again. To go back
 to the latest stable version, run the script without the option.
 
+### Removing agent-circus
+
+First remove the sandboxes that you do not need any more. List them with
+`agent-circus ps --all`, then run `agent-circus rm -f <project>` for each
+one. This keeps the data stores and the persistent Docker volume. Add
+`--data` and `--volumes` to delete them too.
+
+Then run the install script with the `--uninstall` option:
+
+``` shell
+curl -fsSL https://agent-circus.dev/install.sh | sh -s -- --uninstall
+```
+
+The script stops if a sandbox still runs. It removes only agent-circus.
+It keeps uv, your configuration, the caches, and the remaining sandboxes
+with their data, and it shows the folders that are left.
+
 ## How It Works
 
 agent-circus manages one project per workspace, and one project maps to

@@ -14,9 +14,14 @@ DEVELOP_PACKAGE = (
     "/archive/refs/heads/develop.tar.gz"
 )
 
-# Records the arguments of "uv tool install", one per line.
+# Records the arguments of "uv tool install" and "uv tool uninstall", one per
+# line. Its folder is also the folder of the installed commands.
 UV_STUB = """#!/bin/sh
-if [ "$2" = install ]; then printf '%s\\n' "$@" >"$UV_STUB_LOG"; fi
+case $2 in
+    install | uninstall) printf '%s\\n' "$@" >"$UV_STUB_LOG" ;;
+    dir) dirname "$0" ;;
+    list) if [ -e "$(dirname "$0")/agent-circus" ]; then echo "agent-circus v1.0"; fi ;;
+esac
 """
 
 
@@ -72,4 +77,49 @@ def test_install_rejects_unknown_option(tmp_path: Path) -> None:
 
     assert result.returncode == 1
     assert "Unknown option: --develp" in result.stderr
+    assert not log.exists()
+
+
+def install_circus_stub(tmp_path: Path, body: str) -> None:
+    """Create an installed ``agent-circus`` stub.
+
+    :param tmp_path: Folder of the ``uv`` stub.
+    :param body: Shell code that the stub runs.
+    """
+    command = tmp_path / "agent-circus"
+    command.write_text(f"#!/bin/sh\n{body}\n")
+    command.chmod(0o755)
+
+
+# "exit 1": a broken installation must not prevent its own removal.
+@pytest.mark.parametrize("body", ["exit 0", "exit 1"])
+def test_uninstall_removes_tool_and_lists_leftovers(tmp_path: Path, body: str) -> None:
+    install_circus_stub(tmp_path, body)
+    config = tmp_path / ".config" / "agent-circus"
+    config.mkdir(parents=True)
+
+    result, log = run_script(tmp_path, "--uninstall")
+
+    assert result.returncode == 0, result.stderr
+    assert log.read_text().splitlines() == ["tool", "uninstall", "agent-circus"]
+    assert str(config) in result.stdout
+    assert ".microsandbox" not in result.stdout
+    assert config.is_dir()
+
+
+def test_uninstall_stops_when_sandbox_runs(tmp_path: Path) -> None:
+    install_circus_stub(tmp_path, "echo my-project")
+
+    result, log = run_script(tmp_path, "--uninstall")
+
+    assert result.returncode == 1
+    assert "my-project" in result.stderr
+    assert not log.exists()
+
+
+def test_uninstall_without_installation_succeeds(tmp_path: Path) -> None:
+    result, log = run_script(tmp_path, "--uninstall")
+
+    assert result.returncode == 0, result.stderr
+    assert "not installed" in result.stdout
     assert not log.exists()
